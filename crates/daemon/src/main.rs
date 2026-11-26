@@ -1,7 +1,12 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
+
+/// The longest a daemon that is stopping waits for its agents to end what they started. Each ending is bounded on its
+/// own, well within this; this bounds whatever no one foresaw.
+const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -30,8 +35,9 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
+    let claude = Claude::installed();
     tokio::select! {
-        result = serve(socket, store.clone(), agents()) => {
+        result = serve(socket, store.clone(), agents(&claude)) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -40,14 +46,20 @@ async fn main() -> ExitCode {
         _ = terminate.recv() => {}
     }
     store.close();
+    if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+        claude.kill_now();
+        eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
+        // Returning would wait for the runtime's tasks, which are what has not ended.
+        std::process::exit(1);
+    }
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
 }
 
 /// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
 /// registered here and nowhere else.
-fn agents() -> Agents {
-    let claude = Claude::installed();
+fn agents(claude: &Claude) -> Agents {
+    let claude = claude.clone();
     Agents::new()
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
         .register("test", |_, _| Box::new(TestAgent::default()))

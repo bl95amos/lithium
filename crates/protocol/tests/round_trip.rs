@@ -1,6 +1,6 @@
 use nullcode_protocol::{
-    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
-    ThreadEvent, ThreadId, decode, encode,
+    Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request,
+    Thread, ThreadEvent, ThreadId, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -40,6 +40,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Thinking,
             ItemKind::ToolCall,
             ItemKind::Failure,
+            ItemKind::Interruption,
+            ItemKind::PermissionRequest,
         ]
         .into_iter()
         .zip(0..)
@@ -49,9 +51,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
+            request: (kind == ItemKind::PermissionRequest).then_some(Request {
+                call: Some(ItemId(3)),
+                deliberate: true,
+                answer: Some(Answer::Deny),
+            }),
         })
         .collect(),
-        turn_running: true,
+        waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
+        running_turn: Some(ItemId(0)),
     };
 
     round_trip(&Hello::current());
@@ -59,11 +67,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Start { agent: None, folder: snapshot.folder.clone() });
     round_trip(&ClientMessage::Send { thread, text: text.clone() });
     round_trip(&ClientMessage::Open { thread });
+    round_trip(&ClientMessage::Interrupt { thread, turn: item });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
-        ThreadEvent::TurnStarted,
+        ThreadEvent::MessageWaiting { item, text: text.clone() },
+        ThreadEvent::TurnStarted { message: item },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
@@ -71,6 +83,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
+        ThreadEvent::Asked {
+            item,
+            text: text.clone(),
+            call: Some(ItemId(2)),
+            deliberate: true,
+            input: Some(attachments[0].clone()),
+        },
+        ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false, input: None },
+        ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::TurnCompleted,
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
@@ -90,6 +111,45 @@ fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
 
     let states: Vec<_> = thread.items.iter().map(|item| item.state).collect();
     assert_eq!(states, [ItemState::Failed, ItemState::Open]);
+}
+
+/// A message waits apart from the conversation, so the turn running when it was sent keeps adding to the
+/// conversation above it, and it joins the conversation only when its own turn starts.
+#[test]
+fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items_before_it() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    let waiting = |item: u64, text: &str| ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned() };
+    for event in [
+        waiting(0, "First"),
+        ThreadEvent::TurnStarted { message: ItemId(0) },
+        waiting(1, "Second"),
+        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "One".to_owned() },
+    ] {
+        thread.apply(&event);
+    }
+    let while_first_runs = thread.clone();
+    for event in [
+        ThreadEvent::ItemCompleted { item: ItemId(2) },
+        ThreadEvent::TurnCompleted,
+        ThreadEvent::TurnStarted { message: ItemId(1) },
+    ] {
+        thread.apply(&event);
+    }
+
+    let conversation = |thread: &Thread| -> Vec<(u64, ItemKind, String, ItemState)> {
+        thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
+    };
+    assert_eq!(while_first_runs.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned() }]);
+    assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
+    assert_eq!(
+        conversation(&thread),
+        [
+            (0, ItemKind::UserMessage, "First".to_owned(), ItemState::Complete),
+            (2, ItemKind::AssistantText, "One".to_owned(), ItemState::Complete),
+            (1, ItemKind::UserMessage, "Second".to_owned(), ItemState::Complete),
+        ]
+    );
+    assert_eq!((thread.waiting.len(), thread.running_turn), (0, Some(ItemId(1))));
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.
@@ -128,4 +188,42 @@ fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_
         assert!(!shown.contains("MARKER") && !debugged.contains("MARKER"), "the error quotes the line: {debugged}");
         assert!(shown.ends_with(how), "the error does not say {how:?}: {shown}");
     }
+}
+
+/// A request stays open until it is answered, and then holds the answer, so a client that comes later sees it, with
+/// the call it is about and whether allowing it must be deliberate.
+#[test]
+fn a_request_holds_the_call_it_is_about_how_it_may_be_allowed_and_then_its_answer() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    let asked = |item: u64, call, deliberate| ThreadEvent::Asked {
+        item: ItemId(item),
+        text: "Write notes.txt".to_owned(),
+        call,
+        deliberate,
+        input: None,
+    };
+    for event in [
+        asked(1, Some(ItemId(0)), false),
+        asked(2, None, true),
+        ThreadEvent::Answered { item: ItemId(1), answer: Answer::Deny },
+    ] {
+        thread.apply(&event);
+    }
+
+    let requests: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state, item.request)).collect();
+    assert_eq!(
+        requests,
+        [
+            (
+                ItemKind::PermissionRequest,
+                ItemState::Complete,
+                Some(Request { call: Some(ItemId(0)), deliberate: false, answer: Some(Answer::Deny) })
+            ),
+            (
+                ItemKind::PermissionRequest,
+                ItemState::Open,
+                Some(Request { call: None, deliberate: true, answer: None })
+            ),
+        ]
+    );
 }

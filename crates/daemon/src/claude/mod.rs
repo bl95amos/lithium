@@ -3,21 +3,27 @@
 //! what each SDK message means for the conversation.
 
 mod adapter;
+mod group;
 mod translate;
 
 pub use adapter::Adapter;
+use group::Groups;
 
-use crate::agent::{Agent, OpenItem, Turn, TurnFailed, TurnFuture};
-use nullcode_protocol::ThreadId;
+use crate::agent::{Agent, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
+use nullcode_protocol::{Answer, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
 use translate::{Step, Translator};
+
+/// What Claude is told when the user denies it permission.
+const DENIED: &str = "The user denied permission to use this tool.";
 
 /// The adapter in this repository.
 const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
@@ -31,13 +37,17 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
     "PATH",
 ];
 
+/// Starts an adapter for a thread.
+type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+
 /// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, and
 /// the environment `claude` runs in, if the adapter is not to hand it its own.
 #[derive(Clone)]
 pub struct Claude {
-    launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
+    launch: Arc<Launch>,
     program: Program,
     environment: Option<Map<String, Value>>,
+    groups: Groups,
 }
 
 /// Which `claude` the SDK drives.
@@ -54,7 +64,16 @@ impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |_| launch()), program: Program::Given(program), environment: None }
+        let launch = move |_| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            let adapter = launch();
+            Box::pin(async { adapter })
+        };
+        Self {
+            launch: Arc::new(launch),
+            program: Program::Given(program),
+            environment: None,
+            groups: Groups::default(),
+        }
     }
 
     /// Reaches Claude through adapter processes, each started from the command `command` makes with only the
@@ -71,11 +90,37 @@ impl Claude {
             .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| name == kept))
             .cloned()
             .collect();
-        let launch = move |thread| Adapter::spawn(command().env_clear().envs(adapters.iter().cloned()), thread);
+        let groups = Groups::default();
+        let launch = {
+            let groups = groups.clone();
+            move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
+                let (mut command, groups) = (command(), groups.clone());
+                command.env_clear().envs(adapters.iter().cloned());
+                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+            }
+        };
         // As Node reads an environment that is not UTF-8.
         let claudes =
             environment.iter().map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()));
-        Self { launch: Arc::new(launch), program: Program::Given(program), environment: Some(claudes.collect()) }
+        Self {
+            launch: Arc::new(launch),
+            program: Program::Given(program),
+            environment: Some(claudes.collect()),
+            groups,
+        }
+    }
+
+    /// Starts no more adapters, and ends every adapter this Claude started that is still running, and everything
+    /// those started, asking them first, and returns once they and every adapter already being ended have. A daemon
+    /// that stops waits for it, so that nothing outlives it.
+    pub async fn stop(&self) {
+        self.groups.stop().await;
+    }
+
+    /// Kills every adapter this Claude started that has not been reaped, and everything in its group, at once, for
+    /// a daemon that cannot wait any longer for them to end.
+    pub fn kill_now(&self) {
+        self.groups.kill_all();
     }
 
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
@@ -128,8 +173,10 @@ impl ClaudeAgent {
             // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
             "systemPrompt": {"type": "preset", "preset": "claude_code"},
             "settingSources": ["user", "project", "local"],
-            // With no permission callback, Claude Code refuses whatever would ask.
+            // Claude Code asks, through the adapter's permission callback, before whatever its settings do not allow.
             "permissionMode": "default",
+            // Null Code cannot yet put Claude's questions to the user, so Claude asks them in its reply instead.
+            "disallowedTools": ["AskUserQuestion"],
         });
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
@@ -158,6 +205,7 @@ impl ClaudeAgent {
             return Ok((adapter, true));
         }
         let mut adapter = (self.claude.launch)(thread)
+            .await
             .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
         let options = self.options();
         match async {
@@ -172,14 +220,38 @@ impl ClaudeAgent {
     }
 
     /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
-    /// or the adapter fails.
+    /// or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this future's
+    /// alone, so that dropping the future ends it.
     async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), Unfinished> {
         let mut translator = Translator::default();
         let mut items: HashMap<_, OpenItem> = HashMap::new();
+        // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
+        let mut asked = HashMap::new();
         let mut answered = false;
         let failed = |why| Unfinished { why: TurnFailed(why), answered: true };
         loop {
-            let line = match adapter.line().await {
+            let line = tokio::select! {
+                line = adapter.line() => line,
+                action = turn.from_user() => {
+                    let line = match action {
+                        FromUser::Interrupt => json!({"type": "interrupt"}),
+                        FromUser::Answer { request, answer } => {
+                            let Some((id, input)) = asked.remove(&request) else {
+                                continue;
+                            };
+                            let result = match answer {
+                                Answer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+                                Answer::Deny => json!({"behavior": "deny", "message": DENIED}),
+                            };
+                            json!({"type": "permission_result", "id": id, "result": result})
+                        }
+                    };
+                    // An adapter that cannot take it has stopped, and its output ends.
+                    let _ = adapter.send(&line).await;
+                    continue;
+                }
+            };
+            let line = match line {
                 Ok(Some(line)) => line,
                 Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.stopped(None).await), answered }),
             };
@@ -209,13 +281,16 @@ impl ClaudeAgent {
                         }
                     }
                     Step::Attach { key, media_type, content } => {
-                        if let Some(item) = items.get(&key)
-                            && let Err(error) = turn.attach(item, &media_type, content).await
-                        {
-                            // Short text stays in the conversation, which keeping it there cannot fail.
-                            let missing = format!("The daemon could not keep this {media_type}: {error}");
-                            let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+                        if let Some(item) = items.get(&key) {
+                            attach(turn, item, &media_type, content).await;
                         }
+                    }
+                    Step::Ask { key, request, text, detail, input, call, deliberate } => {
+                        let call = call.and_then(|call| items.get(&call));
+                        let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
+                        asked.insert(item.id(), (request, input));
+                        // Failed if Claude withdraws it, which changes nothing once it is answered.
+                        items.insert(key, item);
                     }
                     Step::Session(session) => {
                         if self.session.as_ref() != Some(&session) {
@@ -234,6 +309,15 @@ impl ClaudeAgent {
                 }
             }
         }
+    }
+}
+
+/// Hands `item` the content, or else says in its place why the daemon could not keep it.
+async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec<u8>) {
+    if let Err(error) = turn.attach(item, media_type, content).await {
+        // Short text stays in the conversation, which keeping it there cannot fail.
+        let missing = format!("The daemon could not keep this {media_type}: {error}");
+        let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
     }
 }
 
@@ -292,7 +376,7 @@ mod tests {
     async fn an_adapter_sees_only_its_own_variables_and_claude_is_given_them_all() {
         let claude = printing_its_environment();
 
-        let mut adapter = (claude.launch)(ThreadId(1)).unwrap();
+        let mut adapter = (claude.launch)(ThreadId(1)).await.unwrap();
         let mut names = Vec::new();
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
@@ -313,6 +397,15 @@ mod tests {
     /// listed so that nothing ever tries.
     const DEBUGGING: &[&str] =
         &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
+
+    /// Allowed, a question to the user would come back to Claude unanswered, since Null Code cannot yet ask it, so
+    /// Claude is not given the tool, and asks in its reply instead.
+    #[test]
+    fn claude_is_not_given_the_tool_that_asks_the_user_questions() {
+        let options = printing_its_environment().agent(Path::new("/"), None).options();
+
+        assert_eq!(options["disallowedTools"], json!(["AskUserQuestion"]));
+    }
 
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {

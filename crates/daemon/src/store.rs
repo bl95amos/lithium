@@ -30,7 +30,7 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -70,14 +70,21 @@ struct Inner {
     content: Content,
     next_thread: AtomicU64,
     journals: Mutex<Vec<journal::Shared>>,
-    /// The file whose lock keeps other daemons out, until the store closes or is gone, when it is `None`. Read
-    /// while the store writes, so that closing waits for those writes and nothing is written after it.
-    lock: RwLock<Option<File>>,
+    /// Whether the store is open. Read while the store writes, so that closing waits for those writes and nothing
+    /// is written after it.
+    open: RwLock<bool>,
+    /// The file whose lock keeps other daemons out until the store is gone. A closed store keeps it, so that the
+    /// directory is not given up while what the daemon started is still ending.
+    lock: File,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        Store::unlock(self.lock.get_mut().expect("the lock file is consistent"));
+        // Dropping the file is not enough. The lock belongs to the open file description, which a child this
+        // process is starting shares through its copy of the descriptor until its exec closes that copy, and until
+        // then another daemon is refused the directory. Unlocking frees it at once, and fails only for a descriptor
+        // that is not open, when no lock is held.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -165,39 +172,26 @@ impl Store {
             content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
-            lock: RwLock::new(Some(lock)),
+            open: RwLock::new(true),
+            lock,
         })))
     }
 
     /// Writes what each open thread holds back, and waits until the disk has every thread's file. Nothing more is
-    /// written afterwards, and another daemon may open the directory as soon as this returns.
+    /// written afterwards. Another daemon may open the directory once every clone of the store is gone.
     pub fn close(&self) {
-        let mut lock = self.0.lock.write().expect("the lock file is consistent");
+        let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
         for journal in journals {
             journal.close();
         }
-        Self::unlock(&mut lock);
-    }
-
-    /// Gives the directory up.
-    fn unlock(lock: &mut Option<File>) {
-        if let Some(file) = lock.take() {
-            // Dropping the file is not enough. The lock belongs to the open file description, which a child this
-            // process is starting shares through its copy of the descriptor until its exec closes that copy, and
-            // until then another daemon is refused the directory. Unlocking frees it at once, and fails only for a
-            // descriptor that is not open, when no lock is held.
-            let _ = file.unlock();
-        }
+        *open = false;
     }
 
     /// The store, kept open until the guard is dropped, or the error that it has closed.
-    fn writing(&self) -> io::Result<RwLockReadGuard<'_, Option<File>>> {
-        let lock = self.0.lock.read().expect("the lock file is consistent");
-        match *lock {
-            Some(_) => Ok(lock),
-            None => Err(io::Error::other("the state has closed")),
-        }
+    fn writing(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let open = self.0.open.read().expect("the store's state is consistent");
+        if *open { Ok(open) } else { Err(io::Error::other("the state has closed")) }
     }
 
     /// The ids of the threads with a file, readable or not, in increasing order.
@@ -281,7 +275,11 @@ impl Store {
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
-                Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
+                Change::Thread(
+                    ThreadEvent::ItemStarted { item, .. }
+                    | ThreadEvent::Asked { item, .. }
+                    | ThreadEvent::MessageWaiting { item, .. },
+                ) if item.0 > MAX_ID => {
                     return Err(refuse(format!(
                         "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
                         item.0
@@ -291,7 +289,8 @@ impl Store {
                 Change::Kept(Kept { kept: value }) => kept = Some(value),
             }
         }
-        let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
+        let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
+        let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let torn = whole < contents.len();
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
@@ -378,9 +377,8 @@ pub(crate) mod tests {
     /// The lines of a thread with one complete exchange, and that thread.
     fn one_exchange() -> (String, Thread) {
         let lines = [
-            r#"{"type":"turn_started"}"#,
-            r#"{"type":"item_started","item":0,"kind":"user_message","text":"Hi"}"#,
-            r#"{"type":"item_completed","item":0}"#,
+            r#"{"type":"message_waiting","item":0,"text":"Hi"}"#,
+            r#"{"type":"turn_started","message":0}"#,
             r#"{"type":"item_started","item":1,"kind":"assistant_text","text":""}"#,
             r#"{"type":"text_appended","item":1,"text":"Hello "}"#,
             r#"{"type":"text_appended","item":1,"text":"there."}"#,
@@ -398,6 +396,7 @@ pub(crate) mod tests {
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    request: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -405,9 +404,11 @@ pub(crate) mod tests {
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    request: None,
                 },
             ],
-            turn_running: false,
+            waiting: Vec::new(),
+            running_turn: None,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
@@ -425,6 +426,19 @@ pub(crate) mod tests {
         assert_eq!(stored.next_item, 2);
     }
 
+    /// A waiting message's id is taken when it is sent, before the items of the turn running then, so the next id
+    /// must lie above it too, or a later item would share it.
+    #[test]
+    fn the_next_item_takes_an_id_above_every_item_and_every_message_still_waiting() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let waiting = "{\"type\":\"message_waiting\",\"item\":5,\"text\":\"Later\"}\n";
+        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes + waiting).unwrap();
+
+        assert_eq!(store.load(ThreadId(1)).unwrap().next_item, 6);
+    }
+
     #[tokio::test]
     async fn what_the_agent_kept_last_reads_back_apart_from_the_thread() {
         let directory = TestDirectory::new();
@@ -439,6 +453,7 @@ pub(crate) mod tests {
             }
         }
         store.close();
+        drop(store);
 
         let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
 
@@ -454,6 +469,7 @@ pub(crate) mod tests {
 
         let created = store.create("test", "/").unwrap();
         store.close();
+        drop(store);
 
         assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
@@ -467,16 +483,16 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
         let whole = header(1, VERSION) + &changes;
-        std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_sta"#).unwrap();
+        std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_comp"#).unwrap();
 
         let stored = store.load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, thread);
-        assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_sta"), "loading wrote");
+        assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_comp"), "loading wrote");
 
-        stored.journal.record(&ThreadEvent::TurnStarted);
+        stored.journal.record(&ThreadEvent::TurnCompleted);
         store.close();
         let text = std::fs::read_to_string(directory.thread_file(1)).unwrap();
-        assert_eq!(text, whole + "{\"type\":\"turn_started\"}\n");
+        assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");
     }
 
     #[test]
@@ -502,8 +518,13 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (changes, _) = one_exchange();
         let damaged = [
-            (r#"{"format":"nullcode-thread","version":2,"id":"MARKER-7Q","agent":"test","folder":"/"}"#, 1),
-            (r#"{"format":"MARKER-7Q","version":2,"id":1,"agent":"test","folder":"/"}"#, 1),
+            (
+                &format!(
+                    r#"{{"format":"nullcode-thread","version":{VERSION},"id":"MARKER-7Q","agent":"test","folder":"/"}}"#
+                ),
+                1,
+            ),
+            (&format!(r#"{{"format":"MARKER-7Q","version":{VERSION},"id":1,"agent":"test","folder":"/"}}"#), 1),
             (&format!("{}{{\"type\":\"item_started\",\"item\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
             (&format!("{}{{\"type\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
             (&format!("{}{{\"type\":\"turn_started\" MARKER-7Q}}", header(1, VERSION)), 2),
@@ -655,19 +676,20 @@ pub(crate) mod tests {
     }
 
     /// Starting a program copies every descriptor the process has into the child, and the copies last until the
-    /// program runs. A store must give its directory up all the same, so that a daemon restarted at once never finds
-    /// it in use: once the store has closed, while a clone of it is still about, and once every clone is gone.
+    /// program runs. A store that is gone must give its directory up all the same, so that a daemon restarted at
+    /// once never finds it in use. One that has only closed keeps it, since what its daemon started may still be
+    /// ending.
     #[test]
-    fn a_store_frees_its_directory_once_closed_or_gone_even_while_a_program_is_starting() {
+    fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
 
         let closed = reopen_while_a_program_starts(&directory.0, |store| {
             store.close();
             Some(store)
         });
-        assert!(closed.is_ok(), "a closed store still held the directory: {:?}", closed.err());
-        drop(closed);
+        assert_eq!(closed.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "a closed store gave up");
         let gone = reopen_while_a_program_starts(&directory.0, |store| {
+            store.close();
             drop(store);
             None
         });

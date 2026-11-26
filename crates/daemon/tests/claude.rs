@@ -3,9 +3,11 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Attachment, ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{
+    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent,
+};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -14,6 +16,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::process::Command;
 
@@ -52,6 +55,7 @@ fn options(session: Option<&str>) -> Value {
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
         "permissionMode": "default",
+        "disallowedTools": ["AskUserQuestion"],
         "pathToClaudeCodeExecutable": PROGRAM,
     });
     if let Some(session) = session {
@@ -69,18 +73,37 @@ fn spawned(mut options: Value) -> Value {
 
 /// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
 fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(!thread.turn_running && thread.items.iter().all(|item| item.state != ItemState::Open), "{thread:#?}");
+    assert!(
+        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
+        "{thread:#?}"
+    );
     thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 
 /// A session recorded at the level of the SDK's messages.
 struct Recording {
-    /// The user messages the recording's client sent, in order, without any identifier it chose for them.
+    /// The lines the recording's client sent after the options, in order, as the daemon writes them: its user
+    /// messages, without any identifier it chose for them, its interrupts, and its answers to permission requests,
+    /// as Null Code answers.
     sent: Vec<Value>,
-    /// For each adapter process in turn, for each message it was sent, the lines it wrote in answer, exactly as
-    /// recorded.
+    /// For each adapter process in turn, for each line it was sent after the options, the lines it wrote in answer,
+    /// exactly as recorded.
     processes: Vec<Vec<Vec<String>>>,
 }
+
+/// T3 Code's line for a request of the SDK's permission callback.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionRequestFrame<'a> {
+    tool_name: &'a str,
+    #[serde(borrow)]
+    input: &'a RawValue,
+    #[serde(borrow)]
+    options: &'a RawValue,
+}
+
+/// The message Null Code's answer carries when the user denies a request.
+const DENIED: &str = "The user denied permission to use this tool.";
 
 #[derive(Deserialize)]
 struct TranscriptLine<'a> {
@@ -98,6 +121,7 @@ impl Recording {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
         let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let mut recording = Self { sent: Vec::new(), processes: Vec::new() };
+        let mut requests = 0;
         for line in transcript.lines() {
             let line: TranscriptLine = serde_json::from_str(line).unwrap();
             let frame = line.frame.map(RawValue::get);
@@ -108,6 +132,32 @@ impl Recording {
                     // An identifier T3 Code's client chose for its message, which Null Code leaves to the SDK.
                     offer["message"].as_object_mut().unwrap().remove("uuid");
                     recording.sent.push(offer["message"].take());
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
+                ("expect_outbound", "query.interrupt") => {
+                    recording.sent.push(json!({"type": "interrupt"}));
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
+                ("emit_inbound", "permission.request") => {
+                    let request: PermissionRequestFrame = serde_json::from_str(frame.unwrap()).unwrap();
+                    requests += 1;
+                    // Written out, so that the input keeps the order of its fields.
+                    let line = format!(
+                        r#"{{"type":"permission_request","id":{requests},"tool_name":{},"input":{},"options":{}}}"#,
+                        json!(request.tool_name),
+                        request.input.get(),
+                        request.options.get()
+                    );
+                    let turns = recording.processes.last_mut().unwrap();
+                    turns.last_mut().unwrap().push(line);
+                }
+                ("expect_outbound", "permission.response") => {
+                    let response: Value = serde_json::from_str(frame.unwrap()).unwrap();
+                    let result = match response["result"]["behavior"].as_str().unwrap() {
+                        "allow" => json!({"behavior": "allow", "updatedInput": response["result"]["updatedInput"]}),
+                        _ => json!({"behavior": "deny", "message": DENIED}),
+                    };
+                    recording.sent.push(json!({"type": "permission_result", "id": requests, "result": result}));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
                 ("emit_inbound", _) => {
@@ -121,7 +171,7 @@ impl Recording {
     }
 
     fn prompts(&self) -> Vec<String> {
-        self.sent.iter().map(|message| message["message"]["content"].as_str().unwrap().to_owned()).collect()
+        self.sent.iter().filter_map(|line| Some(line["message"]["content"].as_str()?.to_owned())).collect()
     }
 
     /// Replays the recording through the daemon, checking that it sent the recording's user messages, and returns
@@ -316,6 +366,527 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
     assert_eq!(given.len(), 1, "the adapter was started again");
 }
 
+/// The user message a client sent as `text`, as the daemon writes it to an adapter.
+fn user(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null})
+}
+
+/// Claude was interrupted mid tool call, and its process ended without a word more of the turn. The turn ends as
+/// interrupted, with the call it cut off failed, and the next message goes to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_resumes_the_session() {
+    let mut recording = Recording::read("t3code/turn_interrupt_mid_tool/claude_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    let expected = recording.sent.clone();
+    recording.processes.push(vec![reply("After")]);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Next").await;
+
+    let conversation = conversation(&thread);
+    let kinds: Vec<_> = conversation.iter().map(|(kind, _, failed)| (*kind, *failed)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, false),
+            (Thinking, false),
+            (ToolCall, true),
+            (Interruption, false),
+            (UserMessage, false),
+            (AssistantText, false)
+        ],
+        "{conversation:#?}"
+    );
+    assert_eq!(conversation[3].1, "You interrupted this turn.");
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
+    assert_eq!(launches[1], [options(Some("7d29f78b-4ff3-4147-b35f-4d0f89c5d7f5")), user("Next")]);
+}
+
+/// Replays a recording of one turn in which Claude asked permission once, answering the request as `answer`, and
+/// returns the thread, after checking the daemon sent the recording's lines.
+/// The thread is returned with its request as a client first saw it.
+async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
+    let recording = Recording::read(path);
+    let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let socket = SocketPath::new();
+    start_daemon(&socket, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
+    client.follow_until(&mut thread, asked).await;
+    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().clone();
+    client.send(ClientMessage::Answer { thread: thread.id, item: asked.id, answer }).await;
+    client.settle(&mut thread).await;
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
+    (thread, asked)
+}
+
+/// The request shows what Claude asked to do, with its whole input from the moment it asks, and holds the answer;
+/// allowed, the call runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_request_the_user_allows_lets_the_call_run() {
+    let (thread, asked) =
+        replay_answering("t3code/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
+
+    let command = "Bash printf 'codex app-server approval fixture' > .codex-probe-write-action.txt";
+    let conversation = conversation(&thread);
+    let kinds: Vec<_> = conversation.iter().map(|(kind, _, failed)| (*kind, *failed)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, false),
+            (Thinking, false),
+            (ToolCall, false),
+            (PermissionRequest, false),
+            (AssistantText, false)
+        ]
+    );
+    assert_eq!((conversation[2].1, conversation[3].1), (command, command));
+    let request = &thread.items[3];
+    let call = Some(thread.items[2].id);
+    assert_eq!(request.request, Some(Request { call, deliberate: false, answer: Some(Answer::Allow) }));
+    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
+    assert_eq!(
+        text,
+        "command: printf 'codex app-server approval fixture' > .codex-probe-write-action.txt\ndescription: Write \
+         exact text to .codex-probe-write-action.txt"
+    );
+    assert_eq!(asked.attachments, request.attachments, "the request was asked without its input");
+}
+
+/// Denied, the call fails, and Claude carries on in the same turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on() {
+    let (thread, _) = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
+
+    let write = "Write /tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
+    assert_eq!(
+        conversation(&thread)[1..],
+        [(ToolCall, write, true), (PermissionRequest, write, false), (AssistantText, "write permission denied", false)]
+    );
+    let call = Some(thread.items[1].id);
+    assert_eq!(thread.items[2].request, Some(Request { call, deliberate: false, answer: Some(Answer::Deny) }));
+}
+
+/// The lines of a turn in session `s` that has streamed "Partial" so far.
+fn partial() -> Vec<String> {
+    let event = |event: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": event});
+    [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        event(json!({"type": "message_start", "message": {"id": "m"}})),
+        event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+        event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}})),
+    ]
+    .map(|line| line.to_string())
+    .to_vec()
+}
+
+/// Claude ends a turn it was interrupted in as one that failed, and the session goes on in the same adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_message() {
+    let stopped = json!({
+        "type": "result", "subtype": "error_during_execution", "is_error": true,
+        "errors": ["Request was aborted."], "session_id": "s"
+    });
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, "You interrupted this turn.", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+}
+
+/// An adapter that has stopped answering is ended once Claude has had its time to stop, and the next message goes
+/// once, to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "hangs"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
+               the turn without it, and is stopping the agent.";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, why, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(sent, [user("First"), user("Second")], "not each message was sent once");
+    let options_given = std::fs::read_to_string(&launches).unwrap();
+    let options_given: Vec<Value> = options_given.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+/// The group of a [`STAND_IN`] process that records its options in `launches`, and the process it started to
+/// outlive it, which go with the test however it ends.
+fn started_by(launches: &Path) -> Started {
+    let file = format!("{}.child", launches.display());
+    let ids = std::fs::read_to_string(file).unwrap();
+    let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
+        panic!("not two ids: {ids:?}");
+    };
+    Started { group, child }
+}
+
+/// The group of a [`STAND_IN`] process and the process it started, which are killed with whatever is still in the
+/// process's group once the test is over, so that a test that fails leaves nothing behind.
+struct Started {
+    group: libc::pid_t,
+    child: libc::pid_t,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // SAFETY: getpgid and kill take integers and touch no memory.
+        unsafe {
+            let group = libc::getpgid(self.child);
+            // Only a process still in a group the test made is one of the test's, whatever has reused an id since.
+            if group == self.group || group == self.child {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Whether the process group `group` has no process left in it within ten seconds. The daemon reaps an adapter
+/// once its group is empty, and only then is the group gone.
+async fn emptied(group: libc::pid_t) -> bool {
+    for _ in 0..100 {
+        // SAFETY: a signal of 0 is never sent; kill only checks that the group has a process in it.
+        if unsafe { libc::kill(-group, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Whether the process `pid` has gone within a few seconds. A process killed is gone once its parent, here
+/// whichever process adopted it, has reaped it.
+async fn gone(pid: libc::pid_t) -> bool {
+    for _ in 0..50 {
+        // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The daemon says it ended an agent that did not stop, so nothing the adapter started may go on, such as a tool
+/// still writing to the user's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_ended_for_not_stopping_ends_with_the_processes_it_started() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "strands"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(child).await, "the process the adapter started outlived it");
+    assert!(emptied(group).await, "the adapter's group was left with a process in it");
+}
+
+/// Claude runs a command in a process group of its own, which ending the adapter's group cannot reach, and stops it
+/// when it is asked to end. So an adapter is asked first, and given time to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_ended_for_not_stopping_is_asked_first_so_claude_can_end_what_it_runs_apart() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "shields"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started_by(&launches);
+    let (group, apart) = (started.group, started.child);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(apart).await, "the command run in a group of its own outlived the adapter");
+    assert!(emptied(group).await, "the adapter's group was left with a process in it");
+}
+
+/// An adapter that will not end when asked is made to, with everything in its group.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_will_not_end_when_asked_is_made_to() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "ignores"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(child).await, "the process the adapter started outlived it");
+    assert!(emptied(group).await, "the adapter's group was left with a process in it");
+}
+
+/// An adapter that stops by itself is gone, and so is whatever it left running.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "abandons"));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert_eq!(conversation(&thread)[2].0, Failure);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
+    assert!(gone(child).await, "the process the adapter started outlived it");
+    assert!(emptied(group).await, "the adapter's group was left with a process in it");
+    // Until the adapter is reaped no other group can take its group's id, so the signal cannot reach a stranger.
+    let asked = std::fs::read_to_string(format!("{}.asked", launches.display())).unwrap();
+    assert_eq!(asked.trim(), "unreaped", "the group was signalled after the adapter was reaped");
+}
+
+/// An adapter that exits is done, even if a process it started holds its output open, so the turn ends, and the
+/// process with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_while_what_it_started_holds_its_output_fails_the_turn_and_ends_that_too() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "holds"));
+
+    let conversed = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &["First".to_owned()])).await;
+
+    let (thread, _) = conversed.expect("the turn never ended");
+    assert_eq!(conversation(&thread)[2].0, Failure);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
+    assert!(gone(child).await, "the process the adapter started outlived it");
+    assert!(emptied(group).await, "the adapter's group was left with a process in it");
+}
+
+/// A daemon that stops ends its adapters, asking first, as it does any adapter, and what they started with them.
+#[test]
+fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "shields");
+    let running = Run::start(
+        &path,
+        Agents::new().register("claude", {
+            let claude = claude.clone();
+            move |folder, kept| Box::new(claude.agent(folder, kept))
+        }),
+    );
+    running.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    });
+    let started = started_by(&launches);
+    let (group, apart) = (started.group, started.child);
+
+    running.stop_after(claude.stop());
+
+    let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    assert!(checking.block_on(gone(apart)), "the command run in a group of its own outlived the daemon");
+    assert!(checking.block_on(emptied(group)), "the adapter's group was left with a process in it");
+}
+
+/// An adapter that exits between turns is done, and so is what it left running, without waiting for the next turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_takes_the_processes_it_started_with_it() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "leaves"));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
+    let started = started_by(&launches);
+    assert!(gone(started.child).await, "the process the adapter started outlived it");
+}
+
+/// Sends the first message to a thread on Claude, and waits until its adapter has replied in part.
+async fn partly_replied(path: &Path) -> (Client, Thread) {
+    let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    (client, thread)
+}
+
+/// An adapter stopped, as by a debugger or a terminal's suspend, has not exited: it is left to be continued, and
+/// the turn it is in goes on when it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_is_stopped_is_not_taken_for_one_that_has_exited() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "pauses"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+
+    // SAFETY: kill takes integers and touches no memory, and the stand-in is the test's own.
+    unsafe { libc::kill(started.group, libc::SIGSTOP) };
+    let stopped = tokio::time::timeout(Duration::from_secs(1), client.message()).await;
+    std::fs::write(format!("{}.go", launches.display()), "").unwrap();
+    // SAFETY: as above.
+    unsafe { libc::kill(started.group, libc::SIGCONT) };
+    client.settle(&mut thread).await;
+
+    assert!(stopped.is_err(), "the daemon acted on a stopped adapter: {stopped:?}");
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
+}
+
+/// A thread's session has one adapter at a time: one that is ending is gone, with everything in its group, before
+/// the next starts and resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_next_adapter_starts_only_once_the_last_ones_group_is_gone() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "ignores"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let _started = started_by(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let before = std::fs::read_to_string(format!("{}.before", launches.display())).unwrap();
+    assert_eq!(before.trim(), "gone", "the next adapter started while the last one's group was left");
+    assert_eq!(conversation(&thread)[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+}
+
+/// A daemon that is stopping keeps its state until its adapters are gone, so that a daemon started in its place
+/// cannot start another adapter for a session while the last is still ending.
+#[test]
+fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "ignores");
+    let running = Run::start(
+        &path,
+        Agents::new().register("claude", {
+            let claude = claude.clone();
+            move |folder, kept| Box::new(claude.agent(folder, kept))
+        }),
+    );
+    running.block_on(partly_replied(&path.0));
+    let started = started_by(&launches);
+
+    let (state, group) = (path.state(), started.group);
+    let while_ending = running.stop_after(async move {
+        let opened = nullcoded::Store::open(&state).map(drop);
+        claude.stop().await;
+        (opened, emptied(group).await)
+    });
+
+    let (opened, emptied) = while_ending;
+    assert_eq!(opened.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "the state was given up");
+    assert!(emptied, "the adapter's group was left with a process in it");
+    assert!(nullcoded::Store::open(&path.state()).is_ok(), "the daemon kept its state once it had stopped");
+}
+
+/// Once Claude is stopping, no adapter starts, so none outlives the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn once_claude_is_stopping_no_adapter_starts() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "lasts");
+    start_daemon(&path, claude.clone());
+
+    claude.stop().await;
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert!(!launches.exists(), "an adapter started after Claude stopped");
+    assert_eq!(conversation(&thread)[1].0, Failure);
+}
+
+/// An adapter is asked to end once, however many reasons it is ended for, so that it is given the whole of its time
+/// to end what it runs, and nothing cuts that short.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_being_ended_is_asked_to_end_once_even_as_claude_stops() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "lingers");
+    start_daemon(&path, claude.clone());
+    let (_client, _thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+    let asked = PathBuf::from(format!("{}.asked", launches.display()));
+    while !asked.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    claude.stop().await;
+
+    assert!(gone(started.child).await, "the process the adapter started outlived it");
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), "asked\n", "it was asked to end more than once");
+}
+
+/// An adapter ending may write as it does, and its output is still read while it ends, so that what it writes can
+/// never stop it ending what it runs; only once it is gone are its pipes closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_ended_for_not_stopping_is_read_until_it_is_gone() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "chatters"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(started.child).await, "the command run in a group of its own outlived the adapter");
+    assert!(emptied(started.group).await, "the adapter's group was left with a process in it");
+}
+
 /// A file read twice in one turn is one file on disk, however many calls returned it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_returning_it_refers_to() {
@@ -351,19 +922,88 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// its first argument and each message to the file named by its third, and answers each message with a session's
 /// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
 /// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
-/// replied, having already stopped reading; and `swallows` takes its second message and exits without a word.
-/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
+/// replied, having already stopped reading; `swallows` takes its second message and exits without a word;
+/// `hangs` stops partway through the reply and then neither reads nor writes again. The rest start a process that
+/// would outlive them, and write their own id, which is their group's, and that process's to the file named by the
+/// first argument with `.child` after it, then stop partway through the reply: `strands` hangs and `abandons` exits,
+/// its process writing to the file named with `.asked` whether the stand-in was still unreaped when the process was
+/// asked to end; `lingers` exits too, its process noting in that file each time it is asked to end, and ending only
+/// when killed; `holds` exits too, its process holding its output open; `shields` starts its process in a group of
+/// its own and hangs, ending that group when it is asked to end itself; `chatters` does as `shields` does, but
+/// writes more to its output and its stderr than either pipe holds before it ends that group; `ignores` hangs, its
+/// process and it both ignoring the request to end; `pauses`, whose process is itself, finishes its reply only once
+/// the file named with `.go` is there; and `leaves`, unlike the rest, finishes its reply, and a second later exits,
+/// leaving its process. A second launch writes to the file named with `.before` whether any process was left in the first
+/// launch's group as it started.
+/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops, and only
+/// what a test reads of its stderr is written there, since each system's shell writes its own words there when a
+/// child of its is killed.
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2 SENT=$3
+case "$FIRST" in complains | chatters) ;; *) exec 2> /dev/null ;; esac
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
 first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
 read=0
+# A second launch says whether anything of the first's group was left as it started.
+if [ "$launch" = 2 ] && [ -e "$LAUNCHES.child" ]; then
+    read -r group _ < "$LAUNCHES.child"
+    if kill -0 -- "-$group" 2> /dev/null; then echo left; else echo gone; fi > "$LAUNCHES.before"
+fi
+# Writes the ids of the stand-in's group and of the process it started whole, before the reply it starts, so a test that
+# has seen the reply finds them.
+started() {
+    printf '%s %s\n' "$$" "$1" > "$LAUNCHES.child.part"
+    mv "$LAUNCHES.child.part" "$LAUNCHES.child"
+}
 while read -r message; do
     read=$((read + 1))
     printf '%s\n' "$message" >> "$SENT"
     if first swallows && [ "$read" = 2 ]; then exit 0; fi
+    if first strands || first ignores || first leaves; then
+        if first ignores; then trap '' TERM; fi
+        sleep 600 < /dev/null > /dev/null 2>&1 &
+        started "$!"
+    fi
+    if first abandons; then
+        # On being asked to end, it says whether the stand-in, which has exited, was still unreaped then. The stand-in
+        # waits for it to be ready to be asked, since asked before, it would end without saying.
+        mkfifo "$LAUNCHES.ready"
+        LEADER=$$ sh -c 'trap "if kill -0 $LEADER 2> /dev/null; then echo unreaped; else echo reaped; fi > \"\$0\"; exit" TERM
+            echo > "$1"
+            while :; do sleep 1; done' "$LAUNCHES.asked" "$LAUNCHES.ready" < /dev/null > /dev/null 2>&1 &
+        read -r _ < "$LAUNCHES.ready"
+        started "$!"
+    fi
+    if first lingers; then
+        # It notes each time it is asked to end, and is ready to be before the stand-in goes on.
+        mkfifo "$LAUNCHES.ready"
+        sh -c 'trap "echo asked >> \"\$0\"" TERM
+            echo > "$1"
+            while :; do sleep 1; done' "$LAUNCHES.asked" "$LAUNCHES.ready" < /dev/null > /dev/null 2>&1 &
+        read -r _ < "$LAUNCHES.ready"
+        started "$!"
+    fi
+    if first pauses; then started "$$"; fi
+    if first holds; then
+        sleep 600 < /dev/null 2> /dev/null &
+        started "$!"
+    fi
+    if first shields || first chatters; then
+        # As claude runs a command, in a process group of its own, which it ends when asked to end.
+        own=$(node -e 'const c = require("child_process").spawn("sleep", ["600"], {detached: true, stdio: "ignore"}); console.log(c.pid); c.unref()')
+        trap 'kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        if first chatters; then
+            # Before it ends that, it writes more to its output and its stderr than either pipe holds.
+            trap 'line=0
+                while [ "$line" -lt 2000 ]; do
+                    printf "%0100d\n" "$line"; printf "%0100d\n" "$line" >&2; line=$((line + 1))
+                done
+                kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        fi
+        started "$own"
+    fi
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
@@ -373,12 +1013,17 @@ while read -r message; do
         while [ "$line" -lt 100 ]; do printf 'MARKER-7Q complaint %s\n' "$line" >&2; line=$((line + 1)); done
         exit 3
     fi
-    if first dies; then exit 3; fi
+    if first dies || first abandons || first holds || first lingers; then exit 3; fi
+    if first pauses; then while [ ! -e "$LAUNCHES.go" ]; do sleep 1; done; fi
+    if first hangs || first strands; then exec sleep 600; fi
+    if first shields || first chatters || first ignores; then while :; do sleep 1; done; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
     if first exits; then exit 0; fi
+    # Once its turn has ended.
+    if first leaves; then sleep 1; exit 0; fi
 done
 "#;
 
@@ -569,8 +1214,6 @@ async fn a_kept_adapter_that_fails_after_the_message_is_written_fails_the_turn_a
             (AssistantText, "Two", false),
         ]
     );
-    let user =
-        |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null});
     let launches = given.lock().unwrap().clone();
     assert_eq!(launches, [vec![options(None), user("First"), user("Second")], vec![options(Some("s")), user("Third")]]);
 }

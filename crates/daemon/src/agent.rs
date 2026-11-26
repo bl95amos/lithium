@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{ItemId, ItemKind, ThreadEvent, ThreadId};
+use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, ThreadEvent, ThreadId};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -11,6 +11,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use tokio::sync::{mpsc, oneshot};
 
 /// An agent that answers a thread's messages. The thread runs one turn at a time and never asks which agent it
 /// holds.
@@ -19,6 +20,12 @@ pub trait Agent: Send + 'static {
     /// the returned future does, and any item still open then is completed with it. A turn that fails, or whose
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
     /// given the next message as usual.
+    ///
+    /// The agent may ask the user's permission with [`Turn::ask`], and the user's answer comes from
+    /// [`Turn::from_user`]. The user may interrupt the turn, which `from_user` also reports, and the agent should then
+    /// stop soon. However
+    /// the future ends after that, the turn ends as interrupted, keeping what it reported. A future that has not ended
+    /// a few seconds later is dropped, and the agent must take the next message as usual after that too.
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
 }
 
@@ -58,30 +65,88 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
     TurnFailed(format!("The agent failed unexpectedly: {message}"))
 }
 
-/// A turn in progress. Each report reaches the thread's record and every client as it is made.
+/// A turn in progress. Each report reaches the thread's record and every client as it is made. The record says which
+/// items are still open, so an item ended by the user, as a request is by an answer or an interrupt, is ended once.
 pub struct Turn {
     record: Arc<Record>,
     store: Store,
-    open: Vec<ItemId>,
+    from_user: mpsc::UnboundedReceiver<FromUser>,
+}
+
+/// What the user did that the agent of a running turn must act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromUser {
+    /// Stop the turn.
+    Interrupt,
+    /// The user answered the request [`Turn::ask`] made as the item `request`.
+    Answer { request: ItemId, answer: Answer },
+}
+
+/// How a turn ends.
+pub(crate) enum Ending {
+    Completed,
+    Failed(TurnFailed),
+    /// The user interrupted it, and why it ended, in words for the user.
+    Interrupted(String),
 }
 
 /// An item the agent has started and not yet completed.
 #[must_use = "an item stays open until it is completed"]
 pub struct OpenItem(ItemId);
 
+impl OpenItem {
+    pub fn id(&self) -> ItemId {
+        self.0
+    }
+}
+
 impl Turn {
-    /// Starts the turn that answers the user's `prompt`, which it adds to the thread.
-    pub(crate) fn begin(record: Arc<Record>, store: Store, prompt: &str) -> Self {
-        record.publish(ThreadEvent::TurnStarted);
-        let message = record.start_item(ItemKind::UserMessage, prompt.to_owned());
-        record.publish(ThreadEvent::ItemCompleted { item: message });
-        Self { record, store, open: Vec::new() }
+    /// Starts the turn that answers the waiting message `message`, which joins the conversation, with what fires as
+    /// the user interrupts it; or `None` if the thread's file can no longer be written, as once the store has
+    /// closed: a turn the file never heard of would give the agent a message that is still waiting once the daemon
+    /// comes back.
+    pub(crate) fn begin(record: Arc<Record>, store: Store, message: ItemId) -> Option<(Self, oneshot::Receiver<()>)> {
+        let (from_user, interrupted) = record.begin_turn(message)?;
+        Some((Self { record, store, from_user }, interrupted))
     }
 
-    /// The turn a daemon that stopped left running in the thread, with the items it left open, if there is one.
-    pub(crate) fn interrupted(record: Arc<Record>, store: Store) -> Option<Self> {
-        let open = record.running_turns_open_items()?;
-        Some(Self { record, store, open })
+    /// The turn a daemon that stopped left running in the thread, if there is one.
+    pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
+        record.running_turn()?;
+        Some(Self { record, store, from_user: mpsc::unbounded_channel().1 })
+    }
+
+    /// The next thing the user does that the agent must act on: an interrupt of this turn, or an answer to one of
+    /// its requests, which the thread holds already. An interrupt has already ended the requests that were open, and
+    /// no answer comes after it. It never comes for a turn no one can interrupt.
+    pub async fn from_user(&mut self) -> FromUser {
+        match self.from_user.recv().await {
+            Some(action) => action,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Asks the user's permission to use a tool, in the one line `text`, about the tool call `call` if the agent has
+    /// started it, and only to be allowed deliberately if `deliberate`, as [`ItemKind::PermissionRequest`] says,
+    /// showing `input`, the input the tool would run with, as text, if the agent has it to show. The request is an
+    /// item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no longer needs the
+    /// answer fails it, and a request still open when the turn ends fails with it. A request asked after the user
+    /// interrupted the turn is never answered, and ends at once.
+    pub async fn ask(
+        &mut self,
+        text: &str,
+        call: Option<&OpenItem>,
+        deliberate: bool,
+        input: Option<&str>,
+    ) -> OpenItem {
+        let input = match input {
+            Some(input) => Some(self.kept("text/plain", input.as_bytes().to_vec()).await.unwrap_or_else(|error| {
+                let missing = format!("The daemon could not keep the input this would run with: {error}");
+                Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
+            })),
+            None => None,
+        };
+        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate, input))
     }
 
     /// The thread the turn is in.
@@ -91,9 +156,8 @@ impl Turn {
 
     /// Starts an item that holds `text` so far.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
-        let id = self.record.start_item(kind, text.to_owned());
-        self.open.push(id);
-        OpenItem(id)
+        let text = text.to_owned();
+        OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
@@ -105,11 +169,15 @@ impl Turn {
     /// hash, and the conversation refers to that file. The error says why the content could not be kept, and the
     /// item is then left without it.
     pub async fn attach(&mut self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
-        let (store, media_type) = (self.store.clone(), media_type.to_owned());
-        let kept = tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await;
-        let attachment = kept.map_err(io::Error::other)??;
+        let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
+    }
+
+    /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.
+    async fn kept(&self, media_type: &str, content: Vec<u8>) -> io::Result<Attachment> {
+        let (store, media_type) = (self.store.clone(), media_type.to_owned());
+        tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await.map_err(io::Error::other)?
     }
 
     /// Keeps `kept` in the thread's record for the thread's agent, in place of whatever it kept before, such as the
@@ -120,32 +188,31 @@ impl Turn {
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {
-        self.close(item, ThreadEvent::ItemCompleted { item });
+        self.record.end(item, ThreadEvent::ItemCompleted { item });
     }
 
     /// Completes the item as one that ended in failure.
     pub fn fail(&mut self, OpenItem(item): OpenItem) {
-        self.close(item, ThreadEvent::ItemFailed { item });
+        self.record.end(item, ThreadEvent::ItemFailed { item });
     }
 
-    fn close(&mut self, item: ItemId, event: ThreadEvent) {
-        self.open.retain(|id| *id != item);
-        self.record.publish(event);
-    }
-
-    /// Ends the turn as `outcome` says. The items the agent left open are completed, and those of a failed turn
-    /// fail with it, since they never finished; a failure then says why in an item of its own.
-    pub(crate) fn finish(self, outcome: Result<(), TurnFailed>) {
-        for item in self.open {
-            self.record.publish(match outcome {
-                Ok(()) => ThreadEvent::ItemCompleted { item },
-                Err(_) => ThreadEvent::ItemFailed { item },
-            });
+    /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
+    /// or was interrupted fail with it, since they never finished, as do requests no one answered; an item of its own
+    /// then says why the turn ended.
+    pub(crate) fn finish(self, ending: Ending) {
+        let why = match ending {
+            Ending::Completed => None,
+            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
+            Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
+        };
+        self.record.end_open(|item, kind| match why {
+            None if kind != ItemKind::PermissionRequest => ThreadEvent::ItemCompleted { item },
+            _ => ThreadEvent::ItemFailed { item },
+        });
+        if let Some((kind, why)) = why {
+            let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why });
+            self.record.publish(ThreadEvent::ItemCompleted { item });
         }
-        if let Err(TurnFailed(reason)) = outcome {
-            let failure = self.record.start_item(ItemKind::Failure, reason);
-            self.record.publish(ThreadEvent::ItemCompleted { item: failure });
-        }
-        self.record.publish(ThreadEvent::TurnCompleted);
+        self.record.end_turn();
     }
 }

@@ -1,6 +1,11 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
-// options for one query(), passed on untouched; each later line is a user message for its prompt. Every message
-// the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter exits. A failure of the
+// options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
+// line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
+// daemon's answer to a permission request; or else a user message for its prompt. Every message the SDK yields goes
+// to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
+// adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
+// callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
+// request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
 // adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
 // to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -24,8 +29,11 @@ const lines = readLines(process.stdin);
 // Output fails only once the daemon has stopped reading, and so there is no one left to tell.
 process.stdout.on("error", () => process.exit(1));
 
+// Once the adapter has failed, the failure stays its last line, whatever the SDK yields after it.
+let failed = false;
+
 function write(message) {
-  process.stdout.write(JSON.stringify(message) + "\n");
+  if (!failed) process.stdout.write(JSON.stringify(message) + "\n");
 }
 
 /** Exits with `code` once every line written before has reached stdout. */
@@ -35,6 +43,7 @@ function exit(code) {
 
 function fail(message) {
   write({ type: "adapter_error", message });
+  failed = true;
   exit(1);
 }
 
@@ -52,19 +61,63 @@ function parse(line) {
   }
 }
 
+// The user messages the daemon sent that the prompt has yet to yield, and how to wake a prompt waiting for one.
+const waiting = [];
+let wake = () => {};
+let inputEnded = false;
+
 async function* prompt() {
+  for (;;) {
+    if (waiting.length > 0) yield waiting.shift();
+    else if (inputEnded) return;
+    else await new Promise((resolve) => (wake = resolve));
+  }
+}
+
+// The permission requests the daemon has yet to answer, by the id the adapter gave each.
+const asking = new Map();
+let asked = 0;
+
+function canUseTool(toolName, input, { signal, ...options }) {
+  const id = ++asked;
+  write({ type: "permission_request", id, tool_name: toolName, input, options });
+  // Once withdrawn, the request's promise is left unsettled: the SDK no longer waits for it.
+  signal.addEventListener("abort", () => {
+    if (asking.delete(id)) write({ type: "permission_withdrawn", id });
+  });
+  return new Promise((resolve) => asking.set(id, resolve));
+}
+
+/** Hands each line after the options to `conversation`, the query, or to its prompt, until the input ends. */
+async function dispatch(conversation) {
   for await (const line of lines) {
     const message = parse(line);
     if (message === undefined) return;
-    yield message;
+    if (message.type === "interrupt") {
+      // The SDK refuses an interrupt once its query has closed, or if claude does, as for one that came just after
+      // the turn it was meant for ended. Either way there is nothing left to stop, and a query that has closed says so
+      // itself.
+      conversation.interrupt().catch(() => {});
+    } else if (message.type === "permission_result") {
+      // A request withdrawn before its answer came has gone.
+      asking.get(message.id)?.(message.result);
+      asking.delete(message.id);
+    } else {
+      waiting.push(message);
+      wake();
+    }
   }
+  inputEnded = true;
+  wake();
 }
 
 const first = await lines.next();
 const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
-    for await (const message of query({ prompt: prompt(), options })) write(message);
+    const conversation = query({ prompt: prompt(), options: { ...options, canUseTool } });
+    dispatch(conversation);
+    for await (const message of conversation) write(message);
     // The prompt is still waiting on stdin, which the daemon leaves open between turns.
     exit(0);
   } catch (error) {
