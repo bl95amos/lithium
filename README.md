@@ -2,15 +2,16 @@
 
 Null Code runs coding agents across one person's machines and shows them in a terminal interface. A daemon on each machine owns that machine's agents, state, worktrees, and terminals, and the interface is a client of it.
 
-Null Code is a working name. Today the daemon serves one thread answered by a built-in test agent, which replies to every message with the same text, streamed in pieces.
+Null Code is a working name. Today the interface starts a thread on an agent the daemon knows by name, working in a folder, or opens a thread the daemon already has, and holds a conversation with it. The daemon knows two agents: `claude`, which is Claude Code reached through Anthropic's Agent SDK, and `test`, a built-in test agent that replies to every message with the same text, streamed in pieces.
 
 ## Layout
 
-The repository is one Cargo workspace with three crates.
+The repository is one Cargo workspace with three crates, and one adapter.
 
 - `crates/protocol` (`nullcode-protocol`) holds the messages the daemon and its clients exchange and how they are framed: one JSON message per line, each side opening with a hello that names its protocol version. It opens no sockets, so another transport can carry the same lines. The crate's documentation describes the conversation in full.
-- `crates/daemon` (`nullcoded`) serves threads over a local Unix socket. Each agent sits behind one `Agent` interface and reports a turn as items that start, receive appended text and attachments, and complete. The daemon applies every change to its record of the thread, appends it to the thread's file, and hands the same change to each connected client, so a client holds a snapshot plus the changes since, never a full copy per update.
+- `crates/daemon` (`nullcoded`) serves threads over a local Unix socket. Each agent sits behind one `Agent` interface and reports a turn as items that start, receive appended text and attachments, and complete or fail; a turn that fails, or whose agent panics, ends with the reason in the conversation, and the thread takes the next message as usual. The daemon finds each agent by name in a table it is given at start. It applies every change to its record of the thread, appends it to the thread's file, and hands the same change to each connected client, so a client holds a snapshot plus the changes since, never a full copy per update.
 - `crates/tui` (`nullcode`) is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
+- `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread, sends it the SDK's options and each user message as lines of JSON, and reads back every message the SDK yields, one per line. The daemon decides the options and translates each message into the conversation; recorded sessions replay through that translation in the daemon's tests, under `crates/daemon/tests/fixtures/claude`. The adapter's stderr never reaches the daemon's log: the daemon keeps the end of it to show in a turn the adapter fails, and logs only that the adapter wrote there. The adapter is Null Code's own part, so it runs with only the `PATH` of the daemon's environment, and no switch of Node's or the SDK's that would have it write a debug log, a trace, or a profile can reach it. `claude` runs in the daemon's whole environment, which the daemon hands the SDK in the options.
 
 ## Building
 
@@ -22,6 +23,14 @@ bin/fetch-opentui
 
 The script downloads the archive for this machine (Linux x86-64 or macOS on Apple silicon), checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`, which `.cargo/config.toml` points the build at. Nothing is installed outside the repository.
 
+The Claude adapter needs Node and the Agent SDK, at the version its lockfile pins. Install it once, inside the repository:
+
+```sh
+(cd adapters/claude && npm ci)
+```
+
+Its `.npmrc` leaves out the SDK's peer dependencies, which the SDK's main entry carries inside it, and the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use, and Null Code stores no credential of its own.
+
 ## Running
 
 Start the daemon, then the interface in another terminal:
@@ -31,9 +40,13 @@ cargo run --bin nullcoded
 cargo run --bin nullcode
 ```
 
-They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path.
+`nullcode [--agent <name>] [<folder>]` starts a thread working in `<folder>`, the current directory unless given, on the agent the daemon knows as `<name>`, or on the daemon's first agent, `claude`, when no name is given. `nullcode --thread <id>` opens a thread the daemon already has, by the id the interface's top bar shows. Claude works there as `claude` would, with its own system prompt and the user's, project's, and local settings, in the default permission mode; until the interface can answer permission requests, Claude Code refuses whatever would ask for one. The daemon finds `node` and `claude` on its own `PATH`.
 
-The daemon keeps its threads in `nullcode` in `$XDG_STATE_HOME`, or in `~/.local/state/nullcode` where that is unset, on macOS as on Linux. Set `NULLCODE_STATE_DIR` to use another directory. The directory is made private to the user, and one daemon at a time may use it. Each thread is one file, `threads/<id>.jsonl`: a header line naming the file's format version, the thread, and its agent, then the changes that made the thread, one JSON object per line, only ever appended. An image or an output an agent attaches is kept once in `content/`, in a file named by the content's SHA-256, and the conversation refers to it by that hash, its size, and its media type, keeping the opening of a long text as a preview; text of up to 8 KiB stays in the conversation whole. A daemon that is stopped or killed comes back with every thread as it was; a turn it was in the middle of ends there, keeping what had been written of it, which is everything but about the last second of a reply. A thread's file is synced to disk when the daemon stops, not after each turn: a sync costs the filesystem a fixed amount however little it syncs, so syncing each turn would write many times what a short turn keeps. A power cut can therefore lose the changes the system had not yet written back, about the last half minute; a content file is synced before anything refers to it, so a conversation never refers to content the disk lacks. A file this daemon cannot read is reported and left as it is. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
+They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. Neither program writes conversation content to its log, which is stderr: a line it cannot read is reported by where it is and how it fails, never by what it holds, and a panic by where it happened.
+
+The daemon keeps its threads in `nullcode` in `$XDG_STATE_HOME`, or in `~/.local/state/nullcode` where that is unset, on macOS as on Linux. Set `NULLCODE_STATE_DIR` to use another directory. The directory is made private to the user, and one daemon at a time may use it. Each thread is one file, `threads/<id>.jsonl`: a header line naming the file's format version, the thread, the name its agent is registered under, and its folder, then the changes that made the thread, one JSON object per line, only ever appended. Among the changes is what the agent keeps for itself, which no client sees and the agent is handed when the daemon next loads the thread; Claude keeps its session's identifier there, so a thread resumes its session after the daemon restarts. An image or an output an agent attaches is kept once in `content/`, in a file named by the content's SHA-256, and the conversation refers to it by that hash, its size, and its media type, keeping the opening of a long text as a preview; text of up to 8 KiB stays in the conversation whole. A daemon that is stopped or killed comes back with every thread as it was; a turn it was in the middle of fails there, saying the daemon stopped during it, and keeps what had been written of it, which is everything but about the last second of a reply. A thread's file is synced to disk when the daemon stops, not after each turn: a sync costs the filesystem a fixed amount however little it syncs, so syncing each turn would write many times what a short turn keeps. A power cut can therefore lose the changes the system had not yet written back, about the last half minute; a content file is synced before anything refers to it, so a conversation never refers to content the disk lacks. While a thread's file cannot be written, as when the disk is full, the thread takes no new message: each is answered by a failed turn that says why, and once the file can be written again it catches up on everything since, and messages are answered again. A thread file this daemon cannot read, or whose agent is not registered with this daemon, is reported and left as it is, and the other threads load.
+
+In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
 
 ## Measuring
 
@@ -49,4 +62,4 @@ It runs the daemon's storage through two loads, the built-in agent's short repli
 bin/check
 ```
 
-It fetches the native library if it is missing, then checks formatting, runs Clippy with warnings denied, and runs every test.
+It fetches the native library if it is missing, then checks formatting, runs Clippy with warnings denied, runs every test, and runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK installed nor a network nor a login.

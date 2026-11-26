@@ -13,7 +13,7 @@
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, Thread, ThreadEvent, decode, encode,
 };
-use nullcoded::{Agent, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{Agent, Agents, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     ];
     for Load { name, description, agent, turns } in loads {
         let directory = root.join(name);
-        let measured = measure(&directory, agent(), turns);
+        let measured = measure(&directory, Agents::new().register(name, move |_, _| agent()), name, turns);
         let _ = std::fs::remove_dir_all(&directory);
         match measured {
             Ok(measurement) => measurement.print(description),
@@ -114,17 +114,20 @@ impl Measurement {
     }
 }
 
-fn measure(directory: &Path, agent: Box<dyn Agent>, turns: usize) -> std::io::Result<Measurement> {
+/// Measures `turns` turns of a thread on the agent registered in `agents` as `agent`.
+fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::io::Result<Measurement> {
     let socket_path = std::env::temp_dir().join(format!("nullcode-measure-{}.sock", std::process::id()));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
     let before = counter::bytes_written()?;
     let store = Store::open(directory)?;
+    // The thread works in its own state directory, which is there now, named as the daemon names a folder.
+    let folder = std::fs::canonicalize(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
-        let daemon = tokio::spawn(serve(socket, store.clone(), agent));
+        let daemon = tokio::spawn(serve(socket, store.clone(), agents));
         let writeback = tokio::spawn(write_back(directory.join("threads")));
-        let thread = converse(&socket_path, turns).await;
+        let thread = converse(&socket_path, agent, &folder, turns).await;
         daemon.abort();
         writeback.abort();
         Ok::<_, std::io::Error>((thread?, started.elapsed()))
@@ -173,9 +176,9 @@ async fn write_back(threads: PathBuf) {
     }
 }
 
-/// Sends `turns` messages as a client, each once the last is answered, and returns the thread as the client holds
-/// it at the end.
-async fn converse(socket: &Path, turns: usize) -> std::io::Result<Thread> {
+/// Starts a thread on `agent` in `folder` and sends it `turns` messages as a client, each once the last is answered,
+/// and returns the thread as the client holds it at the end.
+async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> std::io::Result<Thread> {
     let (reader, mut writer) = UnixStream::connect(socket).await?.into_split();
     let mut lines = BufReader::new(reader).lines();
     let mut next = async || -> std::io::Result<String> {
@@ -183,8 +186,11 @@ async fn converse(socket: &Path, turns: usize) -> std::io::Result<Thread> {
     };
     writer.write_all(&encode(&Hello::current())).await?;
     let _: Hello = decode(&next().await?)?;
-    let DaemonMessage::Snapshot { mut thread } = decode(&next().await?)? else {
-        return Err(std::io::Error::other("the daemon did not open with the thread"));
+    let folder = folder.to_str().ok_or(std::io::Error::other("the state directory's path is not UTF-8"))?;
+    let start = ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() };
+    writer.write_all(&encode(&start)).await?;
+    let DaemonMessage::Opened { mut thread } = decode(&next().await?)? else {
+        return Err(std::io::Error::other("the daemon did not start the thread"));
     };
     let mut words = Words::new(7);
     for _ in 0..turns {
@@ -199,6 +205,7 @@ async fn converse(socket: &Path, turns: usize) -> std::io::Result<Thread> {
                     }
                 }
                 DaemonMessage::Snapshot { thread: snapshot } => thread = snapshot,
+                other => return Err(std::io::Error::other(format!("the daemon sent {other:?} mid-turn"))),
             }
         }
     }
@@ -222,44 +229,41 @@ impl Default for Working {
 }
 
 impl Agent for Working {
-    fn name(&self) -> &str {
-        "Working agent"
-    }
-
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let reply = self.words.prose(1_500, 6_000);
             stream(turn, &reply).await;
             if self.turns.is_multiple_of(3) {
-                let output = turn.start_item(ItemKind::AssistantText);
+                let output = turn.start_item(ItemKind::AssistantText, "");
                 turn.append(&output, "Ran the test suite.");
                 let long = self.words.output(20_000, 60_000);
                 turn.attach(&output, "text/plain", long.into_bytes()).await.expect("keep the output");
                 turn.complete(output);
             }
             if self.turns.is_multiple_of(4) {
-                let output = turn.start_item(ItemKind::AssistantText);
+                let output = turn.start_item(ItemKind::AssistantText, "");
                 turn.append(&output, "Checked the formatting.");
                 let short = self.words.output(200, 600);
                 turn.attach(&output, "text/plain", short.into_bytes()).await.expect("keep the output");
                 turn.complete(output);
             }
             if self.turns.is_multiple_of(5) {
-                let shot = turn.start_item(ItemKind::AssistantText);
+                let shot = turn.start_item(ItemKind::AssistantText, "");
                 turn.append(&shot, "Took a screenshot.");
                 let screenshot = self.screenshots[self.turns / 5 % 3].clone();
                 turn.attach(&shot, "image/png", screenshot).await.expect("keep the screenshot");
                 turn.complete(shot);
                 stream(turn, &self.words.prose(400, 1_500)).await;
             }
+            Ok(())
         })
     }
 }
 
 /// Streams `text` to a new item a piece at a time, about 65 pieces a second, as a provider streams tokens.
 async fn stream(turn: &mut Turn, text: &str) {
-    let item = turn.start_item(ItemKind::AssistantText);
+    let item = turn.start_item(ItemKind::AssistantText, "");
     for piece in text.split_inclusive([' ', '\n']) {
         tokio::time::sleep(Duration::from_millis(15)).await;
         turn.append(&item, piece);

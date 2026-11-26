@@ -1,167 +1,94 @@
-//! The daemon and its test agent, served over a real Unix socket and driven as a client drives them.
+//! The daemon and its agents, served over a real Unix socket and driven as a client drives them.
 
+mod client;
+
+use ItemState::{Complete, Failed};
+use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent, ThreadId, decode,
-    encode,
+    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+    decode, encode,
 };
-use nullcoded::{Agent, LocalSocket, REPLY, Store, TestAgent, Turn, TurnFuture, serve};
-use std::future::Future;
+use nullcoded::{Agent, Agents, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// A socket path in a directory of its own, removed with the directory when dropped.
-struct SocketPath(PathBuf);
+/// The agents most tests serve: `test`, whose test agent waits `piece_delay` before each piece, and `fails` and
+/// `panics`, each a [`Flaky`] agent that breaks as it says.
+fn agents(piece_delay: Duration) -> Agents {
+    Agents::new()
+        .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("panics at once", |folder, _| Box::new(Flaky::new(Break::PanicsAtOnce, folder)))
+}
 
-impl SocketPath {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "nullcoded-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        Self(directory.join("nullcoded.sock"))
-    }
+/// An agent whose first turn starts a reply and then breaks, and whose later turns reply with the folder it was
+/// made for.
+struct Flaky {
+    breaks: Break,
+    folder: PathBuf,
+    turns: u32,
+}
 
-    /// The daemon's state directory, beside the socket.
-    fn state(&self) -> PathBuf {
-        self.0.parent().unwrap().join("state")
+enum Break {
+    Fails,
+    Panics,
+    /// In the call that starts the turn, before there is a future to poll.
+    PanicsAtOnce,
+}
+
+impl Flaky {
+    fn new(breaks: Break, folder: &Path) -> Self {
+        Self { breaks, folder: folder.to_owned(), turns: 0 }
     }
 }
 
-impl Drop for SocketPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
-    }
-}
-
-/// Serves a daemon whose test agent waits `piece_delay` before each piece, until the test's runtime ends.
-fn start_daemon(path: &Path, piece_delay: Duration) {
-    let socket = LocalSocket::bind(path).expect("bind the socket");
-    let store = Store::open(&path.parent().unwrap().join("state")).expect("open the state");
-    tokio::spawn(serve(socket, store, Box::new(TestAgent::new(piece_delay))));
-}
-
-/// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
-/// process would.
-struct Run {
-    runtime: tokio::runtime::Runtime,
-    store: Store,
-}
-
-impl Run {
-    fn start(path: &SocketPath, agent: impl Agent) -> Self {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let store = Store::open(&path.state()).expect("open the state");
-        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        runtime.spawn(serve(socket, store.clone(), Box::new(agent)));
-        Self { runtime, store }
-    }
-
-    fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
-    }
-
-    /// Stops the daemon as a signal does: what it held back is written, and the disk has it all.
-    fn stop(self) {
-        self.store.close();
-    }
-
-    /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
-    fn kill(self) {}
-}
-
-struct Client {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
-}
-
-impl Client {
-    async fn connect(path: &Path) -> Self {
-        let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
-        Self { lines: BufReader::new(reader).lines(), writer }
-    }
-
-    /// Exchanges hellos and returns the thread the daemon opens with.
-    async fn join(path: &Path) -> (Self, Thread) {
-        let mut client = Self::connect(path).await;
-        client.write(&encode(&Hello::current())).await;
-        assert_eq!(decode::<Hello>(&client.line().await.unwrap()).unwrap(), Hello::current());
-        let Some(DaemonMessage::Snapshot { thread }) = client.message().await else {
-            panic!("the daemon did not open with a snapshot");
-        };
-        (client, thread)
-    }
-
-    async fn send(&mut self, message: ClientMessage) {
-        self.write(&encode(&message)).await;
-    }
-
-    async fn write(&mut self, line: &[u8]) {
-        self.writer.write_all(line).await.expect("write");
-    }
-
-    /// The next line, or `None` once the daemon closes the connection.
-    async fn line(&mut self) -> Option<String> {
-        tokio::time::timeout(Duration::from_secs(5), self.lines.next_line())
-            .await
-            .expect("the daemon answers within five seconds")
-            .expect("read")
-    }
-
-    async fn message(&mut self) -> Option<DaemonMessage> {
-        Some(decode(&self.line().await?).expect("decode"))
-    }
-
-    /// The thread's events until its turn completes, the completion included.
-    async fn events_until_turn_completes(&mut self, thread: ThreadId) -> Vec<ThreadEvent> {
-        let mut events = Vec::new();
-        while events.last() != Some(&ThreadEvent::TurnCompleted) {
-            match self.message().await {
-                Some(DaemonMessage::Event { thread: id, event }) if id == thread => events.push(event),
-                other => panic!("expected an event of thread {thread:?}, got {other:?}"),
-            }
+impl Agent for Flaky {
+    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if self.turns == 0 && matches!(self.breaks, Break::PanicsAtOnce) {
+            self.turns += 1;
+            panic!("the flaky agent broke at once");
         }
-        events
+        Box::pin(async move {
+            self.turns += 1;
+            let reply = turn.start_item(ItemKind::AssistantText, "Working");
+            if self.turns == 1 {
+                match self.breaks {
+                    Break::Fails => return Err(TurnFailed("The model is overloaded.".to_owned())),
+                    Break::Panics => panic!("the flaky agent broke"),
+                    Break::PanicsAtOnce => unreachable!("it broke before"),
+                }
+            }
+            turn.append(&reply, &format!(" in {}", self.folder.display()));
+            turn.complete(reply);
+            Ok(())
+        })
     }
+}
+
+fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
 fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
     Thread {
-        id: thread.id,
-        agent: "Test agent".to_owned(),
         items: vec![
-            Item {
-                id: ItemId(0),
-                kind: ItemKind::UserMessage,
-                text: message.to_owned(),
-                attachments: Vec::new(),
-                complete: true,
-            },
-            Item {
-                id: ItemId(1),
-                kind: ItemKind::AssistantText,
-                text: REPLY.to_owned(),
-                attachments: Vec::new(),
-                complete: true,
-            },
+            item(0, ItemKind::UserMessage, message, Complete),
+            item(1, ItemKind::AssistantText, REPLY, Complete),
         ],
         turn_running: false,
+        ..thread.clone()
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     let path = SocketPath::new();
-    start_daemon(&path.0, Duration::ZERO);
-    let (mut client, thread) = Client::join(&path.0).await;
-    assert_eq!(thread, Thread::new(thread.id, "Test agent"));
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned() }).await;
     let events = client.events_until_turn_completes(thread.id).await;
@@ -192,10 +119,10 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_that_joins_mid_reply_ends_with_the_whole_conversation() {
+async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation() {
     let path = SocketPath::new();
-    start_daemon(&path.0, Duration::from_millis(10));
-    let (mut first, thread) = Client::join(&path.0).await;
+    start_daemon(&path, agents(Duration::from_millis(10)));
+    let (mut first, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     first.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned() }).await;
     // Wait for the first piece of the reply.
     loop {
@@ -204,8 +131,12 @@ async fn a_client_that_joins_mid_reply_ends_with_the_whole_conversation() {
         }
     }
 
-    let (mut late, mut seen) = Client::join(&path.0).await;
-    assert!(seen.turn_running && !seen.items[1].complete, "the late client joined after the reply: {seen:?}");
+    let mut late = Client::join(&path.0).await;
+    let mut seen = late.open(thread.id).await;
+    assert!(
+        seen.turn_running && seen.items[1].state == ItemState::Open,
+        "the late client opened it after the reply: {seen:?}"
+    );
     for event in late.events_until_turn_completes(thread.id).await {
         seen.apply(&event);
     }
@@ -214,9 +145,161 @@ async fn a_client_that_joins_mid_reply_ends_with_the_whole_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_resolved() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let folder = std::env::temp_dir().join(format!("nullcoded-folder-test-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("real")).unwrap();
+    let _ = std::fs::remove_file(folder.join("link"));
+    std::os::unix::fs::symlink(folder.join("real"), folder.join("link")).unwrap();
+    let mut client = Client::join(&path.0).await;
+
+    let first = client.start("fails", folder.join("link").to_str().unwrap()).await;
+    let second = client.start("test", &temp_folder()).await;
+    let mut seen = first.clone();
+    client.exchange(&mut seen, "First").await;
+    client.exchange(&mut seen, "Second").await;
+    let real = std::fs::canonicalize(folder.join("real")).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let real = real.to_str().unwrap();
+    assert_eq!(first, Thread::new(first.id, "fails", real));
+    assert_eq!(second, Thread::new(second.id, "test", temp_folder()));
+    assert_ne!(first.id, second.id);
+    assert_eq!(seen.items.last().unwrap().text, format!("Working in {real}"), "the agent works elsewhere");
+}
+
+/// Which agent a client gets by default is the daemon's to say, so no client names a provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_registered() {
+    let path = SocketPath::new();
+    let agents = Agents::new()
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)));
+    start_daemon(&path, agents);
+    let mut client = Client::join(&path.0).await;
+
+    client.send(ClientMessage::Start { agent: None, folder: temp_folder() }).await;
+
+    match client.message().await {
+        Some(DaemonMessage::Opened { thread }) => assert_eq!(thread, Thread::new(thread.id, "panics", temp_folder())),
+        other => panic!("the thread was not started: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let file = std::env::temp_dir().join(format!("nullcoded-not-a-folder-{}", std::process::id()));
+    std::fs::write(&file, "").unwrap();
+    let mut client = Client::join(&path.0).await;
+
+    let mut reasons = Vec::new();
+    for message in [
+        ClientMessage::Start { agent: Some("codex".to_owned()), folder: temp_folder() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: "relative/path".to_owned() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: "/no/such/folder/anywhere".to_owned() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: file.to_str().unwrap().to_owned() },
+        ClientMessage::Open { thread: ThreadId(41) },
+    ] {
+        client.send(message).await;
+        match client.message().await {
+            Some(DaemonMessage::Refused { reason }) => reasons.push(reason),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    let started = client.start("test", &temp_folder()).await;
+    std::fs::remove_file(&file).unwrap();
+
+    let expected = [
+        "no agent named \"codex\"; it has fails, panics, panics at once, test",
+        "is not an absolute path",
+        "cannot open the folder /no/such/folder/anywhere",
+        "is not a folder",
+        "no thread 41",
+    ];
+    for (reason, expected) in reasons.iter().zip(expected) {
+        assert!(reason.contains(expected), "{reason:?} does not say {expected:?}");
+    }
+    assert_eq!(started, Thread::new(started.id, "test", temp_folder()));
+}
+
+/// A turn that ends in failure must not leave the thread working forever, or swallow the messages after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_fails_says_why_and_the_thread_answers_the_next_message() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+
+    let thread = two_turns(&path.0, "fails").await;
+
+    assert_eq!(
+        thread.items,
+        [
+            item(0, ItemKind::UserMessage, "First", Complete),
+            item(1, ItemKind::AssistantText, "Working", Failed),
+            item(2, ItemKind::Failure, "The model is overloaded.", Complete),
+            item(3, ItemKind::UserMessage, "Second", Complete),
+            item(4, ItemKind::AssistantText, &format!("Working in {}", temp_folder()), Complete),
+        ]
+    );
+    assert!(!thread.turn_running);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+
+    let thread = two_turns(&path.0, "panics").await;
+
+    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Failed),
+            (ItemKind::Failure, Complete),
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Complete),
+        ]
+    );
+    assert!(thread.items[2].text.contains("the flaky agent broke"), "{:?}", thread.items[2].text);
+    assert_eq!(thread.items[4].text, format!("Working in {}", temp_folder()));
+    assert!(thread.items.iter().all(|item| item.state != ItemState::Open) && !thread.turn_running, "{thread:?}");
+}
+
+/// An agent can panic in the call that starts its turn as well as in the turn itself, and either is the same failed
+/// turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_agent_panics_as_it_starts_fails_and_the_thread_answers_the_next_message() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+
+    let thread = two_turns(&path.0, "panics at once").await;
+
+    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
+    use ItemKind::{AssistantText, Failure, UserMessage};
+    assert_eq!(
+        kinds,
+        [(UserMessage, Complete), (Failure, Complete), (UserMessage, Complete), (AssistantText, Complete)]
+    );
+    assert!(thread.items[1].text.contains("the flaky agent broke at once"), "{:?}", thread.items[1].text);
+    assert!(!thread.turn_running, "{thread:?}");
+}
+
+/// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.
+async fn two_turns(path: &Path, agent: &str) -> Thread {
+    let (mut client, mut thread) = Client::with_thread(path, agent, &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    client.exchange(&mut thread, "Second").await;
+    thread
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_client_of_another_protocol_gets_the_daemons_hello_and_nothing_more() {
     let path = SocketPath::new();
-    start_daemon(&path.0, Duration::ZERO);
+    start_daemon(&path, agents(Duration::ZERO));
     let mut client = Client::connect(&path.0).await;
 
     client.write(&encode(&Hello { protocol: Hello::current().protocol + 1 })).await;
@@ -228,13 +311,13 @@ async fn a_client_of_another_protocol_gets_the_daemons_hello_and_nothing_more() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_daemon_cannot_take_the_socket_of_a_running_one() {
     let path = SocketPath::new();
-    start_daemon(&path.0, Duration::ZERO);
+    start_daemon(&path, agents(Duration::ZERO));
 
     let second = LocalSocket::bind(&path.0);
 
     assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::AddrInUse));
-    let (_client, thread) = Client::join(&path.0).await;
-    assert_eq!(thread, Thread::new(thread.id, "Test agent"));
+    let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
 }
 
 /// Who may connect is the kernel's report of the peer, so a directory others can enter is no reason to refuse.
@@ -246,54 +329,81 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
     std::fs::create_dir(directory).unwrap();
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    start_daemon(&path.0, Duration::ZERO);
+    start_daemon(&path, agents(Duration::ZERO));
 
-    let (_client, thread) = Client::join(&path.0).await;
-    assert_eq!(thread, Thread::new(thread.id, "Test agent"));
+    let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
 }
 
 #[test]
-fn a_conversation_comes_back_whole_after_the_daemon_stops_and_its_next_items_take_new_ids() {
+fn a_thread_reopened_by_id_after_the_daemon_stops_comes_back_whole_and_answers_with_new_ids() {
     let path = SocketPath::new();
-    let first = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let first = Run::start(&path, agents(Duration::ZERO));
     let before = first.block_on(async {
-        let (mut client, mut thread) = Client::join(&path.0).await;
-        for text in ["One", "Two"] {
-            client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
-            for event in client.events_until_turn_completes(thread.id).await {
-                thread.apply(&event);
-            }
-        }
+        let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+        client.exchange(&mut thread, "One").await;
+        client.exchange(&mut thread, "Two").await;
         thread
     });
     first.stop();
 
-    let second = Run::start(&path, TestAgent::new(Duration::ZERO));
-    let (after, started) = second.block_on(async {
-        let (mut client, thread) = Client::join(&path.0).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "Three".to_owned() }).await;
-        let events = client.events_until_turn_completes(thread.id).await;
-        let started: Vec<ItemId> = events
-            .iter()
-            .filter_map(|event| match event {
-                ThreadEvent::ItemStarted { item, .. } => Some(*item),
-                _ => None,
-            })
-            .collect();
-        (thread, started)
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let (after, answered) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(before.id).await;
+        let after = thread.clone();
+        client.exchange(&mut thread, "Three").await;
+        (after, thread)
     });
 
     assert_eq!(before.items.len(), 4, "the first run did not hold two exchanges: {before:?}");
     assert_eq!(after, before);
-    assert_eq!(started, [ItemId(4), ItemId(5)]);
+    let answer: Vec<_> = answered.items[4..].iter().map(|item| (item.id, item.text.as_str())).collect();
+    assert_eq!(answer, [(ItemId(4), "Three"), (ItemId(5), REPLY)]);
+}
+
+/// A thread whose agent this daemon lacks may belong to a daemon that has it, so loading must not touch its file,
+/// not even to fail the turn it was cut off in.
+#[test]
+fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others_load() {
+    let path = SocketPath::new();
+    let first =
+        Run::start(&path, agents(Duration::ZERO).register("gone", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
+    let (kept, orphan) = first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut kept = client.start("test", &temp_folder()).await;
+        let mut orphan = client.start("gone", &temp_folder()).await;
+        client.exchange(&mut kept, "One").await;
+        client.exchange(&mut orphan, "One").await;
+        (kept, orphan)
+    });
+    first.stop();
+    let orphan_file = path.state().join("threads").join(format!("{}.jsonl", orphan.id.0));
+    let mut contents = std::fs::read_to_string(&orphan_file).unwrap();
+    contents.push_str("{\"type\":\"turn_started\"}\n");
+    std::fs::write(&orphan_file, &contents).unwrap();
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let (refused, answered) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Open { thread: orphan.id }).await;
+        let refused = client.message().await;
+        let mut thread = client.open(kept.id).await;
+        client.exchange(&mut thread, "Two").await;
+        (refused, thread)
+    });
+
+    assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the orphan was opened: {refused:?}");
+    assert_eq!(std::fs::read_to_string(&orphan_file).unwrap(), contents, "the orphan's file was changed");
+    assert_eq!(answered.items.last().unwrap().text, REPLY);
 }
 
 #[test]
-fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_kept_and_answers_again() {
+fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_kept_and_answers_again() {
     let path = SocketPath::new();
-    let first = Run::start(&path, TestAgent::new(Duration::from_millis(40)));
-    first.block_on(async {
-        let (mut client, thread) = Client::join(&path.0).await;
+    let first = Run::start(&path, agents(Duration::from_millis(40)));
+    let id = first.block_on(async {
+        let (mut client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.send(ClientMessage::Send { thread: thread.id, text: "Hi".to_owned() }).await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
         let mut pieces = 0;
@@ -302,40 +412,52 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_ke
                 pieces += 1;
             }
         }
+        thread.id
     });
     first.kill();
 
-    let second = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let second = Run::start(&path, agents(Duration::ZERO));
     let (recovered, answered) = second.block_on(async {
-        let (mut client, mut thread) = Client::join(&path.0).await;
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
         let recovered = thread.clone();
-        client.send(ClientMessage::Send { thread: thread.id, text: "Again".to_owned() }).await;
-        for event in client.events_until_turn_completes(thread.id).await {
-            thread.apply(&event);
-        }
+        client.exchange(&mut thread, "Again").await;
         (recovered, thread)
     });
 
     assert!(!recovered.turn_running, "the cut-off turn is still running: {recovered:?}");
-    assert!(recovered.items.iter().all(|item| item.complete), "an item is still open: {recovered:?}");
-    let cut = &recovered.items[1].text;
+    let [message, reply, failure] = &recovered.items[..] else {
+        panic!("not the message, the cut-off reply, and why it stopped: {recovered:#?}");
+    };
+    assert_eq!(
+        (message.state, reply.state, failure.kind, failure.state),
+        (Complete, Failed, ItemKind::Failure, Complete)
+    );
+    let cut = &reply.text;
     assert!(!cut.is_empty() && cut.len() < REPLY.len() && REPLY.starts_with(cut.as_str()), "the reply kept: {cut:?}");
-    assert_eq!(answered.items.len(), 4);
-    assert_eq!(answered.items[3].text, REPLY);
+    assert!(failure.text.contains("daemon stopped"), "the failure does not say why: {:?}", failure.text);
+    assert_eq!(answered.items.len(), 5);
+    assert_eq!(answered.items[4].text, REPLY);
 }
 
 #[test]
-fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_a_new_thread_is_served() {
+fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_new_threads_take_later_ids() {
     let path = SocketPath::new();
     let threads = path.state().join("threads");
     std::fs::create_dir_all(&threads).unwrap();
-    let contents = "{\"format\":\"nullcode-thread\",\"version\":99,\"id\":1,\"agent\":\"Test agent\"}\n";
+    let contents = "{\"format\":\"nullcode-thread\",\"version\":99,\"id\":1,\"agent\":\"test\"}\n";
     std::fs::write(threads.join("1.jsonl"), contents).unwrap();
 
-    let run = Run::start(&path, TestAgent::new(Duration::ZERO));
-    let (_client, thread) = run.block_on(Client::join(&path.0));
+    let run = Run::start(&path, agents(Duration::ZERO));
+    let (refused, started) = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Open { thread: ThreadId(1) }).await;
+        let refused = client.message().await;
+        (refused, client.start("test", &temp_folder()).await)
+    });
 
-    assert_eq!(thread, Thread::new(ThreadId(2), "Test agent"));
+    assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the unread thread was opened: {refused:?}");
+    assert_eq!(started, Thread::new(ThreadId(2), "test", temp_folder()));
     assert_eq!(std::fs::read_to_string(threads.join("1.jsonl")).unwrap(), contents);
 }
 
@@ -345,14 +467,10 @@ struct Attaching {
 }
 
 impl Agent for Attaching {
-    fn name(&self) -> &str {
-        "Attaching agent"
-    }
-
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
-            let item = turn.start_item(ItemKind::AssistantText);
+            let item = turn.start_item(ItemKind::AssistantText, "");
             let screenshot: Vec<u8> = (0..50_000u32).map(|n| (n % 251) as u8).collect();
             let output = format!("turn {} output\n", self.turns).repeat(1_000);
             for (media_type, content) in [("image/png", screenshot), ("text/plain", output.into_bytes())] {
@@ -360,27 +478,28 @@ impl Agent for Attaching {
             }
             turn.attach(&item, "text/plain", b"exit 0".to_vec()).await.expect("keep the content");
             turn.complete(item);
+            Ok(())
         })
     }
+}
+
+fn attaching() -> Agents {
+    Agents::new().register("attaching", |_, _| Box::new(Attaching { turns: 0 }))
 }
 
 #[test]
 fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same_content_is_one_file() {
     let path = SocketPath::new();
-    let first = Run::start(&path, Attaching { turns: 0 });
+    let first = Run::start(&path, attaching());
     let before = first.block_on(async {
-        let (mut client, mut thread) = Client::join(&path.0).await;
-        for text in ["One", "Two"] {
-            client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
-            for event in client.events_until_turn_completes(thread.id).await {
-                thread.apply(&event);
-            }
-        }
+        let (mut client, mut thread) = Client::with_thread(&path.0, "attaching", &temp_folder()).await;
+        client.exchange(&mut thread, "One").await;
+        client.exchange(&mut thread, "Two").await;
         thread
     });
     first.stop();
-    let second = Run::start(&path, Attaching { turns: 0 });
-    let (_client, after) = second.block_on(Client::join(&path.0));
+    let second = Run::start(&path, attaching());
+    let after = second.block_on(async { Client::join(&path.0).await.open(before.id).await });
 
     assert_eq!(after, before);
     let [first_reply, second_reply] = [&after.items[1].attachments, &after.items[3].attachments];
@@ -409,4 +528,35 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same
     files.sort();
     assert_eq!(files, expected, "not one file for each distinct content");
     assert_eq!(files.len(), 3);
+}
+
+/// A connection that followed a thread twice would be sent each change twice, and its copy would hold appended text
+/// twice over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_a_connection_already_follows_is_not_opened_again_on_it_and_its_changes_come_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut starter, mut started) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    let mut opener = Client::join(&path.0).await;
+    let mut opened = opener.open(started.id).await;
+
+    let mut reasons = Vec::new();
+    for client in [&mut starter, &mut opener] {
+        client.send(ClientMessage::Open { thread: started.id }).await;
+        match client.message().await {
+            Some(DaemonMessage::Refused { reason }) => reasons.push(reason),
+            other => panic!("the thread was opened again: {other:?}"),
+        }
+    }
+    starter.exchange(&mut started, "Ping").await;
+    for event in opener.events_until_turn_completes(opened.id).await {
+        opened.apply(&event);
+    }
+    let fresh = Client::join(&path.0).await.open(started.id).await;
+
+    for reason in reasons {
+        assert!(reason.contains(&format!("already follows thread {}", started.id.0)), "{reason}");
+    }
+    assert_eq!(started.items[1].text, REPLY);
+    assert_eq!((&started, &opened), (&fresh, &fresh), "a connection holds the thread otherwise than the daemon");
 }

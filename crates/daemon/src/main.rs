@@ -1,10 +1,11 @@
-use nullcode_protocol::local_socket_path;
-use nullcoded::{LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
+use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    log_panics_by_place_only("nullcoded");
     let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
         Ok((store, directory)) => {
             eprintln!("nullcoded: keeping state in {}", directory.display());
@@ -30,9 +31,9 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     tokio::select! {
-        result = serve(socket, store.clone(), Box::new(TestAgent::default())) => {
+        result = serve(socket, store.clone(), agents()) => {
             let Err(error) = result;
-            eprintln!("nullcoded: cannot open a thread to serve: {error}");
+            eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
         }
         _ = interrupt.recv() => {}
@@ -41,4 +42,13 @@ async fn main() -> ExitCode {
     store.close();
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
+}
+
+/// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
+/// registered here and nowhere else.
+fn agents() -> Agents {
+    let claude = Claude::installed();
+    Agents::new()
+        .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        .register("test", |_, _| Box::new(TestAgent::default()))
 }

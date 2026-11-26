@@ -1,0 +1,166 @@
+//! A client of the daemon for tests, driving it over its real socket as the interface does.
+
+#![allow(dead_code, reason = "each test file uses its own part")]
+
+use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcoded::{Agents, LocalSocket, Store, serve};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+/// A socket path in a directory of its own, removed with the directory when dropped.
+pub struct SocketPath(pub PathBuf);
+
+impl SocketPath {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "nullcoded-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        Self(directory.join("nullcoded.sock"))
+    }
+
+    /// The daemon's state directory, beside the socket.
+    pub fn state(&self) -> PathBuf {
+        self.0.parent().unwrap().join("state")
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until the test's runtime ends.
+pub fn start_daemon(path: &SocketPath, agents: Agents) {
+    let socket = LocalSocket::bind(&path.0).expect("bind the socket");
+    let store = Store::open(&path.state()).expect("open the state");
+    tokio::spawn(serve(socket, store, agents));
+}
+
+/// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
+/// process would.
+pub struct Run {
+    runtime: tokio::runtime::Runtime,
+    store: Store,
+}
+
+impl Run {
+    pub fn start(path: &SocketPath, agents: Agents) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let store = Store::open(&path.state()).expect("open the state");
+        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
+        runtime.spawn(serve(socket, store.clone(), agents));
+        Self { runtime, store }
+    }
+
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Stops the daemon as a signal does: what it held back is written, and the disk has it all.
+    pub fn stop(self) {
+        self.store.close();
+    }
+
+    /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
+    pub fn kill(self) {}
+}
+
+/// The temporary directory, as the daemon names it once its links are resolved.
+pub fn temp_folder() -> String {
+    std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
+}
+
+pub struct Client {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect(path: &Path) -> Self {
+        let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
+        Self { lines: BufReader::new(reader).lines(), writer }
+    }
+
+    /// Connects and exchanges hellos.
+    pub async fn join(path: &Path) -> Self {
+        let mut client = Self::connect(path).await;
+        client.write(&encode(&Hello::current())).await;
+        assert_eq!(decode::<Hello>(&client.line().await.unwrap()).unwrap(), Hello::current());
+        client
+    }
+
+    /// Joins and starts a thread on `agent` in `folder`, returning the thread as the daemon started it.
+    pub async fn with_thread(path: &Path, agent: &str, folder: &str) -> (Self, Thread) {
+        let mut client = Self::join(path).await;
+        let thread = client.start(agent, folder).await;
+        (client, thread)
+    }
+
+    /// Starts a thread on this connection.
+    pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
+        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() }).await;
+        self.opened().await
+    }
+
+    /// Follows the daemon's thread `thread` on this connection, returning it as it stands.
+    pub async fn open(&mut self, thread: ThreadId) -> Thread {
+        self.send(ClientMessage::Open { thread }).await;
+        self.opened().await
+    }
+
+    async fn opened(&mut self) -> Thread {
+        match self.message().await {
+            Some(DaemonMessage::Opened { thread }) => thread,
+            other => panic!("the daemon did not open the thread: {other:?}"),
+        }
+    }
+
+    /// Sends `text` to `thread` and applies the events of its turn to `thread`.
+    pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
+        self.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        for event in self.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+        }
+    }
+
+    pub async fn send(&mut self, message: ClientMessage) {
+        self.write(&encode(&message)).await;
+    }
+
+    pub async fn write(&mut self, line: &[u8]) {
+        self.writer.write_all(line).await.expect("write");
+    }
+
+    /// The next line, or `None` once the daemon closes the connection.
+    pub async fn line(&mut self) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(5), self.lines.next_line())
+            .await
+            .expect("the daemon answers within five seconds")
+            .expect("read")
+    }
+
+    pub async fn message(&mut self) -> Option<DaemonMessage> {
+        Some(decode(&self.line().await?).expect("decode"))
+    }
+
+    /// The thread's events until its turn completes, the completion included.
+    pub async fn events_until_turn_completes(&mut self, thread: ThreadId) -> Vec<ThreadEvent> {
+        let mut events = Vec::new();
+        while events.last() != Some(&ThreadEvent::TurnCompleted) {
+            match self.message().await {
+                Some(DaemonMessage::Event { thread: id, event }) if id == thread => events.push(event),
+                other => panic!("expected an event of thread {thread:?}, got {other:?}"),
+            }
+        }
+        events
+    }
+}

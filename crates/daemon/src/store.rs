@@ -15,7 +15,7 @@ mod journal;
 pub(crate) use journal::Journal;
 
 use content::Content;
-use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, encode};
+use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -23,14 +23,14 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 /// What a thread file's header names as its format. A file that names another is not a Null Code thread.
 const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -70,8 +70,15 @@ struct Inner {
     content: Content,
     next_thread: AtomicU64,
     journals: Mutex<Vec<journal::Shared>>,
-    /// Held only for its lock, which the kernel releases however the process ends.
-    _lock: File,
+    /// The file whose lock keeps other daemons out, until the store closes or is gone, when it is `None`. Read
+    /// while the store writes, so that closing waits for those writes and nothing is written after it.
+    lock: RwLock<Option<File>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        Store::unlock(self.lock.get_mut().expect("the lock file is consistent"));
+    }
 }
 
 /// A thread as its file holds it, with the file open to record what happens next.
@@ -79,6 +86,8 @@ pub(crate) struct StoredThread {
     pub thread: Thread,
     /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
+    /// What the thread's agent last kept, if it has kept anything.
+    pub kept: Option<String>,
     pub journal: Journal,
 }
 
@@ -104,6 +113,7 @@ struct Header {
     version: u32,
     id: ThreadId,
     agent: String,
+    folder: String,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -117,9 +127,17 @@ struct Identity {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
-    /// A change clients see too. A change only the daemon reads, such as a provider's session, is to be a
-    /// variant of its own, tagged with a `type` no `ThreadEvent` uses.
+    /// A change clients see too.
     Thread(ThreadEvent),
+    Kept(Kept),
+}
+
+/// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
+/// the daemon reads it, and it hands it to the agent that answers the thread when the thread is next loaded.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename = "agent_kept")]
+pub(crate) struct Kept {
+    pub kept: String,
 }
 
 impl Store {
@@ -147,16 +165,38 @@ impl Store {
             content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
-            _lock: lock,
+            lock: RwLock::new(Some(lock)),
         })))
     }
 
     /// Writes what each open thread holds back, and waits until the disk has every thread's file. Nothing more is
-    /// recorded afterwards.
+    /// written afterwards, and another daemon may open the directory as soon as this returns.
     pub fn close(&self) {
+        let mut lock = self.0.lock.write().expect("the lock file is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
         for journal in journals {
             journal.close();
+        }
+        Self::unlock(&mut lock);
+    }
+
+    /// Gives the directory up.
+    fn unlock(lock: &mut Option<File>) {
+        if let Some(file) = lock.take() {
+            // Dropping the file is not enough. The lock belongs to the open file description, which a child this
+            // process is starting shares through its copy of the descriptor until its exec closes that copy, and
+            // until then another daemon is refused the directory. Unlocking frees it at once, and fails only for a
+            // descriptor that is not open, when no lock is held.
+            let _ = file.unlock();
+        }
+    }
+
+    /// The store, kept open until the guard is dropped, or the error that it has closed.
+    fn writing(&self) -> io::Result<RwLockReadGuard<'_, Option<File>>> {
+        let lock = self.0.lock.read().expect("the lock file is consistent");
+        match *lock {
+            Some(_) => Ok(lock),
+            None => Err(io::Error::other("the state has closed")),
         }
     }
 
@@ -165,8 +205,10 @@ impl Store {
         thread_ids(&self.0.threads)
     }
 
-    /// Starts a new, empty thread answered by the agent named `agent`, with an id no thread has had.
-    pub(crate) fn create(&self, agent: &str) -> io::Result<StoredThread> {
+    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
+    /// thread has had.
+    pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
+        let _open = self.writing()?;
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
             if id.0 > MAX_ID {
@@ -177,7 +219,13 @@ impl Store {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 file => file?,
             };
-            let header = Header { format: FORMAT.to_owned(), version: VERSION, id, agent: agent.to_owned() };
+            let header = Header {
+                format: FORMAT.to_owned(),
+                version: VERSION,
+                id,
+                agent: agent.to_owned(),
+                folder: folder.to_owned(),
+            };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
             if let Err(error) = written.and_then(|()| File::open(&self.0.threads)?.sync_all()) {
@@ -187,8 +235,9 @@ impl Store {
             }
             let whole = encode(&header).len() as u64;
             return Ok(StoredThread {
-                thread: Thread::new(id, agent),
+                thread: Thread::new(id, agent, folder),
                 next_item: 0,
+                kept: None,
                 journal: self.journal(path, file, whole, false),
             });
         }
@@ -199,6 +248,7 @@ impl Store {
     pub(crate) fn load(&self, id: ThreadId) -> Result<StoredThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
@@ -211,10 +261,9 @@ impl Store {
         let mut lines = text.lines();
 
         let first = lines.next().ok_or_else(|| refuse("it has no header".to_owned()))?;
-        let identity: Identity =
-            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        let identity: Identity = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
         if identity.format != FORMAT {
-            return Err(refuse(format!("it is a {:?} file, not a Null Code thread", identity.format)));
+            return Err(refuse("its header, line 1, names a format other than a Null Code thread's".to_owned()));
         }
         if identity.version != VERSION {
             return Err(refuse(format!(
@@ -222,16 +271,15 @@ impl Store {
                 identity.version
             )));
         }
-        let header: Header =
-            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        let header: Header = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
         if header.id != id {
             return Err(refuse(format!("its header names thread {}", header.id.0)));
         }
 
-        let mut thread = Thread::new(id, header.agent);
+        let mut thread = Thread::new(id, header.agent, header.folder);
+        let mut kept = None;
         for (number, line) in (2..).zip(lines) {
-            let change: Change = serde_json::from_str(line)
-                .map_err(|error| refuse(format!("line {number} is not a change this nullcoded knows: {error}")))?;
+            let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
                 Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
                     return Err(refuse(format!(
@@ -240,6 +288,7 @@ impl Store {
                     )));
                 }
                 Change::Thread(event) => thread.apply(&event),
+                Change::Kept(Kept { kept: value }) => kept = Some(value),
             }
         }
         let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
@@ -247,7 +296,7 @@ impl Store {
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        Ok(StoredThread { thread, next_item, journal: self.journal(path, file, whole as u64, torn) })
+        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, file, whole as u64, torn) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -256,6 +305,7 @@ impl Store {
     /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Blocks
     /// on the disk.
     pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
+        let _open = self.writing()?;
         self.0.content.keep(media_type, bytes)
     }
 
@@ -289,7 +339,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use nullcode_protocol::{Item, ItemId, ItemKind};
+    use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
     use std::sync::atomic::AtomicU32;
 
     /// A directory of its own for one test, removed when dropped.
@@ -320,7 +370,9 @@ pub(crate) mod tests {
     }
 
     fn header(id: u64, version: u32) -> String {
-        format!("{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"Test agent\"}}\n")
+        format!(
+            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\"}}\n"
+        )
     }
 
     /// The lines of a thread with one complete exchange, and that thread.
@@ -337,21 +389,22 @@ pub(crate) mod tests {
         ];
         let thread = Thread {
             id: ThreadId(1),
-            agent: "Test agent".to_owned(),
+            agent: "test".to_owned(),
+            folder: "/".to_owned(),
             items: vec![
                 Item {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
+                    state: ItemState::Complete,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
+                    state: ItemState::Complete,
                 },
             ],
             turn_running: false,
@@ -373,16 +426,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn what_the_agent_kept_last_reads_back_apart_from_the_thread() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        let journal = store.create("test", "/").unwrap().journal;
+        for line in changes.lines() {
+            journal.record(&serde_json::from_str(line).unwrap());
+            if line.contains("turn_started") {
+                journal.keep("first");
+                journal.keep("second");
+            }
+        }
+        store.close();
+
+        let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
+
+        assert_eq!((stored.thread, stored.kept.as_deref()), (thread, Some("second")));
+        let kept = directory.changes(1).into_iter().filter(|line| line.contains("agent_kept")).collect::<Vec<_>>();
+        assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
+    }
+
+    #[tokio::test]
     async fn a_new_thread_is_its_header_alone_and_reads_back_empty() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
 
-        let created = store.create("Test agent").unwrap();
+        let created = store.create("test", "/").unwrap();
         store.close();
 
-        assert_eq!(created.thread, Thread::new(ThreadId(1), "Test agent"));
+        assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
-        let loaded = store.load(ThreadId(1)).unwrap();
+        let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!((loaded.thread, loaded.next_item), (created.thread, 0));
     }
 
@@ -419,6 +494,36 @@ pub(crate) mod tests {
 
     /// Only the last line can be torn by a crash; any other line that cannot be read means the file is not what
     /// this daemon wrote, and replaying around it would misread the thread.
+    /// The refusal goes to the daemon's log, which holds no conversation content, so it says what kind of line
+    /// could not be read and where, never what the line held.
+    #[test]
+    fn a_refused_file_is_reported_by_where_and_how_it_is_unreadable_never_by_what_it_holds() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let damaged = [
+            (r#"{"format":"nullcode-thread","version":2,"id":"MARKER-7Q","agent":"test","folder":"/"}"#, 1),
+            (r#"{"format":"MARKER-7Q","version":2,"id":1,"agent":"test","folder":"/"}"#, 1),
+            (&format!("{}{{\"type\":\"item_started\",\"item\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
+            (&format!("{}{{\"type\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
+            (&format!("{}{{\"type\":\"turn_started\" MARKER-7Q}}", header(1, VERSION)), 2),
+        ];
+        let mut wrong = Vec::new();
+        for (lines, number) in damaged {
+            std::fs::write(directory.thread_file(1), format!("{lines}\n{changes}")).unwrap();
+
+            let error = store.load(ThreadId(1)).err().expect("the file was refused");
+
+            for logged in [error.to_string(), format!("{error:?}")] {
+                let named = logged.contains("1.jsonl") && logged.contains(&format!("line {number}"));
+                if logged.contains("MARKER") || !named {
+                    wrong.push(logged);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "these quote the file or do not say where:\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_file_with_an_unreadable_line_before_its_last_is_refused_and_left_as_it_is() {
         let directory = TestDirectory::new();
@@ -447,15 +552,15 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         {
             let store = Store::open(&directory.0).unwrap();
-            assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(1));
+            assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(1));
             store.close();
         }
         std::fs::write(directory.thread_file(7), "not a thread").unwrap();
 
         let store = Store::open(&directory.0).unwrap();
 
-        assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(8));
-        assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(9));
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(9));
     }
 
     /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
@@ -483,7 +588,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(3));
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(3));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
@@ -510,6 +615,63 @@ pub(crate) mod tests {
         assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
         drop(first);
         Store::open(&directory.0).unwrap();
+    }
+
+    /// Opens the store in `directory`, ends it with `end` while a program this process is starting holds a copy
+    /// of every descriptor the process has, and opens the directory again before the program runs.
+    fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
+        use std::os::unix::process::CommandExt;
+        let first = Store::open(directory).unwrap();
+        let (mut forked, mut go) = ([0; 2], [0; 2]);
+        // SAFETY: each is given an array of the two descriptors it writes.
+        unsafe { assert!(libc::pipe(forked.as_mut_ptr()) == 0 && libc::pipe(go.as_mut_ptr()) == 0) };
+        let mut command = std::process::Command::new("true");
+        // SAFETY: between fork and exec the child only writes and reads a byte, which is safe there.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::write(forked[1], (&raw const byte).cast(), 1);
+                libc::read(go[0], (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let starting = std::thread::spawn(move || command.status());
+        let mut byte = 0u8;
+        // SAFETY: a byte is read into a byte.
+        assert_eq!(unsafe { libc::read(forked[0], (&raw mut byte).cast(), 1) }, 1, "the child did not fork");
+
+        let kept = end(first);
+        let reopened = Store::open(directory);
+
+        // SAFETY: a byte is written from a byte.
+        unsafe { libc::write(go[1], (&raw const byte).cast(), 1) };
+        starting.join().unwrap().unwrap();
+        for descriptor in [forked, go].concat() {
+            // SAFETY: the descriptor is this test's, and nothing uses it again.
+            unsafe { libc::close(descriptor) };
+        }
+        drop(kept);
+        reopened
+    }
+
+    /// Starting a program copies every descriptor the process has into the child, and the copies last until the
+    /// program runs. A store must give its directory up all the same, so that a daemon restarted at once never finds
+    /// it in use: once the store has closed, while a clone of it is still about, and once every clone is gone.
+    #[test]
+    fn a_store_frees_its_directory_once_closed_or_gone_even_while_a_program_is_starting() {
+        let directory = TestDirectory::new();
+
+        let closed = reopen_while_a_program_starts(&directory.0, |store| {
+            store.close();
+            Some(store)
+        });
+        assert!(closed.is_ok(), "a closed store still held the directory: {:?}", closed.err());
+        drop(closed);
+        let gone = reopen_while_a_program_starts(&directory.0, |store| {
+            drop(store);
+            None
+        });
+        assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
     #[test]

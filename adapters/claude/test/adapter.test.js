@@ -1,0 +1,135 @@
+// Runs the adapter as the daemon does, a process fed lines on stdin, with the SDK replaced by a stand-in.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { test } from "node:test";
+
+const adapter = new URL("../main.js", import.meta.url).pathname;
+const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
+
+/**
+ * Writes `lines` to a fresh adapter and resolves to what it wrote and how it exited. Its input is closed after them,
+ * or with `open`, left open, as the daemon leaves it between turns, and an adapter still running after a second is
+ * ended, with a code of null.
+ */
+function run(lines, { open = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const stillRunning = setTimeout(() => child.kill(), 1000);
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(stillRunning);
+      resolve({ code, stdout, stderr });
+    });
+    const input = lines.map((line) => line + "\n").join("");
+    if (open) child.stdin.write(input);
+    else child.stdin.end(input);
+  });
+}
+
+const options = { cwd: "/home/someone/project", nested: { list: [1, "two", null] }, flag: false };
+const message = (content) => ({ type: "user", message: { role: "user", content }, parent_tool_use_id: null });
+
+test("the options and every message reach the SDK whole, and each message it yields is one line", async () => {
+  const first = message("Line one\nline two, with   and \"quotes\"");
+  const second = message([{ type: "text", text: "Blocks too" }]);
+
+  const { code, stdout, stderr } = await run([options, first, second].map((line) => JSON.stringify(line)));
+
+  assert.equal(code, 0, stderr);
+  assert.ok(stdout.endsWith("\n"));
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [
+      { type: "stand_in_options", options },
+      { type: "stand_in_echo", message: first },
+      { type: "stand_in_echo", message: second },
+    ],
+  );
+});
+
+// The adapter reports its own failures on stdout, where the daemon reads them, and writes nothing to stderr.
+test("a failure of the SDK is reported as one line, logs nothing, and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), JSON.stringify(message("throw"))]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.match(lines.at(-1).message, /the stand-in SDK failed/);
+  assert.equal(stderr, "");
+});
+
+test("a line that is not JSON is reported, without what it held, as one line and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), "{a secret that is not json"]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.match(lines.at(-1).message, /not a line of JSON/);
+  assert.doesNotMatch(stdout + stderr, /secret/);
+});
+
+// The options carry the daemon's whole environment for claude, its secrets with it.
+test("options that are not JSON are reported, without what they held, as one line and end the adapter", async () => {
+  const { code, stdout, stderr } = await run(['{"env":{"ANTHROPIC_API_KEY":"a secret"} cut short']);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  const failure = "the daemon sent the adapter something that is not a line of JSON";
+  assert.deepEqual(lines, [{ type: "adapter_error", message: failure }]);
+  assert.doesNotMatch(stdout + stderr, /secret/);
+});
+
+test("an adapter whose input closes before any options ends quietly", async () => {
+  const { code, stdout } = await run([]);
+
+  assert.equal(code, 0);
+  assert.equal(stdout, "");
+});
+
+// As when the daemon is killed: what the adapter writes has nowhere to go, and it does not turn to stderr.
+test("an adapter whose output is closed ends without writing anything to stderr", async () => {
+  const { code, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+    child.stdout.destroy();
+    child.stdin.write(JSON.stringify(options) + "\n" + JSON.stringify(message("Unheard")) + "\n");
+  });
+
+  assert.notEqual(code, null, "the adapter did not end by itself");
+  assert.equal(stderr, "");
+});
+
+test("an error thrown outside the query is reported as one line, without the trace, and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), JSON.stringify(message("throw elsewhere"))]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.equal(stderr, "");
+});
+
+// The daemon keeps an adapter's input open between turns, so only the adapter's ending tells it the query is over.
+test("an adapter whose query ends exits once every line it wrote is out, though its input is still open", async () => {
+  // Longer than a pipe holds, so that an adapter exiting before its output is out would cut it short.
+  const first = message("Answered at length. ".repeat(20000));
+
+  const { code, stdout, stderr } = await run([options, first, message("end")].map((line) => JSON.stringify(line)), {
+    open: true,
+  });
+
+  assert.equal(code, 0, `the adapter did not end by itself: ${stderr}`);
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [
+      { type: "stand_in_options", options },
+      { type: "stand_in_echo", message: first },
+    ],
+  );
+});

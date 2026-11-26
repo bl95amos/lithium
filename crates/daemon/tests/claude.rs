@@ -1,0 +1,693 @@
+//! Claude's agent, driven over the daemon's real socket. Recorded sessions replay through stand-ins for the
+//! adapter, and small shell scripts stand in for an adapter process that dies.
+
+mod client;
+
+use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
+use client::{Client, Run, SocketPath, temp_folder};
+use nullcode_protocol::{Attachment, ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcoded::{Adapter, Agents, Claude};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::process::Command;
+
+/// The `claude` program the daemon is told to drive in these tests, which none of them runs.
+const PROGRAM: &str = "/opt/claude/bin/claude";
+
+/// Serves a daemon whose `claude` agent is `claude`, until the test's runtime ends.
+fn start_daemon(path: &SocketPath, claude: Claude) {
+    client::start_daemon(
+        path,
+        Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept))),
+    );
+}
+
+/// Starts a thread on Claude and sends it `prompts` one turn apart, returning the thread after them and every
+/// event that built it.
+async fn converse(path: &Path, prompts: &[String]) -> (Thread, Vec<ThreadEvent>) {
+    let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
+    let mut events = Vec::new();
+    for prompt in prompts {
+        client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+        for event in client.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+            events.push(event);
+        }
+    }
+    (thread, events)
+}
+
+/// The options the daemon sends a new adapter for a thread in the temporary directory, resuming `session` if
+/// given.
+fn options(session: Option<&str>) -> Value {
+    let mut options = json!({
+        "cwd": temp_folder(),
+        "includePartialMessages": true,
+        "systemPrompt": {"type": "preset", "preset": "claude_code"},
+        "settingSources": ["user", "project", "local"],
+        "permissionMode": "default",
+        "pathToClaudeCodeExecutable": PROGRAM,
+    });
+    if let Some(session) = session {
+        options["resume"] = json!(session);
+    }
+    options
+}
+
+/// `options` as the daemon sends them to an adapter process, which hand `claude` the daemon's whole environment:
+/// in these tests, `PATH` alone.
+fn spawned(mut options: Value) -> Value {
+    options["env"] = json!({"PATH": std::env::var("PATH").unwrap()});
+    options
+}
+
+/// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
+fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
+    assert!(!thread.turn_running && thread.items.iter().all(|item| item.state != ItemState::Open), "{thread:#?}");
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
+}
+
+/// A session recorded at the level of the SDK's messages.
+struct Recording {
+    /// The user messages the recording's client sent, in order, without any identifier it chose for them.
+    sent: Vec<Value>,
+    /// For each adapter process in turn, for each message it was sent, the lines it wrote in answer, exactly as
+    /// recorded.
+    processes: Vec<Vec<Vec<String>>>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default)]
+    label: &'a str,
+    #[serde(borrow)]
+    frame: Option<&'a RawValue>,
+}
+
+impl Recording {
+    /// Reads the transcript at `path`, under the fixtures, in T3 Code's format.
+    fn read(path: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
+        let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let mut recording = Self { sent: Vec::new(), processes: Vec::new() };
+        for line in transcript.lines() {
+            let line: TranscriptLine = serde_json::from_str(line).unwrap();
+            let frame = line.frame.map(RawValue::get);
+            match (line.kind, line.label.split(':').next().unwrap()) {
+                ("expect_outbound", "query.open") => recording.processes.push(Vec::new()),
+                ("expect_outbound", "prompt.offer") => {
+                    let mut offer: Value = serde_json::from_str(frame.unwrap()).unwrap();
+                    // An identifier T3 Code's client chose for its message, which Null Code leaves to the SDK.
+                    offer["message"].as_object_mut().unwrap().remove("uuid");
+                    recording.sent.push(offer["message"].take());
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
+                ("emit_inbound", _) => {
+                    let turns = recording.processes.last_mut().unwrap();
+                    turns.last_mut().unwrap().push(frame.unwrap().to_owned());
+                }
+                _ => {}
+            }
+        }
+        recording
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.sent.iter().map(|message| message["message"]["content"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// Replays the recording through the daemon, checking that it sent the recording's user messages, and returns
+    /// the thread, its events, and what each adapter it started was given, options first.
+    async fn replay(self) -> (Thread, Vec<ThreadEvent>, Vec<Vec<Value>>) {
+        let path = SocketPath::new();
+        let prompts = self.prompts();
+        let given = Arc::new(Mutex::new(Vec::new()));
+        start_daemon(&path, scripted(self.processes, given.clone()));
+
+        let (thread, events) = converse(&path.0, &prompts).await;
+
+        let given = given.lock().unwrap().clone();
+        let sent: Vec<Value> = given.iter().flat_map(|launch: &Vec<Value>| launch[1..].iter().cloned()).collect();
+        assert_eq!(sent, self.sent, "the daemon's user messages differ from the recording's");
+        (thread, events, given)
+    }
+}
+
+/// A Claude whose adapters each play the next of `processes`, as [`play`] plays one, noting in `given` what each
+/// was given.
+fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Claude {
+    let processes = Mutex::new(VecDeque::from(processes));
+    let launch = move || {
+        let Some(turns) = processes.lock().unwrap().pop_front() else {
+            return Err(io::Error::other("the script has no more adapter processes"));
+        };
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (output, daemon_output) = tokio::io::duplex(1 << 16);
+        tokio::spawn(play(turns, input, output, given.clone()));
+        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+    };
+    Claude::new(launch, Some(PROGRAM.to_owned()))
+}
+
+/// Plays one recorded adapter process: it reads the options, then answers each message with the next turn's
+/// lines. Its input closes before the last turn's lines, as a process that has exited stops reading, so that a
+/// daemon that writes to it again sees it gone.
+async fn play(
+    turns: Vec<Vec<String>>,
+    input: DuplexStream,
+    mut output: DuplexStream,
+    given: Arc<Mutex<Vec<Vec<Value>>>>,
+) {
+    let (last, earlier) = turns.split_last().expect("a recorded process answers at least one message");
+    let mut lines = BufReader::new(input).lines();
+    let mut launch = vec![next(&mut lines).await];
+    for turn in earlier {
+        launch.push(next(&mut lines).await);
+        write(&mut output, turn).await;
+    }
+    launch.push(next(&mut lines).await);
+    drop(lines);
+    given.lock().unwrap().push(launch);
+    write(&mut output, last).await;
+}
+
+async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
+    serde_json::from_str(&lines.next_line().await.unwrap().expect("the daemon sent a line")).unwrap()
+}
+
+async fn write(output: &mut DuplexStream, lines: &[String]) {
+    for line in lines {
+        output.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_replays_as_the_users_message_and_claudes_reply() {
+    let (thread, _, given) = Recording::read("t3code/simple/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with the following text: fixture simple ok", false),
+            (AssistantText, "fixture simple ok", false),
+        ]
+    );
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0][0], options(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_turns_replay_in_one_session_of_one_adapter() {
+    let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with exactly: first fixture turn complete", false),
+            (AssistantText, "first fixture turn complete", false),
+            (UserMessage, "Respond with exactly: second fixture turn complete", false),
+            (AssistantText, "second fixture turn complete", false),
+        ]
+    );
+    assert_eq!(given.len(), 1, "the adapter was started again");
+}
+
+/// The recording's first adapter process exits after the first turn, and the next resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_after_the_adapter_exited_starts_another_that_resumes_the_session() {
+    let (thread, _, given) = Recording::read("t3code/multi_turn_restart/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with exactly: first fixture turn complete", false),
+            (AssistantText, "first fixture turn complete", false),
+            (UserMessage, "Respond with exactly: second fixture turn complete", false),
+            (AssistantText, "second fixture turn complete", false),
+        ]
+    );
+    let started: Vec<&Value> = given.iter().map(|launch| &launch[0]).collect();
+    assert_eq!(started, [&options(None), &options(Some("a9b9a331-6bf3-4753-93dd-b14ff7130f3f"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
+    let (thread, _, _) = Recording::read("t3code/tool_call_read_only/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (
+                UserMessage,
+                "Read /tmp/claude-replay-tool_call_read_only/package.json and \
+                 /tmp/claude-replay-tool_call_read_only/tsconfig.json, then answer exactly: read only tool fixture \
+                 complete",
+                false
+            ),
+            (Thinking, "Let me read both files simultaneously.", false),
+            (AssistantText, "I'll read both files simultaneously!", false),
+            (ToolCall, "Read /tmp/claude-replay-tool_call_read_only/package.json", false),
+            (ToolCall, "Read /tmp/claude-replay-tool_call_read_only/tsconfig.json", false),
+            (AssistantText, "read only tool fixture complete", false),
+        ]
+    );
+    let returned: Vec<_> = thread.items[3..5].iter().map(|item| &item.attachments[..]).collect();
+    let [[Attachment::Inline { text: package, .. }], [Attachment::Inline { text: tsconfig, .. }]] = returned[..] else {
+        panic!("each call does not hold what it returned: {returned:#?}");
+    };
+    assert!(package.contains("claude-read-only-fixture") && tsconfig.contains("compilerOptions"));
+}
+
+/// With partial messages on, text streams in pieces, and the whole copies the SDK sends after add nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
+    let (thread, events, _) =
+        Recording::read("t3code/command_output_streaming/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (
+                Thinking,
+                "The user wants me to run a specific shell command in the foreground and wait for it to finish, then \
+                 respond with a specific message.",
+                false
+            ),
+            (AssistantText, "Running the specified command now.", false),
+            (
+                ToolCall,
+                "Bash for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf \
+                 'progress 50%%\\rprogress 100%%\\n'",
+                false
+            ),
+            (AssistantText, "command output fixture complete", false),
+        ]
+    );
+    let reply = thread.items[2].id;
+    let pieces =
+        events.iter().filter(|event| matches!(event, ThreadEvent::TextAppended { item, .. } if *item == reply));
+    assert_eq!(pieces.count(), 2, "the reply did not stream in its recorded pieces");
+}
+
+/// Claude reports a failed turn, here a lost login, as a result; the session goes on in the same adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers() {
+    let (thread, _, given) = Recording::read("t3code/claude_result_is_error/claude_transcript.ndjson").replay().await;
+
+    let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Say hello before the credentials expire.", false),
+            (AssistantText, lost, false),
+            (Failure, lost, false),
+            (UserMessage, "Try again now that auth is back.", false),
+            (AssistantText, "claude result is_error fixture recovered", false),
+        ]
+    );
+    assert_eq!(given.len(), 1, "the adapter was started again");
+}
+
+/// A file read twice in one turn is one file on disk, however many calls returned it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_returning_it_refers_to() {
+    let long = "a line of a file longer than the conversation keeps whole\n".repeat(200);
+    let read = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": "/long.txt"}});
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": long});
+    let turn = [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [read("a"), read("b")]}}),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [result("a"), result("b")]}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": ""}),
+    ];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn.map(|line| line.to_string()).to_vec()]], Arc::default()));
+
+    let (thread, _) = converse(&path.0, &["Read it twice".to_owned()]).await;
+
+    let calls: Vec<_> = thread.items.iter().filter(|item| item.kind == ToolCall).collect();
+    let [first, second] = &calls[..] else { panic!("not two tool calls: {thread:#?}") };
+    let [Attachment::Stored { media_type, sha256, size, preview: Some(preview) }] = &first.attachments[..] else {
+        panic!("the result was not kept in a file: {first:#?}");
+    };
+    assert_eq!((media_type.as_str(), *size), ("text/plain", long.len() as u64));
+    assert!(long.starts_with(preview.as_str()) && !preview.is_empty());
+    assert_eq!(second.attachments, first.attachments, "the second call does not refer to the same file");
+    let files: Vec<_> =
+        std::fs::read_dir(path.state().join("content")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files, [path.state().join("content").join(sha256.to_string())]);
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), long);
+}
+
+/// A shell script that stands in for the adapter. It writes each set of options it is given to the file named by
+/// its first argument and each message to the file named by its third, and answers each message with a session's
+/// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
+/// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
+/// replied, having already stopped reading; and `swallows` takes its second message and exits without a word.
+/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
+const STAND_IN: &str = r#"
+LAUNCHES=$1 FIRST=$2 SENT=$3
+read -r options
+printf '%s\n' "$options" >> "$LAUNCHES"
+launch=$(($(wc -l < "$LAUNCHES")))
+first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
+read=0
+while read -r message; do
+    read=$((read + 1))
+    printf '%s\n' "$message" >> "$SENT"
+    if first swallows && [ "$read" = 2 ]; then exit 0; fi
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
+    if first complains; then
+        line=0
+        while [ "$line" -lt 100 ]; do printf 'MARKER-7Q complaint %s\n' "$line" >&2; line=$((line + 1)); done
+        exit 3
+    fi
+    if first dies; then exit 3; fi
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
+    if first exits; then exec 0<&-; fi
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
+    if first exits; then exit 0; fi
+done
+"#;
+
+/// Holds a conversation of two turns with Claude through [`STAND_IN`] processes whose first launch stops as
+/// `first` says, and returns the thread and each launch's options.
+async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
+    let (thread, options, _) = through_processes(first, &["First", "Second"]).await;
+    (thread, options)
+}
+
+/// Holds a conversation with Claude through [`STAND_IN`] processes whose first launch stops as `first` says, sending
+/// `prompts` one turn apart, and returns the thread, each launch's options, and every message any launch was sent.
+async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>, Vec<String>) {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, first));
+
+    let (thread, _) = converse(&path.0, &prompts.iter().map(|&prompt| prompt.to_owned()).collect::<Vec<_>>()).await;
+
+    let read = |path: PathBuf| -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let sent = read(sent_beside(&launches))
+        .iter()
+        .map(|message| message["message"]["content"].as_str().unwrap().to_owned())
+        .collect();
+    (thread, read(launches), sent)
+}
+
+/// Where [`STAND_IN`] processes that record their options in `launches` record each message they are sent.
+fn sent_beside(launches: &Path) -> PathBuf {
+    launches.with_file_name("sent")
+}
+
+/// How a turn fails when its adapter stopped after it was sent the message and before anything came back for it.
+const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
+                          if no answer appears, send it again.";
+
+/// An adapter process that dies must not leave the thread working forever, or swallow the messages after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_the_session() {
+    let (thread, options_given) = two_turns_through_processes("dies").await;
+
+    let conversation = conversation(&thread);
+    assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
+    assert_eq!(conversation[2].0, Failure);
+    assert!(conversation[2].1.contains("exit status: 3"), "{:?}", conversation[2].1);
+    assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_session() {
+    let (thread, options_given) = two_turns_through_processes("exits").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+/// Null Code never sends a message to Claude twice. An adapter that takes a message and stops before anything came
+/// back for it may or may not have passed it on, so the turn fails and says so, and the message is not sent again;
+/// the next goes to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
+    let (thread, options_given, sent) = through_processes("swallows", &["First", "Second", "Third"]).await;
+
+    assert_eq!(sent, ["First", "Second", "Third"], "not each message was sent once");
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (Failure, UNANSWERED, false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+/// The lines of a turn in session `s` whose reply is `text`, sent whole.
+fn reply(text: &str) -> Vec<String> {
+    let message = json!({"id": text, "content": [{"type": "text", "text": text}]});
+    [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": message}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": text}),
+    ]
+    .map(|line| line.to_string())
+    .to_vec()
+}
+
+/// The line of an adapter that reports its own failure.
+fn failure() -> String {
+    json!({"type": "adapter_error", "message": "the script failed"}).to_string()
+}
+
+/// The conversation of two turns answered "One" and "Two".
+const ANSWERED: [(ItemKind, &str, bool); 4] = [
+    (UserMessage, "First", false),
+    (AssistantText, "One", false),
+    (UserMessage, "Second", false),
+    (AssistantText, "Two", false),
+];
+
+/// A line of the system's that belongs to no turn, such as its status.
+fn status() -> String {
+    json!({"type": "system", "subtype": "status", "status": null}).to_string()
+}
+
+/// An adapter that has ended, or said it failed, since its turn ended is replaced before the next message is
+/// written, which then goes once, to a new adapter that resumes the session, however many lines that belong to no
+/// turn came before the end. `None` stands for an adapter that closes its output, as one whose query ended does,
+/// though it is still reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_reaches_it() {
+    for ending in [None, Some(vec![failure()]), Some(vec![status(), status(), failure()])] {
+        let given = Arc::new(Mutex::new(Vec::new()));
+        // The first adapter answers, ends, and reports what it is sent after that once the daemon lets it go.
+        let (report, late) = tokio::sync::oneshot::channel();
+        let failing = Mutex::new(Some((report, ending.clone())));
+        let launch = {
+            let given = given.clone();
+            move || {
+                let (daemon_input, input) = tokio::io::duplex(1 << 16);
+                let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+                match failing.lock().unwrap().take() {
+                    Some((report, ending)) => drop(tokio::spawn(async move {
+                        let mut lines = BufReader::new(input).lines();
+                        let _options_and_message = (next(&mut lines).await, next(&mut lines).await);
+                        write(&mut output, &reply("One")).await;
+                        match ending {
+                            Some(ending) => write(&mut output, &ending).await,
+                            None => drop(output),
+                        }
+                        let mut late = Vec::new();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            late.push(line);
+                        }
+                        let _ = report.send(late);
+                    })),
+                    None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
+                }
+                Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            }
+        };
+        let path = SocketPath::new();
+        start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+        let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+        assert_eq!(conversation(&thread), ANSWERED, "when the first adapter ends with {ending:?}");
+        assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second adapter does not resume the session");
+        assert_eq!(late.await.unwrap(), Vec::<String>::new(), "the adapter that ended was sent the message");
+    }
+}
+
+/// An adapter may report its failure only after the next message was written to it, too late to be replaced first.
+/// Lines that belong to no turn are no answer to the message, so the turn fails as one its adapter stopped before
+/// answering, never with the failure, which may be about the turn before; and the message is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_adapter_that_fails_after_the_message_is_written_fails_the_turn_as_unanswered() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    let first = vec![reply("One"), vec![status(), failure()]];
+    start_daemon(&path, scripted(vec![first, vec![reply("Two")]], given.clone()));
+
+    let prompts = ["First", "Second", "Third"].map(str::to_owned);
+    let (thread, _) = converse(&path.0, &prompts).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (Failure, UNANSWERED, false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    let user =
+        |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null});
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches, [vec![options(None), user("First"), user("Second")], vec![options(Some("s")), user("Third")]]);
+}
+
+/// A new adapter that stops before answering the message it was started for may also have passed it on, and what
+/// it says of why can only be about this turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_adapter_that_fails_before_answering_fails_the_turn_as_unanswered_and_says_why() {
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![vec![failure()]]], Arc::default()));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    let why = format!("{UNANSWERED}\n\nClaude's adapter failed: the script failed");
+    assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, why.as_str(), false)]);
+}
+
+/// Set for the copy of a test whose daemon's stderr the test reads.
+const LOGGING: &str = "NULLCODE_TEST_LOGGING";
+
+/// What an adapter writes to its stderr may quote the conversation, so it never reaches the daemon's log; the end
+/// of it says why the adapter failed, so a turn it fails shows that.
+#[test]
+fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log() {
+    if std::env::var_os(LOGGING).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (thread, _) = runtime.block_on(two_turns_through_processes("complains"));
+        let conversation = conversation(&thread);
+        assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
+        let (kind, why, _) = conversation[2];
+        assert_eq!(kind, Failure);
+        assert!(why.contains("exit status: 3") && why.ends_with("MARKER-7Q complaint 99"), "{why}");
+        assert!(!why.contains("complaint 0\n"), "more of stderr was kept than the end: {why}");
+        assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+        return;
+    }
+
+    let name = "an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "the adapter's stderr reached the daemon's log:\n{stderr}");
+    let noted = "nullcoded: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
+    assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
+}
+
+/// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
+/// stops as `first` says.
+fn stand_in(launches: &Path, first: &str) -> Claude {
+    let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
+    let command = move || {
+        let mut command = Command::new("sh");
+        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first).arg(&sent);
+        command
+    };
+    Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))
+}
+
+/// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
+fn stand_in_agents(launches: &Path) -> Agents {
+    let claude = stand_in(launches, "lasts");
+    Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
+}
+
+/// What the daemon keeps of a session must outlive the daemon, or a restart would start Claude afresh.
+#[test]
+fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let first = Run::start(&path, stand_in_agents(&launches));
+    let before = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.exchange(&mut thread, "First").await;
+        thread
+    });
+    first.stop();
+
+    let second = Run::start(&path, stand_in_agents(&launches));
+    let (reopened, after) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(before.id).await;
+        let reopened = thread.clone();
+        client.exchange(&mut thread, "Second").await;
+        (reopened, thread)
+    });
+    second.stop();
+
+    let given: Vec<Value> =
+        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(reopened, before, "what the agent keeps reached the thread clients see");
+    assert_eq!(conversation(&after)[2..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+    let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", before.id.0))).unwrap();
+    assert_eq!(file.matches("session-1").count(), 1, "the same session was kept more than once:\n{file}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
+    let path = SocketPath::new();
+    start_daemon(&path, Claude::spawning(|| Command::new("/no/such/adapter"), [], None));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+    let kinds: Vec<_> =
+        conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.split(':').next().unwrap())).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, "First"),
+            (Failure, "Claude's adapter would not start"),
+            (UserMessage, "Second"),
+            (Failure, "Claude's adapter would not start"),
+        ]
+    );
+}

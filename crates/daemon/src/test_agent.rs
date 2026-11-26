@@ -27,18 +27,15 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
-    fn name(&self) -> &str {
-        "Test agent"
-    }
-
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let reply = turn.start_item(ItemKind::AssistantText);
+            let reply = turn.start_item(ItemKind::AssistantText, "");
             for piece in REPLY.split_inclusive(' ') {
                 tokio::time::sleep(self.piece_delay).await;
                 turn.append(&reply, piece);
             }
             turn.complete(reply);
+            Ok(())
         })
     }
 }

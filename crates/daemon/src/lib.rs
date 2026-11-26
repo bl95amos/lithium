@@ -1,43 +1,44 @@
-//! The Null Code daemon. It serves a thread to clients over a local socket, speaking `nullcode-protocol`, and
-//! answers the thread's messages through an [`Agent`].
+//! The Null Code daemon. It serves threads to clients over a local socket, speaking `nullcode-protocol`, and
+//! answers each thread's messages through an [`Agent`].
 //!
+//! A client starts a thread by naming one of the [`Agents`] the daemon was given and a folder for it to work in.
 //! Every change to a thread goes through the thread's record, which applies it, appends it to the thread's file in
-//! the [`Store`], and hands it to each connected client in the same step. Agents report their turns through a [`Turn`], so the daemon handles every agent the
-//! same way.
+//! the [`Store`], and hands it to each connected client in the same step, so a daemon that stops comes back with
+//! every thread. Agents report their turns through a [`Turn`], so the daemon handles every agent the same way and
+//! never asks which one it holds.
 
 mod agent;
+mod claude;
 mod connection;
+mod daemon;
 mod socket;
 mod store;
 mod test_agent;
 mod thread;
 
-pub use agent::{Agent, OpenItem, Turn, TurnFuture};
+pub use agent::{Agent, Constructor, OpenItem, Turn, TurnFailed, TurnFuture};
+pub use claude::{Adapter, Claude, ClaudeAgent};
+pub use daemon::Agents;
 pub use socket::LocalSocket;
 pub use store::{Store, state_directory};
 pub use test_agent::{REPLY, TestAgent};
 
+use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
-use store::StoredThread;
-use thread::Thread;
 
-/// Serves one thread answered by `agent` to every client that connects to `socket`, until the future is dropped,
-/// which closes the socket. The thread is the newest in `store` that `agent` answers, or a new one when there is
-/// none; the error is the failure to start a new one. Must be polled inside a multi-threaded Tokio runtime.
-pub async fn serve(socket: LocalSocket, store: Store, agent: Box<dyn Agent>) -> io::Result<Infallible> {
-    let stored = match newest_thread_of(&store, agent.name())? {
-        Some(stored) => stored,
-        None => store.create(agent.name())?,
-    };
-    let thread = Arc::new(Thread::start(stored, store, agent));
+/// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
+/// client that connects to `socket`, until the future is dropped, which closes the socket. The error is the failure
+/// to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
+pub async fn serve(socket: LocalSocket, store: Store, agents: Agents) -> io::Result<Infallible> {
+    let daemon = Arc::new(Daemon::open(store, agents)?);
     loop {
         match socket.accept().await {
             Ok(stream) => {
-                let thread = thread.clone();
+                let daemon = daemon.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = connection::serve(stream, &thread).await {
+                    if let Err(error) = connection::serve(stream, &daemon).await {
                         eprintln!("nullcoded: a client connection failed: {error}");
                     }
                 });
@@ -49,17 +50,4 @@ pub async fn serve(socket: LocalSocket, store: Store, agent: Box<dyn Agent>) -> 
             }
         }
     }
-}
-
-/// The newest thread in `store` that the agent named `agent` answers. A thread file that cannot be read is reported
-/// on stderr and passed over.
-fn newest_thread_of(store: &Store, agent: &str) -> io::Result<Option<StoredThread>> {
-    for id in store.thread_ids()?.into_iter().rev() {
-        match store.load(id) {
-            Ok(stored) if stored.thread.agent == agent => return Ok(Some(stored)),
-            Ok(_) => {}
-            Err(error) => eprintln!("nullcoded: {error}"),
-        }
-    }
-    Ok(None)
 }

@@ -1,4 +1,4 @@
-use super::Change;
+use super::{Change, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::File;
 use std::io::{self, Write};
@@ -73,8 +73,8 @@ struct Open {
     /// The lines recorded and not yet known to be in the file, in order. However long writing fails, they are no
     /// more than the part of the thread the daemon holds anyway.
     pending: Vec<u8>,
-    /// Whether the last write failed, so the file lacks changes clients have seen.
-    behind: bool,
+    /// Why the last write failed, if it did, so the file lacks changes clients have seen.
+    behind: Option<String>,
     /// Whether a timer will try the write again.
     retrying: bool,
     /// Set when the store closes: nothing more is recorded or written.
@@ -100,7 +100,7 @@ impl Journal {
             whole,
             ragged,
             pending: Vec::new(),
-            behind: false,
+            behind: None,
             retrying: false,
             closed: false,
             run: None,
@@ -145,13 +145,22 @@ impl Journal {
         true
     }
 
-    /// Whether changes clients have seen are missing from the file, because writing it has been failing.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the seam by which a thread will tell its clients it is not being saved")
-    )]
-    pub(crate) fn is_behind(&self) -> bool {
-        lock(&self.0).behind
+    /// Records `kept`, what the thread's agent asked to keep, in the file, in its place among the changes. Returns
+    /// false, recording nothing, once the store has closed. Must be called inside a Tokio runtime.
+    pub(crate) fn keep(&self, kept: &str) -> bool {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return false;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
+        catch_up(&Arc::downgrade(&self.0), &mut open);
+        true
+    }
+
+    /// Why changes clients have seen are missing from the file, if they are: how writing it last failed.
+    pub(crate) fn behind(&self) -> Option<String> {
+        lock(&self.0).behind.clone()
     }
 }
 
@@ -175,7 +184,7 @@ impl Shared {
         if let Err(error) = open.file.sync() {
             eprintln!("nullcoded: cannot sync {} to disk: {error}", open.path.display());
         }
-        if open.behind {
+        if open.behind.is_some() {
             eprintln!("nullcoded: stopping before the last changes to {} could be written", open.path.display());
         }
     }
@@ -214,8 +223,7 @@ impl Open {
         match failure {
             Some(error) => self.failed(error),
             None => {
-                if self.behind {
-                    self.behind = false;
+                if self.behind.take().is_some() {
                     eprintln!("nullcoded: {} is being saved again", self.path.display());
                 }
                 true
@@ -225,13 +233,13 @@ impl Open {
 
     /// Notes that writing failed, saying so if it had not been failing, and returns that something is pending.
     fn failed(&mut self, error: io::Error) -> bool {
-        if !self.behind {
-            self.behind = true;
+        if self.behind.is_none() {
             eprintln!(
                 "nullcoded: cannot write to {}, so its thread is not being saved until it can be: {error}",
                 self.path.display()
             );
         }
+        self.behind = Some(error.to_string());
         false
     }
 }
@@ -316,7 +324,7 @@ mod tests {
 
     /// Thread 1's journal over a file whose writes go wrong as `faults` say.
     fn failing_journal(directory: &TestDirectory, store: &Store, faults: Vec<Fault>) -> (Journal, Shared) {
-        drop(store.create("Test agent").unwrap());
+        drop(store.create("test", "/").unwrap());
         let path = directory.thread_file(1);
         let file = File::options().append(true).open(&path).unwrap();
         let whole = file.metadata().unwrap().len();
@@ -338,7 +346,7 @@ mod tests {
     }
 
     fn replayed(events: &[ThreadEvent]) -> Thread {
-        let mut thread = Thread::new(ThreadId(1), "Test agent");
+        let mut thread = Thread::new(ThreadId(1), "test", "/");
         for event in events {
             thread.apply(event);
         }
@@ -353,11 +361,11 @@ mod tests {
         let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
 
         journal.record(&events[0]);
-        let behind = journal.is_behind();
+        let behind = journal.behind().is_some();
         for event in &events[1..] {
             journal.record(event);
         }
-        let caught_up = !journal.is_behind();
+        let caught_up = journal.behind().is_none();
         shared.close();
 
         let stored = store.load(ThreadId(1)).unwrap();
@@ -435,7 +443,7 @@ mod tests {
     async fn appends_to_one_item_are_stored_as_one_change_never_one_per_append_or_a_copy_of_the_item() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("Test agent").unwrap().journal;
+        let journal = store.create("test", "/").unwrap().journal;
         let pieces: Vec<String> = (0..40).map(|n| format!("piece{n} ")).collect();
 
         journal.record(&ThreadEvent::ItemStarted {
@@ -463,7 +471,7 @@ mod tests {
     async fn a_long_stream_reaches_the_file_a_run_at_a_time_while_it_streams() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("Test agent").unwrap().journal;
+        let journal = store.create("test", "/").unwrap().journal;
 
         // A piece every 300 milliseconds for three seconds, so no piece falls due with a run's end.
         for n in 0..10 {
@@ -480,7 +488,7 @@ mod tests {
     async fn appends_to_another_item_end_the_run_before_them() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("Test agent").unwrap().journal;
+        let journal = store.create("test", "/").unwrap().journal;
 
         for event in [appended(0, "a"), appended(0, "b"), appended(1, "c"), appended(0, "d")] {
             journal.record(&event);
@@ -494,7 +502,7 @@ mod tests {
     async fn closing_the_store_writes_what_was_held_back_and_records_nothing_after() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("Test agent").unwrap().journal;
+        let journal = store.create("test", "/").unwrap().journal;
         journal.record(&appended(0, "held back"));
 
         store.close();

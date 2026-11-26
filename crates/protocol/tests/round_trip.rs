@@ -1,6 +1,6 @@
 use nullcode_protocol::{
-    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent,
-    ThreadId, decode, encode,
+    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,31 +30,38 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Attachment::Stored { media_type: "image/png".to_owned(), sha256: ContentHash([7; 32]), size: 9, preview: None },
     ];
 
+    let snapshot = Thread {
+        id: thread,
+        agent: "Test agent".to_owned(),
+        folder: "/home/someone/a \"quoted\" folder".to_owned(),
+        items: [
+            ItemKind::UserMessage,
+            ItemKind::AssistantText,
+            ItemKind::Thinking,
+            ItemKind::ToolCall,
+            ItemKind::Failure,
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|(kind, id)| Item {
+            id: ItemId(id),
+            kind,
+            text: text.clone(),
+            attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+            state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
+        })
+        .collect(),
+        turn_running: true,
+    };
+
     round_trip(&Hello::current());
+    round_trip(&ClientMessage::Start { agent: Some("test".to_owned()), folder: snapshot.folder.clone() });
+    round_trip(&ClientMessage::Start { agent: None, folder: snapshot.folder.clone() });
     round_trip(&ClientMessage::Send { thread, text: text.clone() });
-    round_trip(&DaemonMessage::Snapshot {
-        thread: Thread {
-            id: thread,
-            agent: "Test agent".to_owned(),
-            items: vec![
-                Item {
-                    id: ItemId(0),
-                    kind: ItemKind::UserMessage,
-                    text: text.clone(),
-                    attachments: Vec::new(),
-                    complete: true,
-                },
-                Item {
-                    id: item,
-                    kind: ItemKind::AssistantText,
-                    text: text.clone(),
-                    attachments: attachments.clone(),
-                    complete: false,
-                },
-            ],
-            turn_running: true,
-        },
-    });
+    round_trip(&ClientMessage::Open { thread });
+    round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
+    round_trip(&DaemonMessage::Refused { reason: text.clone() });
+    round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
         ThreadEvent::TurnStarted,
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
@@ -63,10 +70,26 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
+        ThreadEvent::ItemFailed { item },
         ThreadEvent::TurnCompleted,
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
+}
+
+#[test]
+fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    for event in [
+        ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::ToolCall, text: "Read a.txt".to_owned() },
+        ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Read b.txt".to_owned() },
+        ThreadEvent::ItemFailed { item: ItemId(0) },
+    ] {
+        thread.apply(&event);
+    }
+
+    let states: Vec<_> = thread.items.iter().map(|item| item.state).collect();
+    assert_eq!(states, [ItemState::Failed, ItemState::Open]);
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.
@@ -86,5 +109,23 @@ fn a_content_hash_is_written_as_64_lowercase_hex_digits_and_read_only_in_that_fo
     assert_eq!(decode::<ContentHash>(&format!("\"{written}\"")).unwrap(), hash);
     for malformed in [&written[..62], &written.to_uppercase(), &format!("{}/.", &written[..62]), "../../etc/passwd"] {
         assert!(decode::<ContentHash>(&format!("{malformed:?}")).is_err(), "{malformed:?} was read as a hash");
+    }
+}
+
+/// What a line held may be conversation, and a decode error ends up in a log, so the error keeps only how the line
+/// failed and where.
+#[test]
+fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_what_it_held() {
+    for (line, how) in [
+        (r#"{"type":"send","thread":1,"text":"MARKER-7Q"#, "cut short at column 43"),
+        (r#"{"type":"send","thread":1,"text":"x"} MARKER-7Q"#, "not JSON at column 39"),
+        (r#"{"type":"MARKER-7Q"}"#, "not of the expected shape at column 19"),
+        (r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#, "not of the expected shape"),
+    ] {
+        let error = decode::<ClientMessage>(line).expect_err("the line decoded");
+
+        let (shown, debugged) = (error.to_string(), format!("{error:?}"));
+        assert!(!shown.contains("MARKER") && !debugged.contains("MARKER"), "the error quotes the line: {debugged}");
+        assert!(shown.ends_with(how), "the error does not say {how:?}: {shown}");
     }
 }

@@ -1,8 +1,11 @@
 //! The session screen: a session bar, the conversation, and a message box.
 
 use crate::link::Disconnected;
-use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{
+    Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+};
 use opentui::prelude::*;
+use opentui::widget::MarkdownColors;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -39,6 +42,7 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
     let screen = Rc::new(RefCell::new(Screen {
         thread: thread.id,
         agent: String::new(),
+        folder: String::new(),
         turn_running: false,
         disconnected: None,
         title,
@@ -55,7 +59,8 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
             match message {
                 DaemonMessage::Snapshot { thread } => screen.show(cx.app(), thread.clone()),
                 DaemonMessage::Event { thread, event } if *thread == screen.thread => screen.apply(cx.app(), event),
-                DaemonMessage::Event { .. } => {}
+                // The link hands over the thread it opened, and only that one's answers come later.
+                DaemonMessage::Event { .. } | DaemonMessage::Opened { .. } | DaemonMessage::Refused { .. } => {}
             }
         }
     });
@@ -86,6 +91,7 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
 struct Screen {
     thread: ThreadId,
     agent: String,
+    folder: String,
     turn_running: bool,
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
@@ -102,39 +108,152 @@ struct ItemView {
     column: View,
 }
 
-/// What a person typed, shown exactly as typed, or agent text, shown as Markdown.
+/// What a person typed, shown exactly as typed, agent text and thinking, shown as Markdown, and a tool call or a
+/// failure, shown as plain lines marked by how they stand.
 enum Body {
     Typed(Text),
     Markdown(Markdown),
+    Tool(ToolView),
+}
+
+/// How many lines of each thing a tool returned show under its call.
+const GLANCE_LINES: usize = 4;
+
+/// A tool call: a mark for how it stands and what ran, and indented under that a glance at what the tool returned,
+/// which for a call that failed is why.
+struct ToolView {
+    call: Text,
+    output: Text,
+    text: String,
+    glance: Vec<String>,
+    state: ItemState,
+    theme: Theme,
+}
+
+impl ToolView {
+    /// A view of the call `text`, standing as `state`, added to `column`.
+    fn new(app: &App, column: &View, text: &str, state: ItemState) -> Self {
+        let (call, output) = (Text::new(app, ""), Text::new(app, "").padding_edge(Edge::Left, 2).visible(false));
+        column.add(&call).add(&output);
+        let view = Self { call, output, text: text.to_owned(), glance: Vec::new(), state, theme: app.theme() };
+        view.draw();
+        view
+    }
+
+    fn attach(&mut self, attachment: &Attachment) {
+        self.glance.extend(glance(attachment));
+        self.draw();
+    }
+
+    fn draw(&self) {
+        let (mark, color) = match self.state {
+            ItemState::Open => ("○", self.theme.muted),
+            ItemState::Complete => ("✓", self.theme.success),
+            ItemState::Failed => ("✗", self.theme.error),
+        };
+        self.call.set_text(vec![mark.fg(color), format!(" {}", self.text).into()]);
+        let color = if self.state == ItemState::Failed { self.theme.error } else { self.theme.muted };
+        self.output.set_text(self.glance.join("\n").fg(color));
+        self.output.visible(!self.glance.is_empty());
+    }
+}
+
+/// The opening lines of what a tool returned, then a line for what they leave out, if anything.
+fn glance(attachment: &Attachment) -> Vec<String> {
+    let (text, kept) = match attachment {
+        Attachment::Inline { text, .. } => (text.as_str(), None),
+        Attachment::Stored { media_type, size, preview, .. } => {
+            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", size_in_words(*size))))
+        }
+    };
+    let text = printable(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut glance: Vec<String> = lines.iter().take(GLANCE_LINES).map(|line| (*line).to_owned()).collect();
+    let hidden = lines.len().saturating_sub(GLANCE_LINES);
+    match kept {
+        Some(kept) if glance.is_empty() => glance.push(kept),
+        Some(kept) => glance.push(format!("… {kept}")),
+        None if hidden == 1 => glance.push("… 1 more line".to_owned()),
+        None if hidden > 1 => glance.push(format!("… {hidden} more lines")),
+        None => {}
+    }
+    glance
+}
+
+/// `text` as a terminal would leave it to read: without escape sequences or control characters, each line only
+/// what its last carriage return left, and tabs as spaces.
+fn printable(text: &str) -> String {
+    let mut printable = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        match char {
+            '\x1b' => match chars.next() {
+                // A control sequence: parameters, then one final character.
+                Some('[') => while chars.next().is_some_and(|char| !('\x40'..='\x7e').contains(&char)) {},
+                // An operating system command, such as a window title: up to a bell or a string terminator.
+                Some(']') => {
+                    while let Some(char) = chars.next() {
+                        if char == '\x07' || (char == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => printable.truncate(printable.rfind('\n').map_or(0, |end| end + 1)),
+            '\t' => printable.push_str("    "),
+            '\n' => printable.push('\n'),
+            char if char.is_control() => {}
+            char => printable.push(char),
+        }
+    }
+    printable
 }
 
 impl ItemView {
-    fn append(&self, text: &str) {
-        match &self.body {
+    fn append(&mut self, text: &str) {
+        match &mut self.body {
             Body::Typed(typed) => {
                 typed.set_text(typed.text() + text);
             }
             Body::Markdown(markdown) => {
                 markdown.append(text);
             }
+            Body::Tool(tool) => {
+                tool.text.push_str(text);
+                tool.draw();
+            }
         }
     }
 
-    /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview.
-    fn attach(&self, app: &App, attachment: &Attachment) {
+    /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview;
+    /// a tool call shows a glance at each.
+    fn attach(&mut self, app: &App, attachment: &Attachment) {
+        if let Body::Tool(tool) = &mut self.body {
+            tool.attach(attachment);
+            return;
+        }
         let shown = match attachment {
-            Attachment::Inline { text, .. } => text.clone(),
+            Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { media_type, size, preview, .. } => {
                 let label = format!("{media_type} · {}", size_in_words(*size));
-                preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{preview}\n… {label}"))
+                preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
             }
         };
         self.column.add(&Text::new(app, shown).fg(app.theme().muted));
     }
 
-    fn complete(&self) {
-        if let Body::Markdown(markdown) = &self.body {
-            markdown.streaming(false);
+    fn end(&mut self, state: ItemState) {
+        match &mut self.body {
+            Body::Typed(_) => {}
+            Body::Markdown(markdown) => {
+                markdown.streaming(false);
+            }
+            Body::Tool(tool) => {
+                tool.state = state;
+                tool.draw();
+            }
         }
     }
 }
@@ -160,13 +279,16 @@ impl Screen {
     fn show(&mut self, app: &App, thread: Thread) {
         self.thread = thread.id;
         self.agent = thread.agent;
+        self.folder = thread.folder;
         self.turn_running = thread.turn_running;
         self.conversation.clear();
         self.items.clear();
         for item in thread.items {
-            self.add_item(app, item.id, item.kind, &item.text, item.complete);
+            self.add_item(app, item.id, item.kind, &item.text, item.state);
             for attachment in &item.attachments {
-                self.items[&item.id].attach(app, attachment);
+                if let Some(view) = self.items.get_mut(&item.id) {
+                    view.attach(app, attachment);
+                }
             }
         }
         self.refresh_bar();
@@ -178,43 +300,58 @@ impl Screen {
                 self.turn_running = matches!(event, ThreadEvent::TurnStarted);
                 self.refresh_bar();
             }
-            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, false),
+            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
             ThreadEvent::TextAppended { item, text } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.append(text);
                 }
             }
             ThreadEvent::AttachmentAdded { item, attachment } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.attach(app, attachment);
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
-                if let Some(view) = self.items.get(item) {
-                    view.complete();
+                if let Some(view) = self.items.get_mut(item) {
+                    view.end(ItemState::Complete);
+                }
+            }
+            ThreadEvent::ItemFailed { item } => {
+                if let Some(view) = self.items.get_mut(item) {
+                    view.end(ItemState::Failed);
                 }
             }
         }
     }
 
-    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, complete: bool) {
+    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, state: ItemState) {
+        let theme = app.theme();
         let column = View::new(app).column();
         let body = match kind {
             ItemKind::UserMessage => {
                 let typed = Text::new(app, text);
-                let quote = View::new(app)
-                    .border(BorderStyle::Heavy)
-                    .border_sides(Sides::LEFT)
-                    .border_color(app.theme().accent)
-                    .padding_x(1)
-                    .child(&typed);
-                column.add(&quote);
+                column.add(&quote(app, theme.accent, &typed));
                 Body::Typed(typed)
             }
-            ItemKind::AssistantText => {
-                let markdown = Markdown::new(app).streaming(!complete).set_markdown(text);
+            ItemKind::AssistantText | ItemKind::Thinking => {
+                let markdown = Markdown::new(app).streaming(state == ItemState::Open).set_markdown(text);
+                if kind == ItemKind::Thinking {
+                    let muted = theme.muted;
+                    markdown.colors(MarkdownColors {
+                        text: muted,
+                        heading: muted,
+                        emphasis: muted,
+                        ..MarkdownColors::from_theme(&theme)
+                    });
+                }
                 column.add(&markdown);
                 Body::Markdown(markdown)
+            }
+            ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
+            ItemKind::Failure => {
+                let failure = Text::new(app, format!("Turn failed: {text}")).fg(theme.error);
+                column.add(&quote(app, theme.error, &failure));
+                Body::Typed(failure)
             }
         };
         self.conversation.add(&column);
@@ -222,13 +359,18 @@ impl Screen {
     }
 
     fn refresh_bar(&self) {
-        self.title.set_text(format!("Null Code · {}", self.agent));
+        self.title.set_text(format!("Null Code · thread {} · {} · {}", self.thread.0, self.agent, self.folder));
         self.status.set_text(match (&self.disconnected, self.turn_running) {
             (Some(reason), _) => format!("disconnected: {reason}"),
             (None, true) => "working".to_owned(),
             (None, false) => "idle".to_owned(),
         });
     }
+}
+
+/// `child` set off by a heavy line in `color` down its left side.
+fn quote(app: &App, color: Color, child: &Text) -> View {
+    View::new(app).border(BorderStyle::Heavy).border_sides(Sides::LEFT).border_color(color).padding_x(1).child(child)
 }
 
 #[cfg(test)]
@@ -241,24 +383,29 @@ mod tests {
 
     /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
     fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        let app = TestApp::new(80, 20);
+        screen_of_height(20)
+    }
+
+    fn screen_of_height(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let app = TestApp::new(80, height);
         let thread = Thread {
             id: THREAD,
-            agent: "Test agent".to_owned(),
+            agent: "test".to_owned(),
+            folder: "/home/someone/project".to_owned(),
             items: vec![
                 Item {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Earlier question".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
+                    state: ItemState::Complete,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Earlier answer".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
+                    state: ItemState::Complete,
                 },
             ],
             turn_running: false,
@@ -331,6 +478,78 @@ mod tests {
         }
     }
 
+    fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
+        event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned() })
+    }
+
+    #[test]
+    fn the_bar_names_the_thread_its_agent_and_the_folder_it_works_in() {
+        let (app, _) = screen();
+
+        let frame = app.render().text();
+
+        let bar = frame.lines().next().unwrap();
+        assert!(bar.contains("thread 1 · test · /home/someone/project"), "{bar}");
+    }
+
+    #[test]
+    fn a_tool_call_shows_what_ran_and_then_how_it_ended() {
+        let (app, _) = screen();
+        let proxy = app.proxy();
+        for message in [
+            event(ThreadEvent::TurnStarted),
+            started(2, ItemKind::Thinking, "Reading the notes first."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
+            started(4, ItemKind::ToolCall, "Bash rm -rf build"),
+        ] {
+            proxy.send(message).unwrap();
+        }
+
+        let running = app.render().text();
+        for message in [
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            attached(4, inline("This command requires approval")),
+            event(ThreadEvent::ItemFailed { item: ItemId(4) }),
+        ] {
+            proxy.send(message).unwrap();
+        }
+        let ended = app.render().text();
+
+        assert!(running.contains("Reading the notes first."), "the thinking is not shown:\n{running}");
+        assert!(running.contains("○ Read /home/someone/project/notes.txt"), "not shown running:\n{running}");
+        assert!(running.contains("○ Bash rm -rf build"), "not shown running:\n{running}");
+        assert!(ended.contains("✓ Read /home/someone/project/notes.txt"), "not shown done:\n{ended}");
+        assert!(ended.contains("✗ Bash rm -rf build"), "not shown failed:\n{ended}");
+        assert!(ended.contains("This command requires approval"), "the failure's reason is missing:\n{ended}");
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_and_the_next_message_still_goes_to_the_daemon() {
+        let (app, sent) = screen();
+        let proxy = app.proxy();
+        for message in [
+            event(ThreadEvent::TurnStarted),
+            started(2, ItemKind::UserMessage, "Ping"),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::AssistantText, "Po"),
+            event(ThreadEvent::ItemFailed { item: ItemId(3) }),
+            started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            event(ThreadEvent::TurnCompleted),
+        ] {
+            proxy.send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+        app.type_text("Ping again");
+        app.press("enter");
+
+        assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
+        assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
+    }
+
     #[test]
     fn a_message_typed_after_the_daemon_is_gone_stays_in_the_box() {
         let (app, sent) = screen();
@@ -343,6 +562,44 @@ mod tests {
         let frame = app.render().text();
         assert!(frame.contains("Are you there?"), "the message left the box:\n{frame}");
         assert!(frame.contains("disconnected"), "the screen does not say the daemon is gone:\n{frame}");
+    }
+
+    fn attached(item: u64, attachment: Attachment) -> DaemonMessage {
+        event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment })
+    }
+
+    /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
+    #[test]
+    fn a_tool_calls_output_shows_its_opening_lines_indented_under_the_call() {
+        let (app, _) = screen_of_height(30);
+        let output: Vec<String> = (1..=6).map(|n| format!("\x1b[32mline {n}\x1b[0m")).collect();
+        for message in [
+            started(2, ItemKind::ToolCall, "Bash cargo test"),
+            attached(2, inline(&output.join("\n"))),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+            attached(3, stored("text/plain", 12_000, Some("first\nsecond"))),
+            attached(3, stored("image/png", 2_048, None)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+
+        let order = [
+            "✓ Bash cargo test",
+            "  line 1",
+            "  line 4",
+            "  … 2 more lines",
+            "✓ Read /home/someone/project/long.txt",
+            "  first",
+            "  second",
+            "  … text/plain · 12.0 kB",
+            "  image/png · 2.0 kB",
+        ];
+        assert!(in_order(&frame, &order), "not shown under each call:\n{frame}");
+        assert!(!frame.contains("line 5") && !frame.contains('\x1b'), "shown too much:\n{frame:?}");
     }
 
     fn inline(text: &str) -> Attachment {
@@ -363,7 +620,6 @@ mod tests {
     #[test]
     fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
         let (app, _) = screen();
-        let attached = |item, attachment| event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment });
         for message in [
             event(ThreadEvent::ItemStarted {
                 item: ItemId(2),
@@ -398,7 +654,7 @@ mod tests {
     #[test]
     fn a_snapshot_shows_each_items_attachments() {
         let (app, _) = screen();
-        let mut thread = Thread::new(THREAD, "Test agent");
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
             ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::AssistantText, text: "Look:".to_owned() },
             ThreadEvent::AttachmentAdded { item: ItemId(0), attachment: stored("image/png", 999, None) },
