@@ -1,9 +1,10 @@
 use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadSummary, WaitingMessage,
+    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent,
+    ThreadId, ThreadSummary, WaitingMessage,
 };
+use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -53,6 +54,26 @@ impl Thread {
         self.record.subscribe()
     }
 
+    /// Every event that changes the thread from now on.
+    pub fn events(&self) -> broadcast::Receiver<ThreadEvent> {
+        self.record.lock().events.subscribe()
+    }
+
+    /// The absolute path of the folder the thread's agent works in.
+    pub fn folder(&self) -> String {
+        self.record.lock().thread.folder.clone()
+    }
+
+    /// Tells the thread's clients, and its summary, that Git says the thread's folder stands at `head`, if Git said
+    /// otherwise before. Where the folder stands is what Git says now, which is not the thread's to keep, so it is
+    /// not recorded in the thread's file.
+    pub fn set_head(&self, head: Option<Head>) {
+        let mut state = self.record.lock();
+        if state.thread.head != head {
+            Record::tell_locked(&mut state, ThreadEvent::HeadChanged { head });
+        }
+    }
+
     /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
     /// the hold is let go.
     pub fn hold_summary(&self) -> HeldSummary<'_> {
@@ -88,6 +109,7 @@ impl Thread {
 /// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
 /// the agent starts by itself.
 async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mut waits: mpsc::UnboundedReceiver<()>) {
+    let folder = record.lock().thread.folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
     loop {
@@ -111,11 +133,17 @@ async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mu
             return;
         };
         // Beginning the turn tried the file again, so a message is refused only while writing it still fails. A turn
-        // the agent started is its own already, and runs whether or not the file can be written.
+        // the agent started is its own already, and runs whether or not the file can be written or its folder is
+        // there.
+        let gone = matches!(opening.start(), Start::Message(_)) && !Path::new(&folder).is_dir();
         let ending = match (opening.start(), record.unsaved()) {
             (Start::Message(_), Some(reason)) => Ending::Failed(TurnFailed(format!(
                 "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
                  are answered again once it can be saved."
+            ))),
+            (Start::Message(_), None) if gone => Ending::Failed(TurnFailed(format!(
+                "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
+                 Messages are answered again once it is back."
             ))),
             (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
         };
@@ -441,16 +469,25 @@ impl Record {
         if !state.journal.record(&event) {
             return false;
         }
+        Self::tell_locked(state, event);
+        true
+    }
+
+    /// Applies `event` to the thread, held as `state`, and tells its clients, and the list if its summary changes.
+    fn tell_locked(state: &mut State, event: ThreadEvent) {
         state.thread.apply(&event);
         // No subscribers is not a failure: the record still holds the change.
         let _ = state.events.send(event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
-        if state.thread.state() != state.summary.state || state.thread.title() != state.summary.title {
+        let summary = &state.summary;
+        if state.thread.state() != summary.state
+            || state.thread.title() != summary.title
+            || state.thread.head != summary.head
+        {
             state.summary = state.thread.summary();
             let _ = state.list.send(state.summary.clone());
         }
-        true
     }
 }
 
@@ -495,7 +532,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
@@ -535,7 +572,7 @@ mod tests {
     async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/").unwrap(), unlisted());
+        let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
         let (_, mut events) = record.subscribe();
 
         store.close();
@@ -578,7 +615,11 @@ mod tests {
     fn gated(store: &Store) -> (Thread, Arc<tokio::sync::Notify>, Arc<Mutex<Vec<String>>>) {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
-        (Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted()), gate, prompts)
+        (
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            gate,
+            prompts,
+        )
     }
 
     /// The id of the message `text` once it waits.
@@ -671,7 +712,7 @@ mod tests {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
         (
-            Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
             [gate, bell],
             opened,
         )
@@ -772,7 +813,8 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread =
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted());
         let (_, mut events) = thread.subscribe();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
@@ -826,7 +868,8 @@ mod tests {
     async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(Flooding), unlisted());
+        let thread =
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), unlisted());
         let (_, mut events) = thread.subscribe();
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -882,7 +925,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let stored = store.create("test", "/").unwrap();
+        let stored = store.create("test", "/", None).unwrap();
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
         let (_, mut events) = thread.subscribe();
 
@@ -966,7 +1009,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
         let (_, mut events) = thread.subscribe();
         let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
