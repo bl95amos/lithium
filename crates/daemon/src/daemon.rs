@@ -544,11 +544,6 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
-    /// Every thread the daemon serves.
-    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
-        self.lock().values().map(|served| served.thread.clone()).collect()
-    }
-
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
@@ -845,6 +840,24 @@ impl Daemon {
         drop(held);
         summaries.sort_unstable_by_key(|summary| summary.id.0);
         (summaries, changes, projects)
+    }
+
+    /// Every thread the daemon has, in increasing order of id, but those being deleted.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        let threads = self.lock();
+        let mut listed: Vec<Arc<Thread>> = threads
+            .values()
+            .filter(|served| served.thread.hold_summary().is_some())
+            .map(|served| served.thread.clone())
+            .collect();
+        drop(threads);
+        listed.sort_unstable_by_key(|thread| thread.id().0);
+        listed
+    }
+
+    /// The project `id`, if the daemon has it.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {

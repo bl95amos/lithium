@@ -176,6 +176,14 @@ impl Thread {
         self.record.selection()
     }
 
+    /// Has the thread run on `selection` from now, if its agent takes such a choice, as an agent's launch of a thread
+    /// with no message has it: what the thread holds is what a message sent with no choice runs on.
+    pub(crate) fn select(&self, selection: Selection) {
+        if self.selection().is_some_and(|held| held != selection) {
+            self.record.publish(ThreadEvent::Selected { selection });
+        }
+    }
+
     /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.
     pub(crate) fn task(&self, id: u32) -> Option<Task> {
         self.record.lock().thread.task(id).cloned()
@@ -464,6 +472,13 @@ impl Thread {
     /// it is never sent; or says why not, for the user, changing nothing.
     pub fn remove_waiting(&self, message: ItemId) -> Result<(), String> {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message })
+    }
+
+    /// Moves the user's waiting message `message` just before the user's waiting message `before`, or, with none, to
+    /// the end of those that wait, if the agent has yet to be given either; or says why not, for the user, changing
+    /// nothing.
+    pub fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+        self.record.move_waiting(message, before)
     }
 
     /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
@@ -1265,8 +1280,11 @@ impl Record {
     /// still and the file has the change whole, so that a daemon that comes back never gives the agent what the user
     /// changed.
     fn change_waiting(&self, message: ItemId, change: ThreadEvent) -> Result<(), String> {
-        let mut state = self.lock();
-        if Self::users_waiting(&state, message).is_none() {
+        Self::change_waiting_locked(&mut self.lock(), message, change)
+    }
+
+    fn change_waiting_locked(state: &mut State, message: ItemId, change: ThreadEvent) -> Result<(), String> {
+        if Self::users_waiting(state, message).is_none() {
             return Err("the message is not queued".to_owned());
         }
         match state.journal.record_whole(&change) {
@@ -1274,8 +1292,23 @@ impl Record {
             Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(Unrecorded::Failed(why)) => return Err(why),
         }
-        Self::tell_locked(&mut state, change);
+        Self::tell_locked(state, change);
         Ok(())
+    }
+
+    /// Moves the waiting message `message` as [`Thread::move_waiting`] says, recording the move only where it changes
+    /// the order.
+    fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+        let mut state = self.lock();
+        if before.is_some_and(|before| before == message || Self::users_waiting(&state, before).is_none()) {
+            return Err("the message it was to go before is not queued".to_owned());
+        }
+        let waiting = &state.thread.waiting;
+        let next = waiting.iter().skip_while(|waiting| waiting.id != message).nth(1).map(|waiting| waiting.id);
+        if next == before && Self::users_waiting(&state, message).is_some() {
+            return Ok(());
+        }
+        Self::change_waiting_locked(&mut state, message, ThreadEvent::WaitingMoved { item: message, before })
     }
 
     /// The message that has waited longest, if any waits.

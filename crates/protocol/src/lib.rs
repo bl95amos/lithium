@@ -145,6 +145,7 @@ mod input;
 mod local;
 mod log;
 pub mod machines;
+pub mod runs;
 mod search;
 mod send_id;
 mod terminal;
@@ -169,7 +170,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 39;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,7 +936,8 @@ pub enum ThreadEvent {
     ContextChanged {
         context: Context,
     },
-    /// The thread's agent was handed a message to run on `selection`, which the thread runs on from then.
+    /// The thread runs on `selection` from then: its agent was handed a message to run on it, or an agent launched
+    /// the thread, with no message, to run on it.
     Selected {
         selection: Selection,
     },
@@ -977,6 +979,13 @@ pub enum ThreadEvent {
     /// The user took the waiting message `item` out of those that wait. It leaves no trace.
     WaitingRemoved {
         item: ItemId,
+    },
+    /// The waiting message `item` now waits just before the waiting message `before`, or, with none, after every
+    /// message that waits, the others keeping their order.
+    WaitingMoved {
+        item: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<ItemId>,
     },
     /// The user has seen how the turn `turn` opened ended, or, with none, marked the thread unread.
     Seen {
@@ -1820,6 +1829,7 @@ impl Thread {
                 }
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
+            ThreadEvent::WaitingMoved { item, before } => self.move_waiting(*item, *before),
             ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
             ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
             ThreadEvent::Unpinned => self.place.pinned = None,
@@ -2005,6 +2015,19 @@ impl Thread {
             questions: None,
             send_id,
         });
+    }
+
+    /// Moves the waiting message `message` just before the waiting message `before`, or, with none, to the end, if
+    /// both wait.
+    fn move_waiting(&mut self, message: ItemId, before: Option<ItemId>) {
+        let at = |waiting: &[WaitingMessage], id| waiting.iter().position(|waiting| waiting.id == id);
+        let Some(from) = at(&self.waiting, message) else { return };
+        if before.is_some_and(|before| before == message || at(&self.waiting, before).is_none()) {
+            return;
+        }
+        let moving = self.waiting.remove(from);
+        let to = before.and_then(|before| at(&self.waiting, before)).unwrap_or(self.waiting.len());
+        self.waiting.insert(to, moving);
     }
 
     /// Whether the user may change or remove the waiting message `message`, or send it into a running turn: it is
