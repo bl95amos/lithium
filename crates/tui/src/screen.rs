@@ -1,5 +1,6 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
-//! shows, what has changed in the thread's folder, which ctrl+o shows, and the thread's terminal, which ctrl+] shows.
+//! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
+//! the chooser of what the thread runs on, which ctrl+p shows.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
@@ -8,6 +9,7 @@
 
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
+use crate::chooser::{self, Chooser, Chose};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -19,7 +21,7 @@ use crate::page;
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Reply, SendId, Setting, Thread, ThreadEvent, ThreadId,
+    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -34,7 +36,7 @@ use std::time::Duration;
 /// What the screen shows first.
 pub enum Start {
     /// A thread the daemon has, which the connection follows.
-    Thread(Thread),
+    Thread(Box<Thread>),
     /// A thread to start on `agent`, or on the daemon's first agent, in `folder` once its first message is sent.
     New { agent: Option<String>, folder: String },
 }
@@ -99,12 +101,13 @@ pub fn build(
     let list = List::new(app, home.clone(), machine.clone());
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
-    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view);
+    let chooser = Chooser::new(app);
+    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(thread.id);
-            Shown::Thread(Conversation::new(app, thread, true))
+            Shown::Thread(Conversation::new(app, *thread, true))
         }
         Start::New { agent, folder } => Shown::New(New { agent, folder, stage: Stage::Typing }),
     };
@@ -120,12 +123,16 @@ pub fn build(
         opening: VecDeque::new(),
         wanted: None,
         drafts: HashMap::new(),
+        chosen: HashMap::new(),
+        new_choice: None,
         notes: Vec::new(),
         kept: Vec::new(),
         first_agent: None,
+        choosing: Vec::new(),
         list,
         changes,
         terminal,
+        chooser,
         home,
         machine,
         disconnected: None,
@@ -195,8 +202,9 @@ pub fn build(
                         screen.refused(app, asked, reason);
                     }
                 }
-                DaemonMessage::List { agents, threads } => {
+                DaemonMessage::List { agents, choosing, threads } => {
                     screen.first_agent = agents.first().cloned();
+                    screen.choosing.clone_from(choosing);
                     screen.list.replace(app, threads.clone());
                     screen.list_changed(app);
                 }
@@ -231,6 +239,11 @@ pub fn build(
                     screen.draw_over(app);
                 }
                 DaemonMessage::Terminal { .. } => {}
+                DaemonMessage::Models { agent, models } => {
+                    if screen.over == Some(Over::Chooser) && screen.shown_agent().as_ref() == Some(agent) {
+                        screen.chooser.listed(app, models.clone());
+                    }
+                }
             }
         }
     });
@@ -332,6 +345,8 @@ enum Over {
     Changes,
     /// The terminal of the thread shown, which has ctrl+c too while its shell runs.
     Terminal,
+    /// What the thread shown is to run on.
+    Chooser,
 }
 
 impl Over {
@@ -339,7 +354,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes | Self::Terminal => true,
+            Self::Changes | Self::Terminal | Self::Chooser => true,
         }
     }
 }
@@ -385,21 +400,36 @@ impl Starting {
     }
 }
 
+/// What the user chose in the chooser for a thread to run on, and whether a message has carried it since.
+struct Picked {
+    selection: Selection,
+    sent: bool,
+}
+
 /// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. Any
 /// sending of it may still reach the daemon, so it keeps its name until then, wherever its text is.
 struct Submitted {
     send_id: SendId,
     /// Read from a box, which gives back exactly what it gave, so that put back in one it is still this text.
     text: String,
+    /// What it was sent to run on, as the choice in force then.
+    selection: Option<Selection>,
     way: Way,
     /// Whether a connection that ended may have written it whole, so that the daemon may have taken it.
     reached: bool,
 }
 
 impl Submitted {
-    /// The message named `send_id`, just handed to the link, `handed` if the connection now up took it.
-    fn sent(send_id: SendId, text: String, handed: bool) -> Self {
-        Self { send_id, text, way: Way::handed(handed), reached: false }
+    /// The message named `send_id`, to run on `selection`, as just handed to the link, `handed` if the connection now
+    /// up took it.
+    fn sent(send_id: SendId, text: String, selection: Option<Selection>, handed: bool) -> Self {
+        Self { send_id, text, selection, way: Way::handed(handed), reached: false }
+    }
+
+    /// The message, for the thread `thread`, as it is sent each time.
+    fn message(&self, thread: ThreadId) -> ClientMessage {
+        let (text, send_id, selection) = (self.text.clone(), self.send_id, self.selection.clone());
+        ClientMessage::Send { thread, text, send_id, selection }
     }
 }
 
@@ -563,6 +593,11 @@ struct Screen {
     wanted: Option<ThreadId>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
+    /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
+    /// then carries.
+    chosen: HashMap<ThreadId, Picked>,
+    /// What the user chose for the new thread shown to run on, which its first message carries.
+    new_choice: Option<Selection>,
     /// What the page shown says, under the bar, of what is in its box, besides why each message back in it is: what
     /// was put in it, or why nothing was sent. They stay until a message is sent from it.
     notes: Vec<String>,
@@ -571,9 +606,12 @@ struct Screen {
     kept: Vec<Kept>,
     /// The agent a thread whose start names none starts on, once the daemon has said.
     first_agent: Option<String>,
+    /// The agents that take the user's choice of what they run on, as the daemon has said.
+    choosing: Vec<String>,
     list: List,
     changes: Changes,
     terminal: TerminalPage,
+    chooser: Chooser,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -737,6 +775,7 @@ impl Screen {
                 Over::List => self.list_key(app, key) && !key.matches("ctrl+c"),
                 Over::Changes => self.changes_key(app, key) && !key.matches("ctrl+c"),
                 Over::Terminal => self.terminal_key(app, key),
+                Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         if key.matches("ctrl+t") {
@@ -758,6 +797,10 @@ impl Screen {
         }
         if key.matches("ctrl+]") {
             self.show_terminal(app);
+            return true;
+        }
+        if key.matches("ctrl+p") {
+            self.show_chooser(app);
             return true;
         }
         let conversation = match &self.shown {
@@ -848,6 +891,7 @@ impl Screen {
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
+            (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
@@ -892,14 +936,33 @@ impl Screen {
 
     /// What the session row would say now of the thread shown, if a thread is, in a terminal `width` columns wide.
     fn session_says(&self, app: &App, width: usize) -> Option<SessionSaid> {
-        let Shown::Thread(conversation) = &self.shown else { return None };
-        let conversation = conversation.borrow();
-        let thread = conversation.thread();
-        let shown = |part: &Option<Setting>| {
-            part.as_deref().map(|part| cut_end(app, &one_line(app, part), SETTING_MOST)).unwrap_or_default()
+        let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
+        // A thread whose agent takes the user's choice shows a choice no message has carried yet, and else what it
+        // runs on, with the model the program says it runs on where none is chosen.
+        let chosen = |Selection { model, mode, plan }: Selection, reported: Option<&str>| {
+            let mode = chooser::mode_name(mode);
+            let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
+            (shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default(), mode)
         };
-        let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
-        let said = limits::said(&thread.limits, (self.now)(), &self.theme);
+        let (model, mode, said) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let unsent = self.choice().filter(|(_, unsent)| *unsent).map(|(selection, _)| selection);
+                let (model, mode) = match unsent.or_else(|| thread.selection.clone()) {
+                    Some(selection) => chosen(selection, thread.settings.model.as_deref()),
+                    None => {
+                        let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
+                        (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default())
+                    }
+                };
+                (model, mode, limits::said(&thread.limits, (self.now)(), &self.theme))
+            }
+            Shown::New(_) => {
+                let (model, mode) = chosen(self.selection()?, None);
+                (model, mode, limits::Said { fuller: Vec::new(), kept: Vec::new() })
+            }
+        };
         // The row's margins.
         let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
@@ -1053,6 +1116,7 @@ impl Screen {
             }
             Shown::New(_) => {
                 self.choice.reset();
+                self.new_choice = None;
                 None
             }
         };
@@ -1110,7 +1174,77 @@ impl Screen {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
+            Over::Chooser => self.chooser.show(app, self.selection().unwrap_or_default()),
         }
+    }
+
+    /// Shows the chooser in the page's place, asking the daemon which models the agent offers, if the agent of the
+    /// thread shown takes the user's choice of what it runs on, the thread is not starting, and the daemon can be
+    /// asked.
+    fn show_chooser(&mut self, app: &App) {
+        let chooses = self.reachable() && !self.starting() && self.selection().is_some();
+        if let Some(agent) = self.shown_agent().filter(|_| chooses) {
+            (self.send)(ClientMessage::Models { agent });
+            self.cover(app, Over::Chooser);
+        }
+    }
+
+    /// The agent of the thread shown, once the daemon has said which a new thread starts on.
+    fn shown_agent(&self) -> Option<String> {
+        match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
+            Shown::New(New { agent, .. }) => agent.clone().or_else(|| self.first_agent.clone()),
+        }
+    }
+
+    /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
+    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.chooser.key(app, key) {
+            Some(Chose::Took(selection)) => {
+                match self.shown_id() {
+                    Some(thread) => drop(self.chosen.insert(thread, Picked { selection, sent: false })),
+                    None => self.new_choice = Some(selection),
+                }
+                self.reveal(app);
+            }
+            Some(Chose::Back) => self.reveal(app),
+            None => {}
+        }
+        true
+    }
+
+    /// What the thread shown is to run on, as the user chose it here, or else as the daemon holds it, if its agent
+    /// takes the user's choice; and whether that is a choice no message has carried yet.
+    fn choice(&self) -> Option<(Selection, bool)> {
+        match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let held = thread.selection.clone()?;
+                Some(match self.chosen.get(&thread.id) {
+                    Some(Picked { selection, sent }) => (selection.clone(), !sent),
+                    None => (held, false),
+                })
+            }
+            Shown::New(New { agent, .. }) => {
+                let agent = agent.as_ref().or(self.first_agent.as_ref())?;
+                let chosen = self.new_choice.clone();
+                self.choosing.contains(agent).then(|| (chosen.clone().unwrap_or_default(), chosen.is_some()))
+            }
+        }
+    }
+
+    /// What the thread shown is to run on, if its agent takes the user's choice, as [`Self::choice`] says.
+    fn selection(&self) -> Option<Selection> {
+        self.choice().map(|(selection, _)| selection)
+    }
+
+    /// What a message sent now from the page of the thread `id` is to run on, if the user chose it here, which from
+    /// then the message has carried.
+    fn sent_choice(&mut self, id: ThreadId) -> Option<Selection> {
+        let picked = self.chosen.get_mut(&id)?;
+        picked.sent = true;
+        Some(picked.selection.clone())
     }
 
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
@@ -1147,6 +1281,7 @@ impl Screen {
                     (self.send)(leave);
                 }
             }
+            Over::Chooser => self.chooser.hide(),
         }
     }
 
@@ -1165,6 +1300,7 @@ impl Screen {
                 }
                 self.draw_terminal(app);
             }
+            Some(Over::Chooser) => self.chooser.draw(app),
             None => {}
         }
     }
@@ -1314,8 +1450,15 @@ impl Screen {
                     _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                 };
                 self.reveal(app);
-                let handed = (self.send)(ClientMessage::Send { thread: id, text: first.clone(), send_id: first_id });
-                self.submitted.entry(id).or_default().push(Submitted::sent(first_id, first, handed));
+                // A choice made for the new thread is the thread's now, and its first message carries it.
+                if let Some(selection) = self.new_choice.take() {
+                    self.chosen.insert(id, Picked { selection, sent: false });
+                }
+                let selection = self.sent_choice(id);
+                let (text, send_id) = (first.clone(), first_id);
+                let handed =
+                    (self.send)(ClientMessage::Send { thread: id, text, send_id, selection: selection.clone() });
+                self.submitted.entry(id).or_default().push(Submitted::sent(first_id, first, selection, handed));
             }
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
                 let submitted: Vec<SendId> =
@@ -1344,12 +1487,7 @@ impl Screen {
                     // comes first.
                     for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
                         if untaken.way == Way::Unsent {
-                            let again = ClientMessage::Send {
-                                thread: id,
-                                text: untaken.text.clone(),
-                                send_id: untaken.send_id,
-                            };
-                            untaken.way = Way::handed((self.send)(again));
+                            untaken.way = Way::handed((self.send)(untaken.message(id)));
                         }
                     }
                 } else {
@@ -1506,15 +1644,16 @@ impl Screen {
             true => None,
             false => Some((SendId::new()?, rest.to_owned())),
         };
+        let selection = self.sent_choice(id);
         let send = &mut self.send;
         let submitted = self.submitted.entry(id).or_default();
         for back in submitted.iter_mut().filter(|submitted| matches!(submitted.way, Way::Back(_))) {
-            let again = ClientMessage::Send { thread: id, text: back.text.clone(), send_id: back.send_id };
-            back.way = Way::handed(send(again));
+            back.selection.clone_from(&selection);
+            back.way = Way::handed(send(back.message(id)));
         }
         if let Some((send_id, text)) = new {
-            let handed = send(ClientMessage::Send { thread: id, text: text.clone(), send_id });
-            submitted.push(Submitted::sent(send_id, text, handed));
+            let message = ClientMessage::Send { thread: id, text: text.clone(), send_id, selection: selection.clone() };
+            submitted.push(Submitted::sent(send_id, text, selection, send(message)));
         }
         Ok(())
     }
@@ -1805,8 +1944,8 @@ mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use nullcode_protocol::{
-        Answer, Bytes, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Settings,
-        TerminalEvent, TerminalId, TerminalSize, ThreadEvent, ThreadState, Used, Window,
+        Answer, Bytes, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
+        Settings, TerminalEvent, TerminalId, TerminalSize, ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::collections::HashMap;
@@ -1992,6 +2131,7 @@ mod tests {
             item: ItemId(0),
             text: "Fix \x1b[31mthe\x1b[0m\ttest".to_owned(),
             send_id: None,
+            selection: None,
         });
         let (app, _) = showing(60, 10, thread);
 
@@ -2031,6 +2171,7 @@ mod tests {
             item: ItemId(0),
             text: "Fix the flaky test".to_owned(),
             send_id: None,
+            selection: None,
         });
         for width in [6, 10, 30, 52, 80] {
             let (app, _) = showing(width, 10, thread.clone());
@@ -2169,7 +2310,12 @@ mod tests {
         changed(
             earlier(),
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked meanwhile".to_owned(), send_id: None },
+                ThreadEvent::MessageWaiting {
+                    item: ItemId(2),
+                    text: "Asked meanwhile".to_owned(),
+                    send_id: None,
+                    selection: None,
+                },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted {
                     item: ItemId(3),
@@ -2205,7 +2351,7 @@ mod tests {
         let sent_back = sent.borrow()[sent_down.len()..].to_vec();
         let answered = [ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow }, ThreadEvent::TurnCompleted];
         for message in [
-            DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads() },
+            DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() },
             DaemonMessage::Opened { thread: earlier_and_meanwhile() },
             DaemonMessage::Opened { thread: changed(notes(4), &answered) },
         ] {
@@ -2235,7 +2381,12 @@ mod tests {
     /// have been given to, in order.
     fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
         let mut events = vec![
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Pick a date library".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting {
+                item: ItemId(2),
+                text: "Pick a date library".to_owned(),
+                send_id: None,
+                selection: None,
+            },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::Questioned { item: ItemId(3), questions },
         ];
@@ -2361,7 +2512,7 @@ mod tests {
         changed(
             thread,
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned(), send_id: None },
+                ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned(), send_id: None, selection: None },
                 ThreadEvent::TurnStarted { message: ItemId(0) },
                 ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Its answer".into() },
                 ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -2388,7 +2539,9 @@ mod tests {
     fn back(app: &TestApp, threads: Vec<nullcode_protocol::ThreadSummary>) {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .unwrap();
     }
 
     /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
@@ -2609,6 +2762,7 @@ mod tests {
                 item: ItemId(2),
                 text: "Asked as it dropped".to_owned(),
                 send_id: held(send_id),
+                selection: None,
             };
             app.proxy().send(DaemonMessage::Opened { thread: changed(earlier(), &[waiting]) }).unwrap();
             let frame = settled(&app);
@@ -2621,7 +2775,12 @@ mod tests {
 
         assert_eq!(sent_again, [], "a message the thread holds was sent again");
         assert_eq!(taken.matches("Asked as it dropped").count(), 1, "{taken}");
-        let again = |send_id| ClientMessage::Send { thread: THREAD, text: "Asked as it dropped".to_owned(), send_id };
+        let again = |send_id| ClientMessage::Send {
+            thread: THREAD,
+            text: "Asked as it dropped".to_owned(),
+            send_id,
+            selection: None,
+        };
         assert_eq!(sent_after_anothers, [again(send_id)], "another's message of the same text passed for it");
         assert_eq!(sent_after_unnamed, [again(unnamed_id)], "an unnamed message of the same text passed for it");
         for frame in [&taken, &anothers, &unnamed_one] {
@@ -2684,8 +2843,12 @@ mod tests {
                 }
             }
             let gone = settled(&app);
-            let waiting =
-                ThreadEvent::MessageWaiting { item: ItemId(4), text: "Not kept".to_owned(), send_id: Some(send_id) };
+            let waiting = ThreadEvent::MessageWaiting {
+                item: ItemId(4),
+                text: "Not kept".to_owned(),
+                send_id: Some(send_id),
+                selection: None,
+            };
             app.proxy().send(event(waiting)).unwrap();
             let arrived = settled(&app);
 
@@ -2976,6 +3139,7 @@ mod tests {
                     item: ItemId(2),
                     text: "Asked before falling behind".to_owned(),
                     send_id: Some(send_id),
+                    selection: None,
                 },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Its answer".into() },
@@ -3112,7 +3276,9 @@ mod tests {
     #[test]
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
-        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads() }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() })
+            .unwrap();
         app.type_text("An idea for later");
         app.press("ctrl+t");
         app.press("enter");
@@ -3260,10 +3426,13 @@ mod tests {
         app.proxy().send(dropped()).unwrap();
         let down = settled(&app);
         app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: Vec::new() }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: Vec::new(), choosing: Vec::new() })
+            .unwrap();
         let back = settled(&app);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
-        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None };
+        let hello =
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None, selection: None };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started = settled(&app);
 
@@ -3324,7 +3493,12 @@ mod tests {
     fn notes(id: u64) -> Thread {
         let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Write the notes".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting {
+                item: ItemId(0),
+                text: "Write the notes".to_owned(),
+                send_id: None,
+                selection: None,
+            },
             ThreadEvent::TurnStarted { message: ItemId(0) },
             ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write notes.txt".to_owned() },
             ThreadEvent::Asked {
@@ -3355,7 +3529,9 @@ mod tests {
         let (app, sent) = showing(80, 24, notes(4));
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
-        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .unwrap();
         app.advance(ARM_AFTER);
         settled(&app);
         app.press("ctrl+t");
@@ -3544,7 +3720,8 @@ mod tests {
         let held = settled(&app);
         let sent_starting = unnamed(&sent.borrow());
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
-        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None };
+        let hello =
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None, selection: None };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started_thread = settled(&app);
         app.press("enter");
@@ -3570,7 +3747,7 @@ mod tests {
         let (app, sent) = new_thread(None, PROJECT);
         let no_agent = settled(&app);
         let agents = vec!["claude".to_owned(), "test".to_owned()];
-        app.proxy().send(DaemonMessage::List { agents, threads: threads() }).unwrap();
+        app.proxy().send(DaemonMessage::List { agents, threads: threads(), choosing: Vec::new() }).unwrap();
         let named = settled(&app);
         app.type_text("Hello");
         app.press("enter");
@@ -3732,6 +3909,7 @@ mod tests {
             item: ItemId(0),
             text: "Fix the flaky test".to_owned(),
             send_id: None,
+            selection: None,
         });
         app.proxy().send(DaemonMessage::Opened { thread: fixing }).unwrap();
         let second = settled(&app);
@@ -3747,6 +3925,7 @@ mod tests {
             item: ItemId(0),
             text: "Deploy the site".to_owned(),
             send_id: None,
+            selection: None,
         });
         app.proxy().send(DaemonMessage::Opened { thread: deploying }).unwrap();
         let after_going_back = settled(&app);
@@ -3820,7 +3999,7 @@ mod tests {
     fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_bar_keeps_the_state() {
         let mut thread = Thread::new(THREAD, "test", PROJECT);
         let text = "修复套接字模块里不稳定的测试然后再提交代码".to_owned();
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None });
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None, selection: None });
         let (app, _) = showing(40, 24, thread);
 
         let frame = settled(&app);
@@ -3978,7 +4157,7 @@ mod tests {
     fn in_session(settings: Settings, limits: Limits) -> Thread {
         let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/NullCode");
         let text = "Fix the flaky test in the socket module".to_owned();
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None });
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None, selection: None });
         Thread { head: Some(Head::Branch("feat/session-information".to_owned())), settings, limits, ..thread }
     }
 
@@ -4426,6 +4605,7 @@ mod tests {
         let list = |without: Option<u64>| DaemonMessage::List {
             agents: vec!["test".to_owned()],
             threads: threads().into_iter().filter(|thread| Some(thread.id.0) != without).collect(),
+            choosing: Vec::new(),
         };
         let given_up = || Disconnected { retrying: false, ..dropped() };
 
@@ -4491,7 +4671,9 @@ mod tests {
         app.press("ctrl+y");
         let sent_before = unnamed(&sent.borrow());
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
-        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: elsewhere }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: elsewhere, choosing: Vec::new() })
+            .unwrap();
         settled(&app);
         app.press("d");
         let asked = settled(&app);
