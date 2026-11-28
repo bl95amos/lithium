@@ -4,6 +4,7 @@ use crate::files;
 use crate::git::{Git, Made};
 use crate::git_actions::Acting;
 use crate::head::Heads;
+use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{DefaultMode, Remembering};
@@ -40,6 +41,8 @@ pub struct Agents {
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
+    /// Where Linear's API is, if not at [`linear::ENDPOINT`].
+    linear: Option<String>,
 }
 
 impl Agents {
@@ -85,6 +88,12 @@ impl Agents {
         self
     }
 
+    /// Has the daemon reach Linear's API at `endpoint` in place of Linear's own, as a test's stand-in for it is.
+    pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
+        self.linear = Some(endpoint.into());
+        self
+    }
+
     /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
     /// learns them as it goes.
     pub fn listing_live(mut self, name: impl Into<String>) -> Self {
@@ -123,6 +132,7 @@ pub(crate) struct Daemon {
     /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    linear: Arc<Linear>,
     default_mode: DefaultMode,
 }
 
@@ -262,7 +272,10 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         crate::delegation::resume(&store, &loaded);
+        let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
+        let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         Ok(Self {
+            linear,
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
@@ -542,6 +555,11 @@ impl Daemon {
         let projects = self.projects.clone();
         let removed = tokio::task::spawn_blocking(move || projects.remove(id)).await;
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
+    }
+
+    /// The daemon's connection to Linear.
+    pub(crate) fn linear(&self) -> &Arc<Linear> {
+        &self.linear
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {

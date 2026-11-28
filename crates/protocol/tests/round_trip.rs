@@ -1,13 +1,13 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry,
-    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, Item,
-    ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink, PullRequestSnapshot,
-    PullRequestState, PullRequestWatch, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
-    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage,
-    WatchWake, Window, decode, encode,
+    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input,
+    IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, Model,
+    ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId,
+    PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remembered,
+    Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd,
+    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -194,6 +194,16 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        issues: vec![IssueLink {
+            project: ProjectId(3),
+            team: "ENG".to_owned(),
+            key: "ENG-7".to_owned(),
+            url: "https://linear.app/someone/issue/ENG-7".to_owned(),
+            source: IssueLinkSource::Agent,
+            linked_at: 1_700_000_000_000,
+            display_key: "ENG-7".to_owned(),
+            title: text.clone(),
+        }],
         ended: Some(ItemId(7)),
         seen: Some(ItemId(5)),
         renamed: Some(text.clone()),

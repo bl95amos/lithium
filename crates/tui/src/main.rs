@@ -9,6 +9,7 @@ mod drafts;
 mod find;
 mod fit;
 mod input;
+mod issues;
 mod limits;
 mod link;
 mod list;

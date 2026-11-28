@@ -4,8 +4,8 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, Context, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize,
-    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
+    Answer, Attachment, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState, Limits,
+    Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
     RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
     ThreadState, ThreadSummary, WaitingMessage,
 };
@@ -403,6 +403,32 @@ impl Thread {
     /// to be handed to the agent, before the agent has taken it up, until the turn ends.
     pub(crate) fn turn_running(&self) -> bool {
         self.record.lock().turn.is_some()
+    }
+
+    /// The issues linked to the thread, in the order they were linked.
+    pub(crate) fn issues(&self) -> Vec<IssueLink> {
+        self.record.lock().thread.issues.clone()
+    }
+
+    /// Links `link` to the thread, recorded in its file before anyone is told, unless the thread holds a link to the
+    /// same issue already, and says whether it held one: `None` where the file can no longer be written.
+    pub(crate) fn link_issue(&self, link: IssueLink) -> Option<bool> {
+        let mut state = self.record.lock();
+        if state.thread.issues.iter().any(|held| held.names(&link.team, &link.key)) {
+            return Some(true);
+        }
+        Record::publish_locked(&mut state, ThreadEvent::IssueLinked { link }).then_some(false)
+    }
+
+    /// Takes away the link to the issue `key` of `team`, recorded as a link is, and gives the link it took away, if
+    /// the thread held one: `None` where the file can no longer be written.
+    pub(crate) fn unlink_issue(&self, team: &str, key: &str) -> Option<Option<IssueLink>> {
+        let mut state = self.record.lock();
+        let Some(held) = state.thread.issues.iter().find(|held| held.names(team, key)).cloned() else {
+            return Some(None);
+        };
+        let event = ThreadEvent::IssueUnlinked { team: held.team.clone(), key: held.key.clone() };
+        Record::publish_locked(&mut state, event).then_some(Some(held))
     }
 
     /// Tells the thread's clients, and its summary, that Git says the thread's folder stands at `head`, if Git said

@@ -410,6 +410,16 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Linear { request, ask } => {
+                        // A change runs to its end whether or not the client stays, as one cut off part way would
+                        // leave the key or the teams as no one asked.
+                        let (daemon, outbox) = (daemon.clone(), outbox.clone());
+                        tokio::spawn(async move {
+                            let answer = crate::linear::answer(daemon, ask).await;
+                            let _ = outbox.send(DaemonMessage::Linear { request, answer }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Search { query, request } => {
                         let (found, outbox) = (daemon.search(query), outbox.clone());
                         reading.spawn(async move {

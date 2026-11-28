@@ -63,6 +63,7 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     remembered: PathBuf,
+    linear: PathBuf,
     defaults: PathBuf,
     content: Content,
     next_thread: AtomicU64,
@@ -250,11 +251,13 @@ impl Store {
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
+        let _ = std::fs::remove_file(incoming(&linear));
         let _ = std::fs::remove_file(incoming(&defaults));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
@@ -266,6 +269,7 @@ impl Store {
             machines,
             projects,
             remembered,
+            linear,
             defaults,
             content,
             next_thread: AtomicU64::new(next_thread),
@@ -329,6 +333,11 @@ impl Store {
     /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
+    }
+
+    /// Where the daemon keeps the user's key for Linear, and the teams each project's issues come from.
+    pub(crate) fn linear(&self) -> &Path {
+        &self.0.linear
     }
 
     /// Where the daemon keeps the permission mode new threads start in.
@@ -834,6 +843,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            issues: Vec::new(),
             context: None,
             renamed: None,
             place: Default::default(),

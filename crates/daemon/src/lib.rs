@@ -25,6 +25,7 @@ mod git_actions;
 mod github;
 mod head;
 mod jsonrpc;
+mod linear;
 mod machines;
 mod projects;
 mod remembered;

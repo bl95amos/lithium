@@ -25,6 +25,7 @@ use crate::find::{self, FindLine};
 use crate::fit::{
     columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
+use crate::issues::{self, Issues};
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, state_word};
@@ -143,8 +144,9 @@ pub fn build(
     let agents = Agents::new(app);
     let actions = Actions::new(app);
     let search = Search::new(app);
+    let issues = Issues::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view).add(&search.view);
+    app.root().add(&actions.view).add(&search.view).add(&issues.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -189,6 +191,7 @@ pub fn build(
         chooser,
         agents,
         actions,
+        issues,
         search,
         searched_from: None,
         find_after: None,
@@ -265,6 +268,11 @@ pub fn build(
                         screen.empty_box();
                     }
                     screen.refresh(app);
+                    if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
+                        && screen.over == Some(Over::Issues)
+                    {
+                        screen.draw_over(app);
+                    }
                 }
                 DaemonMessage::Event { thread, event } => {
                     if let Some(followed) = screen.followed.get_mut(thread) {
@@ -390,6 +398,7 @@ pub fn build(
                     screen.menu.found(*request, entries.clone());
                     screen.refresh(app);
                 }
+                DaemonMessage::Linear { request, answer } => screen.linear_said(app, *request, answer),
                 DaemonMessage::Found { request, threads, messages } => {
                     if screen.search.found(*request, threads, messages) && screen.over == Some(Over::Search) {
                         screen.draw_over(app);
@@ -443,10 +452,14 @@ pub fn build(
     // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
     app.on_paste({
         let screen = screen.clone();
-        move |_, text| {
+        move |cx, text| {
             let mut screen = screen.borrow_mut();
             if matches!(screen.over, Some(Over::Terminal)) {
                 screen.terminal.paste(text);
+            }
+            if matches!(screen.over, Some(Over::Issues)) {
+                screen.issues.paste(text);
+                screen.draw_over(cx.app());
             }
         }
     });
@@ -537,6 +550,8 @@ enum Over {
     Agents,
     /// The Git actions of the folder of the thread shown.
     Actions,
+    /// The Linear issues of the teams the projects are bound to.
+    Issues,
     /// The search of the daemon's threads.
     Search,
 }
@@ -545,7 +560,7 @@ impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search => false,
+            Self::List | Self::Search | Self::Issues => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
         }
     }
@@ -775,6 +790,7 @@ struct Screen {
     chooser: Chooser,
     agents: Agents,
     actions: Actions,
+    issues: Issues,
     search: Search,
     /// The view the search shows in place of, which escape goes back to.
     searched_from: Option<Over>,
@@ -842,6 +858,7 @@ struct Screen {
 /// of threads, help with typing, attaching, and scrolling, the other ways to send a message than enter, and find
 /// and search.
 const YIELDING: &[&str] = &[
+    "ctrl+l issues",
     "backspace unattach",
     "ctrl+end latest",
     "ctrl+o changes",
@@ -998,6 +1015,7 @@ impl Screen {
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
+                Over::Issues => self.issues_key(app, key) && !key.matches("ctrl+c"),
                 Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
             };
         }
@@ -1017,6 +1035,14 @@ impl Screen {
         }
         if key.matches("ctrl+g") && self.shown_id().is_some() {
             self.show_actions(app);
+            return true;
+        }
+        if key.matches("ctrl+l") {
+            if self.reachable() {
+                let asked = self.issues.show();
+                self.cover(app, Over::Issues);
+                self.issues_asked(app, Some(asked));
+            }
             return true;
         }
         if key.matches("ctrl+a") {
@@ -1268,6 +1294,11 @@ impl Screen {
                 };
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                // Beside the branch, as T3 Code shows a thread's issues among its details.
+                let badge = issues::badge(&thread.issues);
+                let branch =
+                    [branch, one_line(app, &badge)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+                let branch = branch.join(" · ");
                 let stops = (conversation.interrupts(), conversation.stops());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {
@@ -1346,6 +1377,7 @@ impl Screen {
             views.then_some("ctrl+] terminal"),
             (calls && !editing).then_some("ctrl+x calls"),
             views.then_some("ctrl+g git"),
+            reachable.then_some("ctrl+l issues"),
             (!naming && !editing).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
@@ -1690,7 +1722,7 @@ impl Screen {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
             }
-            Over::Actions => self.draw_over(app),
+            Over::Actions | Over::Issues => self.draw_over(app),
             Over::Search => {
                 self.search.show(self.shown_id());
                 self.draw_over(app);
@@ -1879,6 +1911,66 @@ impl Screen {
         took
     }
 
+    /// A new thread in `folder`, asked for from the page shown, which is on `agent`: as T3 Code carries the model, its
+    /// options, and Plan of the thread shown into a new thread on the same agent.
+    fn new_from_here(&self, agent: Option<String>, folder: String) -> New {
+        let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
+        New::carried(agent, carried, folder)
+    }
+
+    /// Acts on `key` while the issues show, as the view takes every key but the app's own.
+    fn issues_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let (thread, linked, project) = self.issues_here();
+        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+        let asked = self.issues.key(key, &issues::Here { thread, linked: &linked, project }, self.reachable());
+        self.issues_asked(app, asked);
+        true
+    }
+
+    /// Does what the issues asked, and draws them if they still show.
+    fn issues_asked(&mut self, app: &App, asked: Option<issues::Asked>) {
+        match asked {
+            Some(issues::Asked::Back) => return self.reveal(app),
+            Some(issues::Asked::Ask { request, ask }) => {
+                if !(self.send)(ClientMessage::Linear { request, ask }) {
+                    self.issues.unanswered(DROPPED);
+                }
+            }
+            Some(issues::Asked::Start { project, text }) => {
+                if let Some(folder) = self.list.project(project).map(|project| project.folder.clone()) {
+                    let (_, agent, _) = self.here();
+                    let new = self.new_from_here(agent, folder);
+                    self.show_page(app, Shown::New(new));
+                    self.message.set_text(&text);
+                    return self.follow_box(app, false);
+                }
+            }
+            None => {}
+        }
+        if self.over == Some(Over::Issues) {
+            self.draw_over(app);
+        }
+    }
+
+    /// Takes what the daemon answered to the issues' request numbered `request`.
+    fn linear_said(&mut self, app: &App, request: u64, answer: &nullcode_protocol::LinearAnswer) {
+        let asked = self.issues.answered(request, answer);
+        self.issues_asked(app, asked);
+    }
+
+    /// The thread shown, if the daemon has it, with the issues linked to it, and the project of the page, by its id
+    /// and title, for the issues.
+    fn issues_here(&self) -> (Option<ThreadId>, Vec<nullcode_protocol::IssueLink>, Option<(ProjectId, String)>) {
+        let (folder, _, project) = self.here();
+        let project = project.or_else(|| self.list.project_in(&folder).map(|project| project.id));
+        let project = project.and_then(|id| self.list.project(id)).map(|project| (project.id, project.title.clone()));
+        let linked = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow().thread().issues.clone(),
+            Shown::New(_) => Vec::new(),
+        };
+        (self.shown_id(), linked, project)
+    }
+
     /// Hands the Git actions what the daemon said, by `taking`, which says whether an action ended, after which the
     /// folder is read again, and draws them if they show.
     fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
@@ -2018,6 +2110,7 @@ impl Screen {
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
+            Over::Issues => self.issues.hide(),
             Over::Search => self.search.hide(),
         }
     }
@@ -2051,6 +2144,12 @@ impl Screen {
                     let reachable = self.reachable();
                     self.actions.draw(app, &thread.title(), &folder, down, reachable);
                 }
+            }
+            Some(Over::Issues) => {
+                let (thread, linked, project) = self.issues_here();
+                let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+                let reachable = self.reachable();
+                self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
             }
             None => {}
         }
@@ -2135,10 +2234,8 @@ impl Screen {
         match self.list.key(app, key, here) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                // As T3 Code carries the model, its options, and Plan of the thread shown into a new thread on the same
-                // agent.
-                let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
-                self.show_page(app, Shown::New(New::carried(agent, carried, folder)));
+                let new = self.new_from_here(agent, folder);
+                self.show_page(app, Shown::New(new));
             }
             Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
             Some(Chosen::Back) => self.reveal(app),
@@ -2838,6 +2935,7 @@ impl Screen {
         }
         self.changes.unanswered(app, DROPPED);
         self.actions.unanswered(DROPPED);
+        self.issues.unanswered(DROPPED);
         self.search.unanswered(DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
