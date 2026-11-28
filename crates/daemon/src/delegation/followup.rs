@@ -47,6 +47,7 @@ fn task_of(
     let begun = parent.start_task(None, |id, after| Task {
         id,
         child: thread.id(),
+        machine: None,
         title: from.title,
         agent,
         selection,
