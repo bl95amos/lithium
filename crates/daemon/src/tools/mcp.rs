@@ -53,7 +53,7 @@ pub(super) struct Failure {
 }
 
 /// Every tool the daemon serves, in the order they are listed.
-const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS, send::TOOL];
+const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS, delegate::CANCEL, send::TOOL];
 
 /// Whether the daemon serves a tool named `name`.
 pub(crate) fn serves(name: &str) -> bool {
