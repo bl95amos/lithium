@@ -4,14 +4,14 @@
 //! more after than the empty folders Antigravity makes in it as it starts.
 
 use super::rpc::{self, Calls, Incoming, Refusal};
-use super::{Antigravity, cancelled, translate};
+use super::{API_KEY, Antigravity, cancelled, translate};
 use crate::child::Awaited;
 use crate::git::actions::Scratch;
 use crate::writer::{WRITING_LIMIT, Write, Writing, json_object};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    AuthenticateRequest, CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
+    PromptRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -69,15 +69,7 @@ impl Antigravity {
 
     /// What Antigravity wrote, in a session opened in `folder`, in answer to what `writing` asks.
     async fn converse(&self, folder: &Path, writing: &Writing) -> Result<String, String> {
-        let adapter = (self.launch)(None, folder.to_owned(), None, self.launching.now())
-            .await
-            .map_err(|error| format!("Antigravity would not start: {error}"))?;
-        let mut helper = Helper { adapter, calls: Calls::default() };
-        let initialized = helper.call("initialize", InitializeRequest::new(ProtocolVersion::V1)).await?;
-        if translate::initialized(&initialized).is_none_or(|agreed| agreed.version != 1) {
-            return Err(FAILED.to_owned());
-        }
-        let opened = helper.call("session/new", NewSessionRequest::new(folder.to_owned())).await?;
+        let (mut helper, opened) = Helper::open(self, folder).await.map_err(said)?;
         let session = translate::opened(&opened).filter(|session| is_uuid_v4(session));
         let Some(session) = session else {
             return Err("Antigravity returned an invalid text helper session ID.".to_owned());
@@ -91,10 +83,12 @@ impl Antigravity {
                         "session/set_config_option",
                         SetSessionConfigOptionRequest::new(session.clone(), option, "default"),
                     )
-                    .await?;
+                    .await
+                    .map_err(said)?;
             }
             None if !config.modes.is_empty() => {
-                helper.call("session/set_mode", SetSessionModeRequest::new(session.clone(), "default")).await?;
+                let set = SetSessionModeRequest::new(session.clone(), "default");
+                helper.call("session/set_mode", set).await.map_err(said)?;
             }
             None => {}
         }
@@ -107,8 +101,8 @@ impl Antigravity {
             if config.model.as_deref() != Some(model) {
                 let option = config.model_option.clone().unwrap_or_else(|| "model".to_owned());
                 let set = SetSessionConfigOptionRequest::new(session.clone(), option, model);
-                helper.call("session/set_config_option", set).await.map_err(|failed| match failed.as_str() {
-                    SIGN_IN => failed,
+                helper.call("session/set_config_option", set).await.map_err(|halted| match halted {
+                    Halted::SignIn => SIGN_IN.to_owned(),
                     _ => "Could not select the Antigravity model for text generation.".to_owned(),
                 })?;
             }
@@ -119,25 +113,70 @@ impl Antigravity {
     }
 }
 
-/// An `agy` started only to write.
-struct Helper {
+/// An `agy` started for no thread, only to write or to say which models it offers.
+pub(super) struct Helper {
     adapter: crate::child::Adapter,
     calls: Calls,
 }
 
+/// Why a helper's call got no result.
+pub(super) enum Halted {
+    /// `agy` would not start, for this reason.
+    Unstarted(std::io::Error),
+    /// It is not signed in.
+    SignIn,
+    /// It refused the call, did not answer it, or does not speak version 1 of the protocol.
+    Failed,
+    /// It asked for something before it answered, which it was refused, ending the call, for this reason.
+    Asked(&'static str),
+}
+
+/// What a halted writing says, as T3 Code says it.
+fn said(halted: Halted) -> String {
+    match halted {
+        Halted::Unstarted(error) => format!("Antigravity would not start: {error}"),
+        Halted::SignIn => SIGN_IN.to_owned(),
+        Halted::Failed => FAILED.to_owned(),
+        Halted::Asked(refusal) => refusal.to_owned(),
+    }
+}
+
 impl Helper {
+    /// An `agy` of `antigravity`'s, started for no thread in `folder`, that has agreed on version 1 of the protocol,
+    /// signed in as the account says, and opened a session there offered no tools; and what opening it answered.
+    pub(super) async fn open(antigravity: &Antigravity, folder: &Path) -> Result<(Self, Box<RawValue>), Halted> {
+        let setup = antigravity.launching.now();
+        let keyed = setup.key.is_some();
+        let adapter = (antigravity.launch)(None, folder.to_owned(), None, setup).await.map_err(Halted::Unstarted)?;
+        let mut helper = Helper { adapter, calls: Calls::default() };
+        let initialized = helper.call("initialize", InitializeRequest::new(ProtocolVersion::V1)).await?;
+        if translate::initialized(&initialized).is_none_or(|agreed| agreed.version != 1) {
+            return Err(Halted::Failed);
+        }
+        if keyed {
+            helper.call("authenticate", AuthenticateRequest::new(API_KEY)).await?;
+        }
+        let opened = helper.call("session/new", NewSessionRequest::new(folder.to_owned())).await?;
+        Ok((helper, opened))
+    }
+
     /// The result of a call of `method`, which `agy` owes at once, refusing whatever it asks meanwhile.
-    async fn call(&mut self, method: &'static str, params: impl Serialize) -> Result<Box<RawValue>, String> {
+    async fn call(&mut self, method: &'static str, params: impl Serialize) -> Result<Box<RawValue>, Halted> {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
         loop {
-            let Awaited::Line(line) = self.adapter.awaiting(Some(&owed)).await else { return Err(FAILED.to_owned()) };
+            let Awaited::Line(line) = self.adapter.awaiting(Some(&owed)).await else { return Err(Halted::Failed) };
             match self.calls.read(&line) {
-                Ok(Incoming::Answer { id: answered, outcome }) if answered == id => return outcome.map_err(refused),
+                Ok(Incoming::Answer { id: answered, outcome }) if answered == id => {
+                    return outcome.map_err(|refusal| match refusal.code {
+                        ErrorCode::AuthRequired => Halted::SignIn,
+                        _ => Halted::Failed,
+                    });
+                }
                 Ok(Incoming::Request { id, method, .. }) => {
                     let refusal = refusal_of(&method);
                     self.refuse(id, &method);
-                    return Err(refusal.to_owned());
+                    return Err(Halted::Asked(refusal));
                 }
                 _ => {}
             }
