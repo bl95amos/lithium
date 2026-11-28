@@ -801,6 +801,7 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::Commands(agent, folder, commands)) => DaemonMessage::Commands { agent, folder, commands },
             Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);

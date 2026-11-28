@@ -182,7 +182,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 43;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,7 +574,8 @@ pub enum DaemonMessage {
         agent: String,
         models: ModelList,
     },
-    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked, or,
+    /// to a client that follows the list, unasked, once the agent's provider has said they changed.
     Commands {
         agent: String,
         folder: String,
@@ -1834,6 +1835,9 @@ pub enum ItemKind {
     /// What the daemon tells the user of the turn, in its own words, such as that the agent runs in another mode than
     /// the one chosen. It joins the conversation complete.
     Notice,
+    /// That the agent compacted the conversation's context, as `/compact` asks, and how that ended, in words for the
+    /// user. It joins the conversation complete as the compaction ends, and fails where the compaction failed.
+    Compaction,
 }
 
 impl ItemKind {
