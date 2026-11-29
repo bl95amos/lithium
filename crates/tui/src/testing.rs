@@ -3,6 +3,7 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
+use crate::interface::Interface;
 use crate::keys::Keys;
 use crate::link::Disconnected;
 use crate::machine::{Machine, Machines};
@@ -204,6 +205,7 @@ fn built(
         drafts,
         notifications,
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
+        Interface::kept_nowhere(),
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();
