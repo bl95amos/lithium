@@ -5,10 +5,11 @@ use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::interface::Interface;
 use crate::keys::Keys;
-use crate::link::Disconnected;
+use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
+use lithium_protocol::machines::{MachinesRequest, Reached};
 use lithium_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
     SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
@@ -165,8 +166,8 @@ pub(crate) fn starting_with(
 /// What a screen of several machines hands to each machine's daemon, in order.
 pub(crate) type SentTo = Rc<RefCell<Vec<(Machine, ClientMessage)>>>;
 
-/// A screen `width` by `height` of this machine and the machines it pairs with, named `paired`, that shows `start`, of
-/// the machine `on`, first, and the messages it hands to each machine's daemon.
+/// A screen `width` by `height` of this machine and the machines it pairs with, named `paired`, each listed at no
+/// address, that shows `start`, of the machine `on`, first, and the messages it hands to each machine's daemon.
 pub(crate) fn among(
     width: u16,
     height: u16,
@@ -174,7 +175,7 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()));
+    let machines = Machines::new(paired.iter().map(|name| Reached { name: (*name).to_owned(), addresses: Vec::new() }));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
         let sent = sent.clone();
@@ -214,8 +215,20 @@ fn built(
             }
             taken
         },
+        Box::new(NoLinks),
     );
     app
+}
+
+/// The links of a screen these tests build, which link to nothing, and ask nothing.
+struct NoLinks;
+
+impl Reach for NoLinks {
+    fn link(&mut self, _: Machine, _: &str) {}
+
+    fn unlink(&mut self, _: Machine) {}
+
+    fn ask(&mut self, _: u64, _: MachinesRequest) {}
 }
 
 thread_local! {
