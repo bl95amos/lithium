@@ -5,11 +5,12 @@
 use crate::fit::printable_line;
 use crate::link::Link;
 use lithium_protocol::machines::{
-    Linked, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy, Side, TailnetDevice, Ways,
+    Linked, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy, Side, TailnetDevice, UnusedCode, Ways,
 };
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SYNOPSIS: &str = "       \
 lithium pair --allow <name>
@@ -18,6 +19,8 @@ lithium pair --allow <name>
        lithium pair --tailscale [<device> [<name>] [--both-ways | --back-only] [--port <port>]]
        lithium pair --list
        lithium pair --forget (--reaches | --allowed) <name>
+       lithium pair (--switch-off | --switch-on) <name>
+       lithium pair --revoke <number>
        lithium pair --reachable-by (nobody | code | tailscale)";
 
 pub const ABOUT: &str = "\
@@ -36,9 +39,13 @@ given one of them, by its name or its address, it links this machine to it with 
 given, so that this machine reaches it; with --both-ways it also links that machine back, so that it reaches this one
 too, and with --back-only it links that machine back alone. Each machine knows the other as its own Tailscale names
 it, unless this one is given <name>, or by the name it knows it by already. --list shows each machine this one is
-linked with, and which ways, then how this machine can be reached and where its daemon listens, and --forget forgets
-one way: --reaches, so this machine no longer reaches it, or --allowed, so it can no longer reach this one. An
-interface already open shows each change at once.";
+linked with, and which ways, then each code not yet used, by its number, with the time it has left, then how this
+machine can be reached and where its daemon listens, and --forget forgets one way: --reaches, so this machine no
+longer reaches it, or --allowed, so it can no longer reach this one. --switch-off keeps a machine this one reaches,
+by its name, and links nothing to it: each task delegated there from this machine is told to stop, and it says how
+many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew. --revoke
+takes back the code of that number, so that no machine can pair with it. An interface already open shows each change
+at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -99,7 +106,43 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
                 (Side::Allowed, false) => format!("{name} can no longer reach this machine."),
             })
         }
+        MachinesRequest::Revoke { code } => Some(format!("Revoked code {code}: no machine can pair with it.")),
         _ => None,
+    }
+}
+
+/// What came of switching the machine `name` on, or off, which told it to stop `told` tasks delegated there and could
+/// not tell it to stop `not_told` more.
+pub fn switched(name: &str, on: bool, told: u32, not_told: u32) -> String {
+    let name = printable_line(name);
+    if on {
+        return format!("Switched on {name}: this machine links to it again.");
+    }
+    let tasks = |count: u32| if count == 1 { "1 task".to_owned() } else { format!("{count} tasks") };
+    let were = if told == 1 { "was" } else { "were" };
+    let came = match (told, not_told) {
+        (0, 0) => "it is kept, its threads are not shown, and no agent here works there".to_owned(),
+        (_, 0) => format!("{} delegated there {were} told to stop", tasks(told)),
+        (0, _) => {
+            format!("{} delegated there could not be told to stop, and may still be running there", tasks(not_told))
+        }
+        _ => format!(
+            "{} delegated there {were} told to stop, and {not_told} could not be told to stop and may still be \
+             running there",
+            tasks(told)
+        ),
+    };
+    format!("Switched off {name}: {came}.")
+}
+
+/// How long `seconds` is, in its two largest units, as 4m 12s.
+pub fn lasting(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600 % 24, seconds / 60 % 60);
+    match () {
+        () if days > 0 => format!("{days}d {hours}h"),
+        () if hours > 0 => format!("{hours}h {minutes}m"),
+        () if minutes > 0 => format!("{minutes}m {}s", seconds % 60),
+        () => format!("{seconds}s"),
     }
 }
 
@@ -129,6 +172,12 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed, both_ways: false })
         }
         ["--reachable-by", by] => Ok(MachinesRequest::SetReachability { by: reachable_by(by)? }),
+        ["--switch-off", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: false }),
+        ["--switch-on", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: true }),
+        ["--revoke", number] => {
+            let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
+            Ok(MachinesRequest::Revoke { code })
+        }
         ["--tailscale"] => Ok(MachinesRequest::Tailnet),
         ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
         [reached, address, code] if !reached.starts_with('-') => {
@@ -142,8 +191,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
-                  --tailscale, --list, --forget with --reaches or --allowed and a name, or --reachable-by and nobody, \
-                  code, or tailscale"
+                  --tailscale, --list, --forget with --reaches or --allowed and a name, --switch-off or --switch-on \
+                  and a name, --revoke and a code's number, or --reachable-by and nobody, code, or tailscale"
             .to_owned()),
     }
 }
@@ -215,10 +264,10 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
     let answer = link.ask(&request).await.map_err(|error| error.to_string())?;
     match (request, answer) {
         (_, MachinesAnswer::Refused { reason }) => Err(reason),
-        (MachinesRequest::Allow { name }, MachinesAnswer::Code { code, seconds, listening }) => {
+        (MachinesRequest::Allow { name }, MachinesAnswer::Code { id, code, seconds, listening }) => {
             let (minutes, name) = (seconds / 60, printable_line(&name));
             let mut said =
-                format!("A code for {name}, good once and for {minutes} minutes:\n\n    {}\n\n", code.written());
+                format!("Code {id} for {name}, good once and for {minutes} minutes:\n\n    {}\n\n", code.written());
             if listening.is_empty() {
                 said += &format!(
                     "On {name}, run lithium pair with the name it is to know this machine by, an address of this \
@@ -238,9 +287,13 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
                     addresses.join(", "),
                 );
             }
+            said += &format!("\nlithium pair --revoke {id} takes the code back before it is used.");
             Ok(said)
         }
         (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
+        (MachinesRequest::Switch { name, on }, MachinesAnswer::Switched { told, not_told }) => {
+            Ok(switched(&name, on, told, not_told))
+        }
         (MachinesRequest::PairTailnet { ways, .. }, MachinesAnswer::Paired { name, address }) => {
             Ok(paired(ways, &name, address))
         }
@@ -248,10 +301,12 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             Ok(reachability(by, &listening))
         }
         (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices, .. }) => Ok(tailnet_listed(&devices)),
-        (MachinesRequest::List, MachinesAnswer::Machines { machines }) => {
+        (MachinesRequest::List, MachinesAnswer::Machines { machines, codes }) => {
             match link.ask(&MachinesRequest::Reachability).await.map_err(|error| error.to_string())? {
                 MachinesAnswer::Reachability { by, listening } => {
-                    Ok(format!("{}\n{}", listed(&machines), reachability(by, &listening)))
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
+                    let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
+                    Ok(format!("{}\n{unused}{}", listed(&machines), reachability(by, &listening)))
                 }
                 MachinesAnswer::Refused { reason } => Err(reason),
                 _ => Err("the daemon answered with what was not asked".to_owned()),
@@ -269,10 +324,13 @@ fn listed(machines: &[Linked]) -> String {
             let addresses = linked.reaches.iter().flat_map(|reached| reached.addresses.iter().map(ToString::to_string));
             let mut direction = direction(linked).to_owned();
             // The name `--forget --allowed` takes, where it is not the one shown.
-            if let (Some(reached), Some(allowed)) = (&linked.reaches, &linked.allowed)
-                && reached.name != *allowed
+            if let (Some(reached), Some(allowed)) = (&linked.reaches, linked.allowed_as())
+                && reached.name != allowed
             {
                 direction += &format!(", reaching this one as {}", printable_line(allowed));
+            }
+            if linked.is_off() {
+                direction += ", switched off";
             }
             [printable_line(linked.name()), addresses.collect::<Vec<_>>().join(", "), direction]
         })
@@ -288,6 +346,25 @@ fn listed(machines: &[Linked]) -> String {
         listed += "\n    no machine";
     }
     listed
+}
+
+/// What `--list` prints of `codes`, those not yet used, at `now`, in seconds since the Unix epoch, one to a line, by
+/// the number `--revoke` takes; nothing where none is good still.
+fn unused(codes: &[UnusedCode], now: u64) -> Option<String> {
+    let good: Vec<String> = codes
+        .iter()
+        .filter(|code| code.expires > now)
+        .map(|code| {
+            let left = lasting(code.expires - now);
+            format!("    {}  for {}, expires in {left}", code.id, printable_line(&code.name))
+        })
+        .collect();
+    (!good.is_empty()).then(|| {
+        format!(
+            "Codes not yet used, each good once, which lithium pair --revoke <number> takes back:\n{}",
+            good.join("\n")
+        )
+    })
 }
 
 /// What `--tailscale` prints of `devices`: one to a line, in columns.

@@ -10,8 +10,8 @@ use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, RuntimeMode,
-    Selection, SendId, TaskStatus, Thread, ThreadId, encode,
+    Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
+    RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode,
 };
 use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
@@ -579,14 +579,11 @@ async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list
     assert!(mismatched.starts_with("Requested model another") && mismatched.contains(RUNS_ON), "{mismatched}");
 }
 
-/// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
-/// in its project, and nothing of it is kept here but the task; once it has replied, its reply ends the task in the
-/// parent's record and wakes the parent, as a child of its own would.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
-    let (path, far) = (SocketPath::new(), SocketPath::new());
-    let _claude = start_daemon(&path);
-    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, "127.0.0.1:0".parse().unwrap());
+/// Serves a daemon at `path` and one at `far`, which the first reaches as "Mac mini", and returns the first's Claude,
+/// to stop, a client of the far daemon, and a project the far daemon has.
+async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Project) {
+    let claude = start_daemon(path);
+    client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, "127.0.0.1:0".parse().unwrap());
     let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
     let (code, address) =
         until("listened for other machines", async || match Client::ask_machines(&far.0, &allow).await {
@@ -599,6 +596,54 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let mut there = Client::join(&far.0).await;
     there.send(ClientMessage::AddProject { folder: temp_folder() }).await;
     let Some(DaemonMessage::Project { project }) = there.message().await else { panic!("no project there") };
+    (claude, there, project)
+}
+
+/// Switching a machine off tells it to stop the task an agent delegated there whose turn runs, which ends
+/// interrupted there and cancelled here, in words that say why; a task delegated to it then is refused; and the same
+/// task is taken once the machine is switched on.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refuses_another_until_it_is_on() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, _there, project) = reaching(&path, &far).await;
+    let switch = |on| MachinesRequest::Switch { name: "Mac mini".to_owned(), on };
+    let switched = |told| MachinesAnswer::Switched { told, not_told: 0 };
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    // Its agent there holds the turn until it is interrupted.
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "claude"});
+    let task = json!({"task": HOLD, "target": target});
+    let running = bridge.delegate(task.clone()).await;
+    let child = ThreadId(running["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
+    let mut there = Client::join(&far.0).await;
+    let mut held = there.open(child).await;
+    there.follow_until(&mut held, |thread| thread.running_turn.is_some()).await;
+
+    let off = Client::ask_machines(&path.0, &switch(false)).await;
+    there.follow_until(&mut held, |thread| thread.running_turn.is_none()).await;
+    let refused = bridge.delegate(task.clone()).await;
+    assert_eq!(Client::ask_machines(&path.0, &switch(true)).await, switched(0));
+    let taken = bridge.delegate(task).await;
+
+    assert_eq!(off, switched(1));
+    assert_eq!(held.items.last().map(|item| item.kind), Some(ItemKind::Interruption));
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    let said = "Cancelled: Mac mini was switched off on this machine.".to_owned();
+    let said = Attachment::Inline { media_type: "text/markdown".to_owned(), text: said };
+    assert_eq!((ended.status, ended.result), (TaskStatus::Cancelled, said));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(taken["isError"], false, "{taken}");
+}
+
+/// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
+/// in its project, and nothing of it is kept here but the task; once it has replied, its reply ends the task in the
+/// parent's record and wakes the parent, as a child of its own would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, mut there, project) = reaching(&path, &far).await;
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;

@@ -5,7 +5,7 @@
 //! over a link until it settles, then ends the task with what it came to, so that the parent is woken as for a child of
 //! its own. A link that drops, or a daemon of either machine that restarts, is followed again, backing off from two
 //! seconds to five minutes; a machine that no longer reaches or allows this one, or a thread deleted there, fails the
-//! task.
+//! task. A machine being switched off has each task delegated there told to stop first, as [`tell_to_stop`] says.
 
 use super::{Asked, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinSet;
 
 /// How long a follow waits before it tries again a machine that did not answer, at first and at most.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -30,6 +31,10 @@ const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// How many bytes of a connection may wait between this daemon and the link that carries it.
 const BETWEEN: usize = 64 * 1024;
+
+/// How long switching a machine off gives that machine to take the stop of one task delegated there, from dialing it
+/// to its answer.
+const TOLD_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long a call waits for the models of an agent on another machine.
 const MODELS_WITHIN: Duration = Duration::from_secs(10);
@@ -366,7 +371,7 @@ pub(crate) async fn follow(
     mut live: Option<(Far, Snapshot)>,
 ) {
     let mut wait = FIRST_RETRY;
-    let (status, text) = loop {
+    let (machine, (status, text)) = loop {
         let Some(held) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
         let (Some(machine), agent) = (held.machine, held.agent) else { return };
         let requested = held.selection.and_then(|selection| selection.model).map(|model| model.id);
@@ -381,19 +386,26 @@ pub(crate) async fn follow(
                     Followed::Settled(settled) => {
                         let (mut far, snapshot) = *settled;
                         let models = async { far.models(&agent).await.ok().flatten() };
-                        break result(&snapshot, requested.as_deref(), models).await;
+                        let came_to = result(&snapshot, requested.as_deref(), models).await;
+                        break (machine, came_to);
                     }
-                    Followed::Gone => break gone(&machine, held.child),
+                    Followed::Gone => break (machine.clone(), gone(&machine, held.child)),
                     Followed::EndedHere => return,
                     Followed::Dropped => {}
                 }
             }
-            Ok(None) => break gone(&machine, held.child),
-            Err(Unreached { reason, lasting: true }) => break (TaskStatus::Failed, reason),
+            Ok(None) => break (machine.clone(), gone(&machine, held.child)),
+            Err(Unreached { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
             Err(Unreached { lasting: false, .. }) => {}
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LONGEST_RETRY);
+    };
+    // A thread told to stop as its machine is switched off settles here too, and its task ends as that says,
+    // whichever of the two ends it.
+    let (status, text) = match machines.going_off(&machine) {
+        true => switched_off(&machine, true),
+        false => (status, text),
     };
     let result = kept(&store, parent.id(), text).await;
     parent.end_task(task, status, result);
@@ -458,4 +470,39 @@ async fn stop(machines: &Machines, machine: &str, thread: ThreadId) -> Result<()
     far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
     // Answered after the stop, which the far daemon carries out as it reads it.
     far.open(thread).await.map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Tells `machine`, as it is switched off, to stop each task a thread of this daemon delegated there that has yet to
+/// end, all at once and each within [`TOLD_WITHIN`], and ends each here as [`switched_off`] says, which wakes its
+/// parent, as it did not ask for it. Says how many that machine took the stop of, and how many it did not.
+pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
+    let mut telling = JoinSet::new();
+    for parent in daemon.threads() {
+        for task in parent.unended_tasks().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
+            let (machines, machine, parent) = (daemon.machines.clone(), machine.to_owned(), parent.clone());
+            telling.spawn(async move {
+                let stopping = stop(&machines, &machine, task.child);
+                let told = tokio::time::timeout(TOLD_WITHIN, stopping).await.is_ok_and(|took| took.is_ok());
+                let (status, text) = switched_off(&machine, told);
+                parent.end_task(task.id, status, inline(text));
+                told
+            });
+        }
+    }
+    let (mut told, mut not_told) = (0, 0);
+    while let Some(took) = telling.join_next().await {
+        *if took.unwrap_or(false) { &mut told } else { &mut not_told } += 1;
+    }
+    (told, not_told)
+}
+
+/// How a task delegated to `machine` ends as that machine is switched off, `told` saying whether its thread there
+/// was told to stop. It names the machine as the agent does, and nothing of where it is.
+fn switched_off(machine: &str, told: bool) -> (TaskStatus, String) {
+    let cancelled = format!("Cancelled: {machine} was switched off on this machine.");
+    let text = match told {
+        true => cancelled,
+        false => format!("{cancelled} It could not be reached to be told to stop, so the task may still run there."),
+    };
+    (TaskStatus::Cancelled, text)
 }
