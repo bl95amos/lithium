@@ -1,10 +1,9 @@
 use lithium_protocol::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
-    Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
-    TestAgent, bridge, claude_writer, codex_writer, serve,
+    Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provided, Provider, SERVICE_COMMAND, Store,
+    TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, serve, service, take_login_environment,
 };
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,13 +14,21 @@ use tokio::signal::unix::{SignalKind, signal};
 /// own, well within this; this bounds whatever no one foresaw.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
-/// Runs the daemon, or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which
-/// starts no runtime.
+/// Runs the daemon, or, as `lithiumd --login`, the daemon in what the user's login shell sets up, as its service runs
+/// it; or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which starts no
+/// runtime; or, as `lithiumd service`, the command that installs, restarts, and removes its service.
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|mode| mode == TOOLS_MODE) {
-        return bridge();
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        Some(mode) if mode == TOOLS_MODE => bridge(),
+        Some(command) if command == SERVICE_COMMAND => service(args),
+        first => {
+            if first.is_some_and(|first| first == LOGIN) {
+                take_login_environment();
+            }
+            daemon()
+        }
     }
-    daemon()
 }
 
 #[tokio::main]
@@ -41,7 +48,7 @@ async fn daemon() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let listen = match listen_addresses() {
+    let listen = match lithiumd::listen_addresses() {
         Ok(listen) => listen,
         Err(error) => {
             eprintln!("lithiumd: {error}");
@@ -106,25 +113,6 @@ async fn daemon() -> ExitCode {
         // Returning would wait for the runtime's tasks, which are what has not ended.
         Ending::Now => std::process::exit(1),
     }
-}
-
-/// The addresses at which other machines pair with this one: those `LITHIUM_LISTEN` names, each an IP address and a
-/// port, separated by spaces or commas, or none where it is unset.
-fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
-    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
-    let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
-    listen
-        .split([' ', ','])
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            address.parse().map_err(|_| {
-                format!(
-                    "LITHIUM_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
-                     [2001:db8::7]:7300"
-                )
-            })
-        })
-        .collect()
 }
 
 /// How a daemon that has stopped ends.
