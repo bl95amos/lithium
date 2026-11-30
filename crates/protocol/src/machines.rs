@@ -8,6 +8,10 @@
 //! [`MachinesAnswer::Done`] makes the connection one with another machine's daemon. A connection that came over a link
 //! speaks only the thread protocol, so no link is made from the far end of another.
 //!
+//! How other machines can reach this one is the user's setting, [`ReachableBy`], which [`MachinesRequest::Reachability`]
+//! reads and [`MachinesRequest::SetReachability`] sets, and which every local client following the list hears of as it
+//! changes, with where the daemon listens, as [`crate::DaemonMessage::Reachability`].
+//!
 //! A link runs one way: one machine reaches another, which allows it to. Pairing by code links the machine that pairs,
 //! the caller, to the other, the target: the caller reaches the target, and not the reverse. Pairing over Tailscale
 //! links whichever [`Ways`] the client asks for: the caller to the target, the target back to the caller, or both, each
@@ -77,7 +81,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 3;
+pub const MACHINES_VERSION: u32 = 4;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +149,12 @@ pub enum MachinesRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known: Option<Entry>,
     },
+    /// How this machine can be reached. Answered with [`MachinesAnswer::Reachability`].
+    Reachability,
+    /// Sets how this machine can be reached to `by`, from now on and on every later start of the daemon, starting or
+    /// stopping its listening at once. Answered with [`MachinesAnswer::Reachability`] once it is in force, or with
+    /// [`MachinesAnswer::Refused`], changing nothing, where it cannot be kept or the daemon has nowhere to listen.
+    SetReachability { by: ReachableBy },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,23 +167,27 @@ pub enum MachinesAnswer {
         listening: Vec<SocketAddr>,
     },
     /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
-    /// those that only reach it, and the addresses the daemon listens at now for other machines.
+    /// those that only reach it. Where the daemon listens is [`MachinesAnswer::Reachability`]'s to say.
     Machines {
         machines: Vec<Linked>,
-        listening: Vec<SocketAddr>,
     },
-    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and where they reach this
-    /// machine: its IPv4 address on the tailnet at the port its daemon listens at there, or at every address, if it
-    /// does.
+    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and this machine's own
+    /// addresses on the tailnet, as its Tailscale gives them, which [`reached_back_at`] crosses with where the daemon
+    /// listens.
     Tailnet {
         devices: Vec<TailnetDevice>,
-        reached_at: Option<SocketAddr>,
+        own: Vec<IpAddr>,
     },
     /// The pairing a [`MachinesRequest::PairTailnet`] made: the name this daemon keeps the device by, and the address
     /// it dialed it at, at which it reaches it if it does.
     Paired {
         name: String,
         address: SocketAddr,
+    },
+    /// How this machine can be reached, and the addresses the daemon listens at now.
+    Reachability {
+        by: ReachableBy,
+        listening: Vec<SocketAddr>,
     },
     Done,
     /// A request the daemon will not carry out, or could not, and why, in words for the user.
@@ -195,6 +209,19 @@ pub enum Side {
     Reaches,
     /// The machines allowed to reach this one.
     Allowed,
+}
+
+/// Which other machines can reach this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachableBy {
+    /// None: the daemon listens nowhere, and a link another machine held to it ends.
+    Nobody,
+    /// A machine that pairs with a code, and one this machine allows, which links to it. A pairing over Tailscale with
+    /// no code is closed, having been sent nothing.
+    Code,
+    /// As [`ReachableBy::Code`], and also a device of this machine's own Tailscale user, which pairs with no code.
+    Tailscale,
 }
 
 /// A machine as one of the two lists keeps it: the list, and the name it has there, which no other machine has there.
@@ -310,6 +337,14 @@ pub const ONLY_BACK: u8 = 2;
 /// The port at which every install listens at its Tailscale address unless told another, and which pairing over
 /// Tailscale dials unless given another.
 pub const SHARED_PORT: u16 = 7300;
+
+/// The port at which a daemon listening at `listening` listens at its IPv4 address among `own`, its addresses on the
+/// tailnet, or at every address: where another machine, which a pairing over Tailscale dials over IPv4, reaches it back
+/// at the address it was dialed from. `None` where it listens at neither, so that it cannot be linked back to.
+pub fn reached_back_at(own: &[IpAddr], listening: &[SocketAddr]) -> Option<u16> {
+    let reached = |ip: IpAddr| ip.is_unspecified() || ip.is_ipv4() && own.contains(&ip);
+    listening.iter().find(|bound| reached(bound.ip())).map(SocketAddr::port)
+}
 
 /// The most bytes of the connection one transport message of a link carries, which with its tag fills the largest
 /// frame.

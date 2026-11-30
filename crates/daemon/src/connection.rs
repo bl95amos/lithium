@@ -2,7 +2,7 @@ use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening, ReachableBy};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
     ThreadId, decode, encode,
@@ -151,10 +151,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         // Another machine's client has no say in this machine's pairings.
                         if !linked {
                             let changes = daemon.machines.follow();
-                            if let Ok((machines, listening)) = daemon.machines.lists() {
-                                writer.send(&DaemonMessage::Machines { machines, listening }).await?;
+                            if let Ok(machines) = daemon.machines.lists() {
+                                writer.send(&DaemonMessage::Machines { machines }).await?;
                             }
                             followed.spawn(follow_machines(daemon.clone(), changes, outbox.clone()));
+                            let changes = daemon.machines.follow_reachability();
+                            let (by, listening) = daemon.machines.reachability();
+                            writer.send(&DaemonMessage::Reachability { by, listening }).await?;
+                            followed.spawn(follow_reachability(daemon.clone(), changes, outbox.clone()));
                         }
                         continue;
                     }
@@ -930,8 +934,8 @@ async fn follow_list(
     }
 }
 
-/// Sends the machines the daemon is linked with, and where it listens, to `outbox` at each change that `changes` tells
-/// of, until the connection ends. Lists that cannot be read are not sent, and the next change sends them.
+/// Sends the machines the daemon is linked with to `outbox` at each change that `changes` tells of, until the
+/// connection ends. Lists that cannot be read are not sent, and the next change sends them.
 async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
@@ -939,11 +943,25 @@ async fn follow_machines(
 ) -> Option<ThreadId> {
     loop {
         changes.changed().await.ok()?;
-        if let Ok((machines, listening)) = daemon.machines.lists()
-            && outbox.send(DaemonMessage::Machines { machines, listening }).await.is_err()
+        if let Ok(machines) = daemon.machines.lists()
+            && outbox.send(DaemonMessage::Machines { machines }).await.is_err()
         {
             return None;
         }
+    }
+}
+
+/// Sends how this machine can be reached to `outbox` at each change to it that `changes` tells of, until the
+/// connection ends.
+async fn follow_reachability(
+    daemon: Arc<Daemon>,
+    mut changes: watch::Receiver<ReachableBy>,
+    outbox: mpsc::Sender<DaemonMessage>,
+) -> Option<ThreadId> {
+    loop {
+        changes.changed().await.ok()?;
+        let (by, listening) = daemon.machines.reachability();
+        outbox.send(DaemonMessage::Reachability { by, listening }).await.ok()?;
     }
 }
 

@@ -1,8 +1,10 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
+use lithium_protocol::machines::ReachableBy;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 
 /// One daemon's machines, on a state directory of its own, listening at a loopback port the system picked if it was
 /// started so.
@@ -31,14 +33,11 @@ impl Daemon {
     /// Listens at a loopback port the system picks, and returns where.
     async fn listen(&mut self) -> SocketAddr {
         let (serve, _) = mpsc::unbounded_channel();
-        self.listening =
-            Some(tokio::spawn(self.machines.clone().listen(Listen::At("127.0.0.1:0".parse().unwrap()), serve)));
-        loop {
-            if let Some(address) = lock(&self.machines.listening).first() {
-                return *address;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let place = Listen::At("127.0.0.1:0".parse().unwrap());
+        let first = place.bind().await;
+        let address = first.as_ref().unwrap().1;
+        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve, std::future::pending())));
+        address
     }
 
     async fn ask(&self, request: MachinesRequest) -> MachinesAnswer {
@@ -161,4 +160,37 @@ async fn the_machines_files_are_the_users_alone() {
         assert_eq!(mode(&directory), 0o700);
         assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(list))), (0o600, 0o600));
     }
+}
+
+/// Setting that nobody can reach the machine ends every connection another machine opened, at whatever stage: a link that has sent only its first byte, and a pairing by code part way through its handshake,
+/// which then keeps nothing, however it goes on.
+#[tokio::test]
+async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
+    let target = Daemon::new();
+    let (serve, _served) = mpsc::unbounded_channel();
+    let _running =
+        tokio::spawn(target.machines.keep_listening(vec![Listen::At("127.0.0.1:0".parse().unwrap())], serve));
+    let set = |by| target.ask(MachinesRequest::SetReachability { by });
+    let MachinesAnswer::Reachability { listening, .. } = set(ReachableBy::Code).await else { panic!("not listening") };
+    let code = target.allow("Framework").await;
+    let own = PrivateKey::generate().unwrap();
+    let mut pairing = TcpStream::connect(listening[0]).await.unwrap();
+    let mut handshake = noise::handshake(PAIRING, &own, &pre_shared_key(&code), true).unwrap();
+    pairing.write_all(&[PAIRING]).await.unwrap();
+    write_handshake(&mut pairing, &mut handshake).await.unwrap();
+    read_handshake(&mut handshake, &read_frame(&mut pairing, HANDSHAKE_FRAME).await.unwrap()).unwrap();
+    let mut link = TcpStream::connect(listening[0]).await.unwrap();
+    link.write_all(&[LINK]).await.unwrap();
+
+    let nowhere = MachinesAnswer::Reachability { by: ReachableBy::Nobody, listening: Vec::new() };
+    assert_eq!(set(ReachableBy::Nobody).await, nowhere);
+
+    for stream in [&mut pairing, &mut link] {
+        // Well within HANDSHAKE_WITHIN, after which an unfinished connection ends however the setting stands.
+        let read = tokio::time::timeout(HANDSHAKE_WITHIN / 5, stream.read(&mut [0; 1])).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    }
+    let _ = write_handshake(&mut pairing, &mut handshake).await;
+    assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
+    assert_eq!(target.list().await, machines(&[], &[]));
 }

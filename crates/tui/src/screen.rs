@@ -61,7 +61,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -1461,11 +1460,15 @@ impl Screen {
                     self.draw_over(app);
                 }
             }
+            DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
+                self.machines_page.reached(*by, listening.clone());
+                self.redraw(app);
+            }
+            // Of another machine's daemon, which this one has no say in.
+            DaemonMessage::Reachability { .. } => {}
             // Asked only by another machine's daemon, as it delegates a task.
             DaemonMessage::Repositories { .. } => {}
-            DaemonMessage::Machines { machines, listening } if machine == Machine::HERE => {
-                self.machines_listed(app, machines, listening);
-            }
+            DaemonMessage::Machines { machines } if machine == Machine::HERE => self.machines_listed(app, machines),
             // Of the pairings of another machine's daemon, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
@@ -2711,11 +2714,10 @@ impl Screen {
         shows
     }
 
-    /// Takes the machines this one is linked with, `linked`, and where its daemon listens, `listening`, as the daemon
-    /// lists them now: each newly reached is linked to as one whose link has dropped is, and each no longer reached is
+    /// Takes the machines this one is linked with, `linked`, as the daemon lists them now: each newly reached is linked to as one whose link has dropped is, and each no longer reached is
     /// forgotten. A machine whose daemon refused this one's link is linked to again, as the change may be its linking
     /// back to this one.
-    fn machines_listed(&mut self, app: &App, linked: &[Linked], listening: &[SocketAddr]) {
+    fn machines_listed(&mut self, app: &App, linked: &[Linked]) {
         let mut machines = self.machines.clone();
         let Changed { came, went } = machines.pair_with(linked.iter().filter_map(|linked| linked.reaches.clone()));
         for (machine, _) in went {
@@ -2730,7 +2732,7 @@ impl Screen {
         for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        self.machines_page.listed(linked.to_vec(), listening.to_vec());
+        self.machines_page.listed(linked.to_vec());
         self.redraw(app);
     }
 
@@ -4406,6 +4408,9 @@ impl Screen {
                 conversation.borrow_mut().set_reachable(app, false);
             }
             self.terminal.disconnected();
+        }
+        if machine == Machine::HERE {
+            self.machines_page.daemon_lost();
         }
         self.redraw(app);
     }
@@ -7313,7 +7318,7 @@ mod tests {
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
         let reached = |addresses| {
             let reaches = Some(lithium_protocol::machines::Reached { name: "B".to_owned(), addresses });
-            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }], listening: Vec::new() }
+            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }] }
         };
         app.proxy().send(reached(Vec::new())).unwrap();
         app.press("ctrl+t");

@@ -4,7 +4,9 @@
 
 use crate::fit::printable_line;
 use crate::link::Link;
-use lithium_protocol::machines::{Linked, MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice, Ways};
+use lithium_protocol::machines::{
+    Linked, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy, Side, TailnetDevice, Ways,
+};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -15,21 +17,28 @@ lithium pair --allow <name>
        lithium pair <name> <pairing link>
        lithium pair --tailscale [<device> [<name>] [--both-ways | --back-only] [--port <port>]]
        lithium pair --list
-       lithium pair --forget (--reaches | --allowed) <name>";
+       lithium pair --forget (--reaches | --allowed) <name>
+       lithium pair --reachable-by (nobody | code | tailscale)";
 
 pub const ABOUT: &str = "\
 lithium pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
 this machine knows that one as <name> from then on, and allows it to reach this one. It prints a pairing link beside
 it for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
 pairs with the daemon at <ip:port> with the code, or at the address of the pairing link with its code, and knows
-that machine as <name>. A daemon listens for other machines at the addresses LITHIUM_LISTEN names when it starts.
+that machine as <name>. --reachable-by sets which other machines can reach this one, kept from then on over what
+the daemon was started with: nobody, so that its daemon listens nowhere and every link another machine holds to it
+ends; code, so that another machine pairs with it only with a code, and those it allows link to it; or tailscale, so
+that your devices on Tailscale pair with it with no code too. Until it is set, a daemon listens wherever LITHIUM_LISTEN
+names, and nowhere if it names nothing. While machines can reach it, it listens at the addresses LITHIUM_LISTEN names,
+or with none named, at this machine's Tailscale address, port 7300.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
 given one of them, by its name or its address, it links this machine to it with no code, at port 7300 or the --port
 given, so that this machine reaches it; with --both-ways it also links that machine back, so that it reaches this one
 too, and with --back-only it links that machine back alone. Each machine knows the other as its own Tailscale names
 it, unless this one is given <name>, or by the name it knows it by already. --list shows each machine this one is
-linked with, and which ways, and --forget forgets one way: --reaches, so this machine no longer reaches it, or
---allowed, so it can no longer reach this one. An interface already open shows each change at once.";
+linked with, and which ways, then how this machine can be reached and where its daemon listens, and --forget forgets
+one way: --reaches, so this machine no longer reaches it, or --allowed, so it can no longer reach this one. An
+interface already open shows each change at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -119,6 +128,7 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         ["--forget", "--allowed", forgotten] => {
             Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed, both_ways: false })
         }
+        ["--reachable-by", by] => Ok(MachinesRequest::SetReachability { by: reachable_by(by)? }),
         ["--tailscale"] => Ok(MachinesRequest::Tailnet),
         ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
         [reached, address, code] if !reached.starts_with('-') => {
@@ -132,8 +142,41 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
-                  --tailscale, --list, or --forget with --reaches or --allowed and a name"
+                  --tailscale, --list, --forget with --reaches or --allowed and a name, or --reachable-by and nobody, \
+                  code, or tailscale"
             .to_owned()),
+    }
+}
+
+/// The setting the word after `--reachable-by` names.
+fn reachable_by(word: &str) -> Result<ReachableBy, String> {
+    match word {
+        "nobody" => Ok(ReachableBy::Nobody),
+        "code" => Ok(ReachableBy::Code),
+        "tailscale" => Ok(ReachableBy::Tailscale),
+        _ => Err("lithium pair --reachable-by takes nobody, code, or tailscale".to_owned()),
+    }
+}
+
+/// What is said of how this machine can be reached, `by`, its daemon listening at `listening`.
+pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
+    let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
+    let listens = match addresses.is_empty() {
+        true => "Its daemon listens at no address yet.".to_owned(),
+        false => format!("Its daemon listens for other machines at {}.", addresses.join(", ")),
+    };
+    match by {
+        ReachableBy::Nobody => {
+            "This machine can be reached by no other machine: its daemon listens nowhere.".to_owned()
+        }
+        ReachableBy::Code => format!(
+            "This machine can be reached by code only: another machine pairs with it with a code, and those it \
+             allows link to it. {listens}"
+        ),
+        ReachableBy::Tailscale => format!(
+            "This machine can be reached by your devices on Tailscale, which pair with it with no code, and by code. \
+             {listens}"
+        ),
     }
 }
 
@@ -179,8 +222,8 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             if listening.is_empty() {
                 said += &format!(
                     "On {name}, run lithium pair with the name it is to know this machine by, an address of this \
-                     machine's, and the code.\nThis daemon listens at no address yet: start it with LITHIUM_LISTEN \
-                     naming where other machines reach it."
+                     machine's, and the code.\nThis daemon listens at no address yet: lithium pair --list says how \
+                     this machine can be reached, and lithium pair --reachable-by code has it listen."
                 );
             } else {
                 let links: Vec<_> =
@@ -201,14 +244,25 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
         (MachinesRequest::PairTailnet { ways, .. }, MachinesAnswer::Paired { name, address }) => {
             Ok(paired(ways, &name, address))
         }
+        (MachinesRequest::SetReachability { .. }, MachinesAnswer::Reachability { by, listening }) => {
+            Ok(reachability(by, &listening))
+        }
         (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices, .. }) => Ok(tailnet_listed(&devices)),
-        (MachinesRequest::List, MachinesAnswer::Machines { machines, listening }) => Ok(listed(&machines, &listening)),
+        (MachinesRequest::List, MachinesAnswer::Machines { machines }) => {
+            match link.ask(&MachinesRequest::Reachability).await.map_err(|error| error.to_string())? {
+                MachinesAnswer::Reachability { by, listening } => {
+                    Ok(format!("{}\n{}", listed(&machines), reachability(by, &listening)))
+                }
+                MachinesAnswer::Refused { reason } => Err(reason),
+                _ => Err("the daemon answered with what was not asked".to_owned()),
+            }
+        }
         _ => Err("the daemon answered with what was not asked".to_owned()),
     }
 }
 
-/// What `--list` prints of `machines`, one to a line, in columns, and of where the daemon listens, `listening`.
-fn listed(machines: &[Linked], listening: &[SocketAddr]) -> String {
+/// What `--list` prints of `machines`, one to a line, in columns.
+fn listed(machines: &[Linked]) -> String {
     let rows: Vec<[String; 3]> = machines
         .iter()
         .map(|linked| {
@@ -233,11 +287,6 @@ fn listed(machines: &[Linked], listening: &[SocketAddr]) -> String {
     if rows.is_empty() {
         listed += "\n    no machine";
     }
-    let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
-    listed += &match &addresses[..] {
-        [] => "\nIt listens for other machines nowhere, so none can reach it.".to_owned(),
-        addresses => format!("\nIt listens for other machines at {}.", addresses.join(", ")),
-    };
     listed
 }
 

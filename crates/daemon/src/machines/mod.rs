@@ -1,16 +1,19 @@
 //! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
 //! describes: the codes this daemon makes, kept in memory alone, the listeners at which other machines pair with them
 //! and link to this one, the pairing this daemon makes with another's code, the pairing over Tailscale, as [`tailnet`]
-//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, and the links, as [`link`] says.
+//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, the links, as [`link`] says, and
+//! how other machines can reach this one, which has the daemon listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
 mod noise;
+mod reachable;
 mod tailnet;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use link::{Channel, carry};
+pub(crate) use reachable::stored_reachability;
 
 use crate::tailscale;
 use files::{Access, Allowed, Reach};
@@ -28,7 +31,7 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -55,15 +58,16 @@ pub(crate) struct Machines {
     /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
-    links: Mutex<Vec<(PublicKey, AbortHandle)>>,
+    links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
     /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
     /// by that pairing's number, as [`tailnet`] says.
     awaited: Mutex<Vec<(u64, PublicKey)>>,
     /// The number of the last pairing to await a machine.
     awaits: AtomicU64,
-    /// Told each time a list is written, and each time the daemon comes to listen somewhere, so that a client
-    /// following the list shows the machines as they are.
+    /// Told each time a list is written, so that a client following the list shows the machines as they are.
     changed: watch::Sender<()>,
+    /// How other machines can reach this one.
+    reachable: reachable::Setting,
 }
 
 /// What came of a client's request: an answer, or, for a link, the link made.
@@ -91,19 +95,19 @@ impl Machines {
             awaited: Mutex::default(),
             awaits: AtomicU64::default(),
             changed: watch::channel(()).0,
+            reachable: reachable::Setting::default(),
         }
     }
 
-    /// What tells of each change to either list, or to where the daemon listens, from now on.
+    /// What tells of each change to either list from now on.
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// Each machine this one is linked with, and where the daemon listens, as [`MachinesRequest::List`] answers them,
-    /// or why the lists cannot be read.
-    pub(crate) fn lists(&self) -> Result<(Vec<Linked>, Vec<SocketAddr>), String> {
+    /// Each machine this one is linked with, as [`MachinesRequest::List`] answers them, or why the lists cannot be read.
+    pub(crate) fn lists(&self) -> Result<Vec<Linked>, String> {
         match self.list()? {
-            MachinesAnswer::Machines { machines, listening } => Ok((machines, listening)),
+            MachinesAnswer::Machines { machines } => Ok(machines),
             _ => unreachable!("a list answers with the lists"),
         }
     }
@@ -122,6 +126,8 @@ impl Machines {
             MachinesRequest::PairTailnet { device, name, port, ways, known } => {
                 self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), ways, known).await
             }
+            MachinesRequest::Reachability => Ok(self.reachability_answer()),
+            MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
@@ -183,7 +189,7 @@ impl Machines {
             })
             .collect();
         machines.extend(allowed.into_iter().map(|allowed| Linked { reaches: None, allowed: Some(allowed.name) }));
-        Ok(MachinesAnswer::Machines { machines, listening: lock(&self.listening).clone() })
+        Ok(MachinesAnswer::Machines { machines })
     }
 
     /// Forgets the machine kept as `name` in the list `side`, and, `both_ways`, the machine of the same key in the
@@ -247,43 +253,68 @@ impl Machines {
         Ok(key)
     }
 
-    /// Listens for other machines at `place` for as long as the future runs, trying again while it cannot be listened
-    /// at, and answers each connection, handing `serve` the connection each link carries, to serve as a client's.
-    pub(crate) async fn listen(self: Arc<Self>, place: Listen, serve: mpsc::UnboundedSender<DuplexStream>) {
-        let mut said = false;
-        let listener = loop {
-            match place.bind().await {
-                Ok(bound) => break bound,
-                Err(why) => {
-                    if !std::mem::replace(&mut said, true) {
-                        eprintln!("lithiumd: {why}");
-                    }
+    /// Listens for other machines at `place`, as `first`, the first try at it, left it, until `stop` ends, trying again
+    /// while it cannot be listened at, and answers each connection, handing `serve` the connection each link carries,
+    /// to serve as a client's. Every connection it accepted and has yet to hand on is ended, whatever stage its
+    /// handshake is at, before it returns.
+    async fn listen(
+        self: Arc<Self>,
+        place: Listen,
+        first: Bound,
+        serve: mpsc::UnboundedSender<DuplexStream>,
+        stop: impl Future<Output = ()>,
+    ) {
+        let mut accepted = JoinSet::new();
+        tokio::select! {
+            () = self.answer_at(place, first, &serve, &mut accepted) => {}
+            () = stop => {}
+        }
+        accepted.shutdown().await;
+    }
+
+    /// Listens at `place`, as [`Self::listen`] does, answering each connection on a task among `accepted`, for as long
+    /// as the future runs.
+    async fn answer_at(
+        self: &Arc<Self>,
+        place: Listen,
+        first: Bound,
+        serve: &mpsc::UnboundedSender<DuplexStream>,
+        accepted: &mut JoinSet<()>,
+    ) {
+        let listener = match first {
+            Ok((listener, _)) => listener,
+            Err(why) => {
+                eprintln!("lithiumd: {why}");
+                loop {
                     tokio::time::sleep(LISTEN_AGAIN_AFTER).await;
+                    if let Ok((listener, bound)) = place.bind().await {
+                        self.bound(bound);
+                        break listener;
+                    }
                 }
             }
         };
-        let (listener, bound) = listener;
-        lock(&self.listening).push(bound);
-        self.changed.send_replace(());
-        eprintln!("lithiumd: listening for other machines at {bound}");
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let (machines, serve) = (self.clone(), serve.clone());
-                    tokio::spawn(async move {
-                        // A connection that has not finished its handshake in time is dropped, which closes it.
-                        if let Ok(Ok(Some((channel, caller)))) =
-                            tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
-                        {
-                            machines.serve_link(channel, caller, &serve);
-                        }
-                    });
-                }
-                Err(error) => {
-                    eprintln!("lithiumd: accepting another machine's connection failed: {error}");
-                    // Such failures, like running out of file descriptors, last a while; do not spin on them.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+            tokio::select! {
+                incoming = listener.accept() => match incoming {
+                    Ok((stream, _)) => {
+                        let (machines, serve) = (self.clone(), serve.clone());
+                        accepted.spawn(async move {
+                            // A connection that has not finished its handshake in time is dropped, which closes it.
+                            if let Ok(Ok(Some((channel, caller)))) =
+                                tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
+                            {
+                                machines.serve_link(channel, caller, &serve);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("lithiumd: accepting another machine's connection failed: {error}");
+                        // Such failures, like running out of file descriptors, last a while; do not spin on them.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                Some(_) = accepted.join_next() => {}
             }
         }
     }
@@ -293,7 +324,7 @@ impl Machines {
     async fn hear(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
         match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| None),
-            TAILNET_PAIRING => self.paired_over_tailnet(stream).await.map(|()| None),
+            TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await.map(|()| None),
             LINK => self.linked(stream).await,
             _ => Ok(None),
         }
@@ -429,9 +460,12 @@ impl From<SocketAddr> for Listen {
     }
 }
 
+/// A listener, and where it listens, or, for the log, why there is none yet.
+type Bound = Result<(TcpListener, SocketAddr), String>;
+
 impl Listen {
-    /// A listener at this place, and where it listens, or, for the log, why there is none yet.
-    async fn bind(self) -> Result<(TcpListener, SocketAddr), String> {
+    /// A listener at this place, as [`Bound`] says.
+    async fn bind(self) -> Bound {
         let cannot = |why: &dyn std::fmt::Display| match self {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
