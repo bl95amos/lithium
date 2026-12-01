@@ -232,9 +232,7 @@ impl Thread {
     /// Has the thread run on `selection` from now, if its agent takes such a choice, as an agent's launch of a thread
     /// with no message has it: what the thread holds is what a message sent with no choice runs on.
     pub(crate) fn select(&self, selection: Selection) {
-        if self.selection().is_some_and(|held| held != selection) {
-            self.record.publish(ThreadEvent::Selected { selection });
-        }
+        self.record.select(selection);
     }
 
     /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.
@@ -310,6 +308,12 @@ impl Thread {
     /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
     pub(crate) fn deliver(&self, task: u32) {
         self.record.deliver(task);
+    }
+
+    /// Records that the subagent the task `task` runs as runs on `selection`, as its provider reports, if the task has
+    /// yet to end.
+    pub(crate) fn select_task(&self, task: u32, selection: Selection) {
+        self.record.select_task(task, selection);
     }
 
     /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, as
@@ -1193,6 +1197,14 @@ impl Record {
         self.lock().thread.selection.clone()
     }
 
+    /// Has the thread run on `selection` from now, if its agent takes such a choice and it runs on another.
+    pub(crate) fn select(&self, selection: Selection) {
+        let mut state = self.lock();
+        if state.thread.selection.as_ref().is_some_and(|held| *held != selection) {
+            Self::publish_locked(&mut state, ThreadEvent::Selected { selection });
+        }
+    }
+
     /// Publishes `event`, and says whether it was recorded, which it is unless the store has closed.
     pub(crate) fn publish(&self, event: ThreadEvent) -> bool {
         Self::publish_locked(&mut self.lock(), event)
@@ -1314,8 +1326,8 @@ impl Record {
     }
 
     /// Records that the thread's agent delegated a task, which `task` makes of its number and of the thread's latest
-    /// item, once the file has it; unless the thread holds a task the agent named `request` already, which is returned
-    /// instead. The error says why the file could not take it, when there is no task.
+    /// item, as starting now, once the file has it; unless the thread holds a task the agent named `request` already,
+    /// which is returned instead. The error says why the file could not take it, when there is no task.
     pub(crate) fn start_task(
         &self,
         request: Option<&str>,
@@ -1327,7 +1339,8 @@ impl Record {
             return Ok(Begun::Again(held.clone()));
         }
         let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
-        let task = task(id, state.thread.items.last().map(|item| item.id));
+        let task =
+            Task { started: Some(crate::projects::now()), ..task(id, state.thread.items.last().map(|item| item.id)) };
         let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
         match state.journal.record_whole(&started) {
             Ok(()) => {}
@@ -1348,7 +1361,10 @@ impl Record {
             let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
                 continue;
             };
-            Self::publish_locked(&mut state, ThreadEvent::TaskEnded { task, status, result });
+            Self::publish_locked(
+                &mut state,
+                ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) },
+            );
             match native && !unread {
                 true => drop(Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task })),
                 false => told = true,
@@ -1361,6 +1377,14 @@ impl Record {
     pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
         let state = self.lock();
         state.thread.tasks.iter().filter(|task| task.native.as_deref() == Some(native)).cloned().collect()
+    }
+
+    /// Records that the subagent the task `task` runs as runs on `selection`, if it has yet to end.
+    fn select_task(&self, task: u32, selection: Selection) {
+        let mut state = self.lock();
+        if state.thread.task(task).is_some_and(|task| task.ended.is_none()) {
+            Self::publish_locked(&mut state, ThreadEvent::TaskSelected { task, selection });
+        }
     }
 
     /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, if it has yet to
@@ -2049,6 +2073,7 @@ impl Record {
             || state.thread.place != summary.place
             || state.thread.titling != summary.titling
             || state.thread.pull_request_badge() != summary.pull_request
+            || state.thread.tasks_running() != summary.tasks_running
         {
             state.summary = state.thread.summary();
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.
