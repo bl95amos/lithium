@@ -5350,8 +5350,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, ProjectRepository,
-        Question, Reply, Setting, Settings, Takes, ThreadEvent, ThreadState, ThreadSummary, Used, Window,
+        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Place, ProjectRepository,
+        Question, RemoteChild, Reply, Setting, Settings, Takes, ThreadEvent, ThreadState, ThreadSummary, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -7659,6 +7659,68 @@ mod tests {
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
+    }
+
+    /// A thread delegated to on another machine has no row of its own while the thread that delegated it is listed,
+    /// whose row stands for it, as T3 Code's sidebar lists no subagent; and it has one where that thread is not listed,
+    /// as one archived or deleted is not.
+    #[test]
+    fn a_child_on_another_machine_has_no_row_while_its_parent_is_listed_and_one_once_it_is_not() {
+        const APP: &str = "/Users/someone/app";
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |threads: Vec<ThreadSummary>| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = projects_of(&threads);
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(thread) }];
+        let parent = summary(2, PROJECT, "Plan the release", ThreadState::Working);
+        let archived = summary(7, PROJECT, "Old plan", ThreadState::Idle);
+        let here = vec![
+            summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+            ThreadSummary { remote_children: on_mini(1), ..parent },
+            ThreadSummary {
+                remote_children: on_mini(2),
+                place: Place { archived: Some(1), ..Place::default() },
+                ..archived
+            },
+        ];
+        let far = vec![
+            summary(1, APP, "Port the app", ThreadState::Working),
+            summary(2, APP, "Review the port", ThreadState::Idle),
+        ];
+        app.proxy().send(list(here)).unwrap();
+        app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
+        app.press("ctrl+t");
+        let listed = settled(&app);
+        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(2) }).unwrap();
+        let unlisted = settled(&app);
+
+        assert!(listed.contains("Plan the release") && !listed.contains("Port the app"), "{listed}");
+        assert!(listed.contains("Review the port"), "{listed}");
+        assert!(unlisted.contains("Port the app"), "{unlisted}");
+    }
+
+    /// A thread delegated to on another machine asks there, not on its parent's page, so while it asks the parent's
+    /// page says another thread is asking, as for any thread but those whose requests the page asks itself.
+    #[test]
+    fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |threads: Vec<ThreadSummary>| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = projects_of(&threads);
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let on_mini = vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(1) }];
+        let parent = summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working);
+        app.proxy().send(list(vec![ThreadSummary { remote_children: on_mini, ..parent }])).unwrap();
+        let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
+        app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
+        let shown = settled(&app);
+
+        assert_eq!(above_box(&shown), "another thread is asking · ctrl+t", "{shown}");
     }
 
     /// Every machine's "No project" shows as one group, holding each machine's threads, and what is done in it goes
