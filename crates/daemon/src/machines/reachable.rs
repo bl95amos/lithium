@@ -5,11 +5,20 @@
 //! off, each with every connection it accepted, at whatever stage, and then every link other machines hold to this
 //! one, with no restart and no thread touched. Only an accepted connection keeps a pairing or makes a link, so once
 //! they are all ended, which the change waits for before it is told, none is kept or made until a listener runs again.
+//!
+//! Where the daemon listens is what this machine's own entry in the roster says of where it listens, once it has one:
+//! the addresses it listens at, as each comes to be listened at, every address of the machine among them where it
+//! listens there, so that a machine let in again is not taken as one reached by nobody, and none once nobody can
+//! reach it. While it is set to be reached and listens nowhere yet, that part
+//! is left as it stands; and before the setting is put in force, as the daemon starts, nothing is taken from it. Where
+//! members found it is theirs to write, and nothing here takes it away.
 
+use super::roster::Roster;
 use super::{Bound, Listen, Machines, files, lock};
 use crate::tailscale;
 use lithium_protocol::machines::{MachinesAnswer, ReachableBy, SHARED_PORT};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -33,12 +42,15 @@ pub(super) struct Setting {
     asks: mpsc::UnboundedSender<Asked>,
     /// What the task that runs the listeners takes the changes from, until it does.
     asked: Mutex<Option<mpsc::UnboundedReceiver<Asked>>>,
+    /// Whether the setting has been put in force, before which `by` says nothing of how this machine is reached.
+    in_force: AtomicBool,
 }
 
 impl Default for Setting {
     fn default() -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
-        Self { by: watch::channel(ReachableBy::Nobody).0, asks, asked: Mutex::new(Some(asked)) }
+        let by = watch::channel(ReachableBy::Nobody).0;
+        Self { by, asks, asked: Mutex::new(Some(asked)), in_force: AtomicBool::new(false) }
     }
 }
 
@@ -95,6 +107,7 @@ impl Machines {
             }
         };
         self.reachable.by.send_replace(by);
+        self.reachable.in_force.store(true, Ordering::Relaxed);
         let asked = lock(&self.reachable.asked).take();
         let mut listeners = Listeners { named, serve, running: JoinSet::new(), stops: Vec::new() };
         let machines = self.clone();
@@ -107,8 +120,9 @@ impl Machines {
                 }
                 machines.reachable.by.send_modify(|_| ());
             }
+            machines.publish();
             while let Some((by, answer)) = asked.recv().await {
-                let changed = machines.change(&mut listeners, by).await;
+                let changed = machines.put_in_force(&mut listeners, by).await;
                 let _ = answer.send(changed.map(|()| machines.reachability_answer()));
             }
         }
@@ -151,6 +165,37 @@ impl Machines {
     pub(super) fn bound(&self, at: SocketAddr) {
         self.listening_at(at);
         self.reachable.by.send_modify(|_| ());
+        self.publish();
+    }
+
+    /// Has this machine's own entry say where it listens, as the module's documentation says, where that changed.
+    fn publish(&self) {
+        if let Err(error) = self.rewrite(|_| Ok(())) {
+            eprintln!("lithiumd: cannot keep where this machine listens: {error}");
+        }
+    }
+
+    /// Changes `roster`, held for writing, so that this machine's own entry, where it has one and is not removed, says
+    /// where it listens, as the module's documentation says.
+    pub(super) fn take_where_listening(&self, roster: &mut Roster) -> Result<(), String> {
+        if !self.reachable.in_force.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(own) = files::read_key(&self.directory).map_err(|error| error.to_string())? else { return Ok(()) };
+        let own = own.public();
+        let (by, listening) = self.reachability();
+        let addresses = match by {
+            ReachableBy::Nobody => Vec::new(),
+            _ if listening.is_empty() => return Ok(()),
+            _ => {
+                let mut addresses = listening;
+                addresses.sort();
+                addresses.dedup();
+                addresses
+            }
+        };
+        roster.listens_at(own, addresses);
+        Ok(())
     }
 
     fn listening_at(&self, at: SocketAddr) {
@@ -162,7 +207,7 @@ impl Machines {
     /// started, where none runs and it lets machines in, or ended, with every link other machines hold to this one,
     /// where it lets none in, and only then told of. Where it cannot be kept, or there is nowhere to listen, nothing
     /// changes.
-    async fn change(self: &Arc<Self>, listeners: &mut Listeners, by: ReachableBy) -> Result<(), String> {
+    async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, by: ReachableBy) -> Result<(), String> {
         let opening = by != ReachableBy::Nobody && listeners.running.is_empty();
         let places = if opening { Some(listeners.places()?) } else { None };
         files::write_reachable(&self.directory, by)
@@ -174,6 +219,7 @@ impl Machines {
             self.open(listeners, places).await;
         }
         self.reachable.by.send_replace(by);
+        self.publish();
         Ok(())
     }
 
