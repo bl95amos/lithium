@@ -1,12 +1,14 @@
-//! Find in the thread shown, as T3 Code's find bar finds: ctrl+f opens a line above the message box, and what is typed
-//! there is found in the conversation as it reads, its case ignored, in the user's messages and the agent's finished
-//! replies; enter steps to the next match and shift+enter to the one before, round from the last to the first, and
-//! escape closes the line. Each match is marked, the one stepped to more strongly, and the conversation scrolls to
-//! bring that one to the middle of its rows.
+//! Find in the thread shown, as T3 Code's find bar finds: ctrl+f opens a line in a panel at the top of the page, at
+//! its right, as T3 Code's sits at its thread's top right, and what is typed there is found in the conversation as it
+//! reads, its case ignored, in the user's messages and the agent's finished replies; enter steps
+//! to the next match and shift+enter to the one before, round from the last to the first, and escape closes the line.
+//! Each match is marked, the one stepped to more strongly, and the conversation scrolls to bring that one to the
+//! middle of its rows.
 
+use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::theme::{LEFT, RIGHT};
+use crate::theme::{BAR, RIGHT};
 use lithium_protocol::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -20,6 +22,17 @@ const QUERY_MOST: usize = 200;
 
 /// How long typing pauses before what was typed is looked for, as T3 Code waits.
 pub const PAUSE: Duration = Duration::from_millis(100);
+
+/// The columns of the panel, where the page has them, about as wide as T3 Code's bar is beside its thread.
+const WIDTH: u16 = 40;
+
+/// The columns between the panel's sides and its line.
+const SIDES: u16 = 2;
+
+/// The rows find takes of the page, where it has them: its line, and a row clear above and below it. They are its
+/// own, above the conversation rather than over it, so that no match is ever under the panel, where T3 Code's bar,
+/// floating over its thread, scrolls a match clear of it.
+pub const ROWS: u16 = 3;
 
 /// How a match is marked, and how the one stepped to is.
 #[derive(Clone, Copy)]
@@ -100,9 +113,10 @@ pub fn marked<P: Clone>(
     marked
 }
 
-/// The line find is typed in, with how many matches there are and which is stepped to.
+/// The line find is typed in, with how many matches there are and which is stepped to, in its panel.
 pub struct FindLine {
     pub view: View,
+    panel: View,
     input: Input,
     count: Text,
     open: bool,
@@ -118,16 +132,12 @@ impl FindLine {
         let says = Text::new(app, "Find ").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
         let input = Input::new(app).placeholder("Find in thread").max_length(QUERY_MOST).grow(1.0);
         let count = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
-        let view = View::new(app)
-            .row()
-            .padding_edge(Edge::Left, LEFT)
-            .padding_edge(Edge::Right, RIGHT)
-            .overflow(Overflow::Hidden)
-            .child(&says)
-            .child(&input)
-            .child(&count);
+        let line = View::new(app).row().overflow(Overflow::Hidden).child(&says).child(&input).child(&count);
+        let panel = dialog::panel(app).padding_x(SIDES).child(&line);
+        // Its right side is the message box's.
+        let view = View::new(app).row().justify(Justify::End).padding_edge(Edge::Right, RIGHT).child(&panel);
         view.visible(false);
-        Self { view, input, count, open: false, theme, room: room.clone() }
+        Self { view, panel, input, count, open: false, theme, room: room.clone() }
     }
 
     pub fn is_open(&self) -> bool {
@@ -180,12 +190,15 @@ impl FindLine {
         self.count.fg(color).set_text(said);
     }
 
-    /// Shows the line in `rows` rows, none hiding it, with its count where the row has room for it.
+    /// Shows the line, while it is open, in `rows` rows, none hiding it, with its count where the line has room for
+    /// it. Given fewer than [`ROWS`], it keeps its line and gives up the rows clear around it.
     pub fn lay_out(&self, app: &App, rows: u16) {
-        let room = usize::from(self.room.width().saturating_sub(LEFT + RIGHT));
+        let width = WIDTH.min(self.room.width().saturating_sub(BAR + RIGHT));
+        let room = usize::from(width.saturating_sub(2 * SIDES));
         let count = self.count.text();
         // The input keeps a column at least.
         self.count.visible(columns(app, "Find ") + columns(app, &count) < room);
+        self.panel.width(width).padding_y(u16::from(rows >= ROWS));
         self.view.height(rows).visible(self.open && rows > 0);
     }
 }

@@ -24,7 +24,7 @@ use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
-use crate::dialog::Layer;
+use crate::dialog::{self, Layer};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -164,12 +164,13 @@ pub fn build(
         .child(&bar)
         .child(&session)
         .child(&refusal_row)
+        .child(&find.view)
         .child(&body)
         .child(&others_row)
         .child(&choice.view)
-        .child(&find.view)
-        .child(&menu.view)
-        .child(&composer);
+        .child(&composer)
+        // A popup over the page, out of its flow.
+        .child(&menu.view);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
@@ -181,7 +182,7 @@ pub fn build(
     let changes = Changes::new(app, &room, named(), &clicks);
     let terminal = TerminalPage::new(app, &room, &clicks);
     // Every other view shows over the page as a dialog, in the dialogs' own room.
-    let popup = Layer::new(app, &clicks);
+    let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
     let chooser = Chooser::new(app, dialog, named(), &clicks);
     let agents = Agents::new(app, dialog, named(), &clicks);
@@ -209,6 +210,8 @@ pub fn build(
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
+    // What the list asks shows over everything, as it asks only while it has the keyboard.
+    app.root().add(&list.popup.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -1598,8 +1601,10 @@ impl Screen {
             return true;
         }
         if let Some(over) = self.over {
-            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims.
-            let leaves = over.pops_up() && (key.matches("tab") || key.matches("shift+tab"));
+            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims, as under
+            // what the list asks.
+            let asks = over.pops_up() || (over == Over::List && self.list.asks_the_user());
+            let leaves = asks && (key.matches("tab") || key.matches("shift+tab"));
             return self.over_key(app, over, key) || leaves;
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
@@ -1715,7 +1720,8 @@ impl Screen {
         }
         let page = self.columns.threads..self.columns.threads + self.columns.page;
         let beside = self.columns.threads > 0 && page.contains(&event.x);
-        if beside && self.over == Some(Over::List) && self.works(app, Command::Threads) {
+        // A click on what the list asks, which shows over the page, answers there.
+        if beside && self.over == Some(Over::List) && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         }
         match on {
@@ -2454,8 +2460,7 @@ impl Screen {
             self.subagent_lead.set_text(cut_end(app, &lead, room));
         }
         // The row's margins, less the column its words begin with.
-        let named = self.named.row(app, hints, width.saturating_sub(margins - 2));
-        self.keys_named.set_text(self.named.lit(named, &self.theme));
+        self.keys_named.set_text(self.named.row(app, hints, width.saturating_sub(margins - 2)));
         let others = self.list.asking_besides(self.shown_id());
         // Under a dialog, the key reaches no page.
         let threads_key = threads_key.filter(|_| !self.over.is_some_and(Over::pops_up));
@@ -2682,13 +2687,19 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        // The menu covers what asks, which then neither shows nor answers, as its keys must be seen to act. It does not
+        // show while find has the keyboard, as it then takes no key.
+        let menu = if self.find.is_open() { 0 } else { self.menu.wants() };
         let wants = page::Wants {
             session,
-            request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
+            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
-            menu: self.menu.wants(),
-            choice: u16::from(if conversation.is_none() { self.choice.is_on() } else { self.find.is_open() }),
+            choice: match conversation {
+                None => u16::from(self.choice.is_on()),
+                Some(_) if self.find.is_open() => find::ROWS,
+                Some(_) => 0,
+            },
             message: match subagent {
                 true => 1,
                 false => {
@@ -2711,8 +2722,12 @@ impl Screen {
         self.others_row.height(given.notice).visible(given.notice > 0);
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
-        self.menu_rows.set(given.menu);
-        self.menu.lay_out(app, given.menu);
+        // The menu floats on the message box, over what is above it but the bar.
+        let composer = if given.message > 0 { given.message + page::BOX_ROWS } else { 0 };
+        let over = height.saturating_sub(given.bar + composer);
+        let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
+        self.menu_rows.set(menu);
+        self.menu.lay_out(app, menu, composer);
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
         let tray = if given.message > 1 { tray } else { 0 };
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
@@ -2860,6 +2875,7 @@ impl Screen {
         self.page.visible(beneath.is_none() || listing);
         self.popup.fit(width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
+        self.list.popup.fit(width, height);
     }
 
     /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
