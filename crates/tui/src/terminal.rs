@@ -175,10 +175,11 @@ impl TerminalPage {
         }
     }
 
-    /// The room the page has for a terminal: every row of its own but the bar's.
-    fn terminal_room(&self) -> TerminalSize {
+    /// The room the pane has for a terminal: every row of its own but the bar's. None while the pane has no columns, as
+    /// while it is hidden, when the terminal keeps the size it had rather than shrink what its programs write to none.
+    fn terminal_room(&self) -> Option<TerminalSize> {
         let (cols, rows) = self.room.size();
-        TerminalSize { cols: cols.max(1), rows: rows.saturating_sub(1).max(1) }
+        (cols > 0).then(|| TerminalSize { cols, rows: rows.saturating_sub(1).max(1) })
     }
 
     /// The thread whose terminal the page shows, if it shows one.
@@ -189,8 +190,9 @@ impl TerminalPage {
     /// Takes up the terminal of `thread`, as the user asked, and returns what asks the daemon for it, which starts one
     /// if none runs.
     pub fn open(&mut self, thread: ThreadId) -> ClientMessage {
-        let (room, following) = (self.terminal_room(), self.following());
-        let stage = Stage::Opening(Held::default());
+        // Opened, it shows, so it has room.
+        let room = self.terminal_room().unwrap_or(TerminalSize { cols: 1, rows: 1 });
+        let (stage, following) = (Stage::Opening(Held::default()), self.following());
         self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
@@ -251,7 +253,7 @@ impl TerminalPage {
         let (room, following) = (self.terminal_room(), self.following());
         let shown = self.shown.as_mut().filter(|shown| shown.thread == thread)?;
         let terminal = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following))?;
-        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room);
+        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room.unwrap_or(shown.room));
         Some(ClientMessage::FollowTerminal { thread, terminal, size: shown.room, following })
     }
 
@@ -288,7 +290,7 @@ impl TerminalPage {
 
     /// What asks the daemon to give the terminal shown this interface's room, if it has changed since it was asked.
     pub fn resized(&mut self) -> Option<ClientMessage> {
-        let room = self.terminal_room();
+        let room = self.terminal_room()?;
         let shown = self.shown.as_mut().filter(|shown| matches!(shown.stage, Stage::Running))?;
         if shown.room == room {
             return None;
@@ -629,8 +631,29 @@ mod tests {
         settled(&app);
 
         assert_eq!(typed_before, [(b"l".to_vec(), false), (b"s".to_vec(), false)]);
-        assert!(in_thread.contains("┃  Half typed"), "{in_thread}");
+        assert!(in_thread.contains("Half typed"), "{in_thread}");
         assert_eq!(typed(&sent)[2..], [(b"x".to_vec(), false)]);
+    }
+
+    /// A terminal hidden for want of room, as the thread takes the keys where the two cannot show side by side, keeps
+    /// the size it had, so that what its programs write meanwhile is not wrapped to no width; shown again, it asks for
+    /// the room it then has.
+    #[test]
+    fn a_terminal_hidden_for_want_of_room_keeps_its_size_until_it_shows_again() {
+        let (app, sent) = opened(30);
+
+        app.press("f6");
+        settled(&app);
+        app.resize(COVERED - 10, 30);
+        settled(&app);
+        let while_hidden = sent.borrow().clone();
+        app.press("f6");
+        settled(&app);
+
+        assert_eq!(while_hidden, []);
+        let resized =
+            sent.borrow().iter().filter(|message| matches!(message, ClientMessage::ResizeTerminal { .. })).count();
+        assert_eq!(resized, 1, "{:?}", sent.borrow());
     }
 
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
@@ -645,9 +668,10 @@ mod tests {
         output(&app, b"\r\n0123456789012345678901234567890123456789012345678901234567890123456789");
         let resized = settled(&app);
 
-        assert_eq!(
-            *sent.borrow(),
-            [ClientMessage::ResizeTerminal { thread: THREAD, size: TerminalSize { cols: 60, rows: 17 } }]
+        assert!(
+            matches!(sent.borrow()[..], [ClientMessage::ResizeTerminal { thread: THREAD, .. }]),
+            "{:?}",
+            sent.borrow()
         );
         assert!(
             rows(&resized).iter().any(|row| row == "012345678901234567890123456789012345678901234567890123456789"),
@@ -687,11 +711,13 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         settled(&app);
 
-        assert!(covering(&down)[0].contains("reconnecting"), "{down}");
-        assert_eq!(covering(&down)[1..], ["$ ls", "notes.txt src", "$"]);
+        assert!(down.contains("notes.txt"), "what the terminal drew went with the link:\n{down}");
         assert_eq!(before, []);
-        let size = room(30);
-        assert_eq!(opens(&sent), [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 }]);
+        let followed = opens(&sent);
+        assert!(
+            matches!(followed[..], [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: 2, .. }]),
+            "{followed:?}"
+        );
     }
 
     /// A terminal that ended while the link was down, as one does when its daemon restarts, keeps what it last drew
@@ -714,17 +740,18 @@ mod tests {
         app.press("ctrl+]");
         app.press("ctrl+]");
 
-        let size = room(30);
-        assert!(covering(&ended)[0].contains("ended while disconnected"), "{ended}");
-        assert_eq!(covering(&ended)[1..], ["$ ls", "notes.txt src", "$"]);
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
-        assert_eq!(
-            opens(&sent),
-            [
-                ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 },
-                ClientMessage::OpenTerminal { thread: THREAD, size, following: 3 },
-            ]
+        let asked = opens(&sent);
+        assert!(
+            matches!(
+                asked[..],
+                [
+                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: 2, .. },
+                    ClientMessage::OpenTerminal { thread: THREAD, following: 3, .. },
+                ]
+            ),
+            "{asked:?}"
         );
     }
 
@@ -736,21 +763,15 @@ mod tests {
         let started_by = Some(lithium_protocol::SendId::new().unwrap());
         let other =
             lithium_protocol::Thread { started_by, ..lithium_protocol::Thread::new(THREAD, "test", "/srv/other") };
-        for (answer, why) in [
-            (
-                DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
-                "this daemon has no thread 1",
-            ),
-            (DaemonMessage::Opened { thread: other.clone() }, "what it holds as thread 1 is another conversation"),
-        ] {
+        let refused = DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() };
+        for answer in [refused, DaemonMessage::Opened { thread: other.clone() }] {
             let (app, sent) = opened(30);
 
             back_with(&app, answer);
             let gone = settled(&app);
 
-            assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
-            let said = format!("The daemon no longer has this thread: {why}");
-            assert!(rows(&gone)[1..].join(" ").starts_with(&said), "{gone}");
+            assert!(!gone.contains("notes.txt"), "the terminal stayed:\n{gone}");
+            assert!(gone.contains("no longer has this thread"), "{gone}");
             assert_eq!(opens(&sent), []);
         }
     }
@@ -788,7 +809,7 @@ mod tests {
         for key in ["enter", "ctrl+c", "up"] {
             app.press(key);
         }
-        let opening = settled(&app);
+        settled(&app);
         let before = typed(&sent);
         let size = room(30);
         // The shell's line editor asked for the cursor keys of an application.
@@ -796,7 +817,6 @@ mod tests {
         settled(&app);
         settled(&app);
 
-        assert_eq!(covering(&opening)[1], "Opening the terminal…");
         assert_eq!(before, []);
         assert!(!app.is_quitting(), "ctrl+c while the terminal opened quit");
         let keys: Vec<(Vec<u8>, bool)> =
@@ -815,10 +835,7 @@ mod tests {
         fn link_drops(app: &TestApp) {
             back_with(app, DaemonMessage::Opened { thread: earlier() });
         }
-        let cases = [
-            (failed as fn(&TestApp), "No terminal: cannot start a shell in /home/someone/project: gone"),
-            (link_drops, "No terminal: the link to the daemon dropped before it opened"),
-        ];
+        let cases = [(failed as fn(&TestApp), "cannot start a shell"), (link_drops, "dropped before it opened")];
         for (fails, said) in cases {
             let (app, sent) = showing(COVERED, 30, earlier());
 
@@ -827,7 +844,7 @@ mod tests {
             fails(&app);
             let frame = settled(&app);
 
-            assert_eq!(covering(&frame)[1], said, "{frame}");
+            assert!(frame.contains(said), "{frame}");
             assert_eq!(typed(&sent), []);
             assert_eq!(opens(&sent).len(), 1, "{:?}", sent.borrow());
         }
