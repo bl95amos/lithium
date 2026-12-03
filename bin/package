@@ -1,7 +1,8 @@
 #!/bin/sh
-# Builds the archive that installs Lithium on this machine, Linux on x86-64 or macOS on Apple silicon, as
+# Builds the archive that installs Lithium on this machine, Linux on x86-64 or ARM64, or macOS on Apple silicon, as
 # target/dist/lithium-<version>-<platform>.tar.gz, with the workspace's version and the platform named as mise names
-# it, linux-x64 or macos-arm64. The archive holds one folder, of that name, which runs wherever it is unpacked:
+# it, linux-x64, linux-arm64, or macos-arm64. The archive holds one folder, of that name, which runs wherever it is
+# unpacked:
 #
 #   bin/lithiumd, bin/lithium   the daemon and the interface
 #   lib/opentui/                OpenTUI's shared library, which the interface loads, and the notices it ships with
@@ -21,6 +22,11 @@ cd "$(dirname "$0")/.."
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
         platform=linux-x64
+        library=libopentui.so
+        daemon=bin
+        ;;
+    Linux-aarch64)
+        platform=linux-arm64
         library=libopentui.so
         daemon=bin
         ;;
