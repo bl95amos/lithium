@@ -95,6 +95,7 @@ pub(crate) fn earlier() -> Thread {
         issues: Vec::new(),
         context: None,
         starting: None,
+        commands: Vec::new(),
         renamed: None,
         titled: None,
         titling: false,
@@ -578,6 +579,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         titling,
         pull_request: None,
         tasks_running: 0,
+        commands_running: 0,
         remote_children: Vec::new(),
     }
 }
@@ -623,6 +625,10 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     let rows = frame.lines().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "));
     rows.filter(|row| !row.is_empty()).collect()
 }
+
+/// The columns of a screen that has no room for a companion beside the thread's pane, so that one opened covers it
+/// and its rows are not read with the conversation's.
+pub(crate) const COVERED: u16 = 90;
 
 /// The longest path inside its [`TestDirectory`] that a test binds or reaches a socket at, in bytes: the one whose
 /// name holds what a terminal must not be shown.
