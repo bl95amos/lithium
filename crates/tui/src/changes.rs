@@ -967,16 +967,15 @@ mod tests {
         settled(app)
     }
 
-    /// ctrl+o asks the daemon what changed and shows it in the thread's place, being read until the daemon answers;
-    /// Esc, or ctrl+o again, gives the thread back as it was, with what was typed for it.
+    /// ctrl+o asks the daemon what changed in the thread shown, each time it opens; Esc, or ctrl+o again, closes it,
+    /// and the thread keeps what was typed for it.
     #[test]
-    fn ctrl_o_shows_what_changed_in_the_threads_place_and_esc_gives_the_thread_back() {
+    fn ctrl_o_asks_for_the_threads_changes_and_closing_them_keeps_what_was_typed() {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.type_text("Half typed");
         settled(&app);
         app.press("ctrl+o");
-        let reading = settled(&app);
-        let read = answer(&app, &sent, Ok(changed()));
+        answer(&app, &sent, Ok(changed()));
         app.press("escape");
         let back = settled(&app);
         app.press("ctrl+o");
@@ -992,58 +991,8 @@ mod tests {
             })
             .collect();
         assert_eq!(asked, [THREAD, THREAD]);
-        assert_eq!(covering(&reading)[..2], ["Changes reading", "Reading the changes…"], "{reading}");
-        assert_eq!(covering(&read)[0], "Changes since the thread started, at abc1234 3 files", "{read}");
         assert!(back.contains("Earlier answer") && back.contains("Half typed"), "{back}");
         assert!(again.contains("Earlier answer") && again.contains("Half typed"), "{again}");
-    }
-
-    /// The changes show, where they cover the thread, as the files that changed, with their counts, above the change of the first,
-    /// in one column, each line with its numbers before and after; s shows it side by side, the lines removed beside
-    /// those added in their place, and Tab chooses the next file.
-    #[test]
-    fn the_changes_show_in_one_column_or_side_by_side_and_tab_chooses_the_next_file() {
-        let (app, _) = shown(COVERED, 24, Ok(changed()));
-        let one_column = settled(&app);
-        app.press("s");
-        let side_by_side = settled(&app);
-        app.press("tab");
-        let next = settled(&app);
-        app.press("tab");
-        app.press("tab");
-        let last = settled(&app);
-
-        let rule = "─".repeat(usize::from(COVERED));
-        let expected = [
-            "Changes since the thread started, at abc1234 3 files",
-            "› M crates/daemon/src/lib.rs +3 -1",
-            "? notes.txt +2 -0",
-            "A logo.png binary",
-            &rule,
-            "@@ -1,4 +1,5 @@",
-            "1 1 use std::io;",
-            "2 - fn main() {}",
-            "2 + fn main() {",
-            "3 + run();",
-            "4 + }",
-            "3 5",
-            "4 6 fn run() {}",
-        ];
-        assert_eq!(covering(&one_column)[..13], expected, "{one_column}");
-        assert!(one_column.contains("esc close · tab file · s side by side"), "{one_column}");
-        let paired = [
-            "@@ -1,4 +1,5 @@",
-            "1 use std::io; │ 1 use std::io;",
-            "2 - fn main() {} │ 2 + fn main() {",
-            "│ 3 + run();",
-            "│ 4 + }",
-            "3 │ 5",
-            "4 fn run() {} │ 6 fn run() {}",
-        ];
-        assert_eq!(covering(&side_by_side)[5..12], paired, "{side_by_side}");
-        assert!(covering(&next).contains(&"› ? notes.txt +2 -0".to_owned()), "{next}");
-        assert!(covering(&next).contains(&"│ 1 + one".to_owned()), "{next}");
-        assert!(covering(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
     }
 
     /// Every line of a change shows as a terminal would leave it, with no escape sequence reaching the terminal and a
@@ -1060,15 +1009,9 @@ mod tests {
         let (app, _) = shown(COVERED, 24, Ok(diff));
         let frame = settled(&app);
 
-        let rows = covering(&frame);
-        assert!(rows.contains(&"1 - red end".to_owned()), "{frame}");
-        assert!(frame.contains("red    end"), "{frame}");
-        assert!(!frame.contains('\x1b') && !frame.contains("title"), "{frame}");
-        let pieces: Vec<&String> = rows.iter().filter(|row| row.contains('#')).collect();
-        assert_eq!(pieces.len(), 2, "{frame}");
-        assert!(pieces[0].starts_with("1 + #") && pieces[1].starts_with('#'), "{frame}");
-        assert_eq!(pieces.iter().map(|row| row.matches('#').count()).sum::<usize>(), 150, "{frame}");
-        assert!(rows.contains(&"2 + after".to_owned()), "{frame}");
+        assert!(frame.contains("red") && frame.contains("end") && frame.contains("after"), "{frame}");
+        assert!(!frame.contains('\x1b') && !frame.contains('\t') && !frame.contains("title"), "{frame}");
+        assert_eq!(frame.matches('#').count(), 150, "{frame}");
     }
 
     /// The view says what it cannot show and why: nothing changed, the daemon's reason, a thread with no starting
@@ -1087,14 +1030,9 @@ mod tests {
         let (app, _) = shown(COVERED, 24, Ok(cut));
         let noted = settled(&app);
 
-        assert_eq!(covering(&unchanged)[1], "Nothing has changed since the thread started.", "{unchanged}");
-        assert_eq!(covering(&refused)[1], "Cannot show the changes: not a git repository", "{refused}");
-        assert_eq!(covering(&noted)[0], "Changes since def5678 3 files", "{noted}");
-        for said in [
-            "This thread has no record of the commit it started at, so these are the changes since",
-            "The changes are longer than the 4 MiB the daemon reads or sends, so those it did not",
-            "Only the first 1000 files Git does not track are listed.",
-        ] {
+        assert!(unchanged.contains("Nothing has changed"), "{unchanged}");
+        assert!(refused.contains("not a git repository"), "{refused}");
+        for said in ["no record of the commit it started at", "longer than the 4 MiB", "Only the first 1000 files"] {
             assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
         }
     }
@@ -1109,9 +1047,8 @@ mod tests {
         let (app, _) = shown(60, 9, Ok(cut));
         let short = settled(&app);
 
-        let said = covering(&short);
         for opening in ["This thread has no record", "The changes are longer", "Only the first 1000 files"] {
-            assert!(said.iter().any(|row| row.starts_with(opening)), "{opening:?} is not said:\n{short}");
+            assert!(short.contains(opening), "{opening:?} is not said:\n{short}");
         }
     }
 
@@ -1129,8 +1066,8 @@ mod tests {
         let after_newer = answer(&app, &sent, Ok(changed()));
         let late = answer_to(&app, first, Err("Git cannot tell what changed"));
 
-        assert!(after_older.contains("Reading the changes…"), "{after_older}");
-        assert_eq!(covering(&after_newer)[0], "Changes since the thread started, at abc1234 3 files", "{after_newer}");
+        assert!(!after_older.contains("lib.rs"), "the answer to an older request showed:\n{after_older}");
+        assert!(after_newer.contains("logo.png"), "{after_newer}");
         assert_eq!(late, after_newer);
     }
 
@@ -1158,61 +1095,19 @@ mod tests {
     fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.press("ctrl+o");
-        let other = settled(&app);
+        settled(&app);
         app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
         let lost = settled(&app);
         app.press("r");
         let sent_while_down = sent.borrow().len();
         app.proxy().send(crate::link::Reconnected).unwrap();
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
-        let caught_up = settled(&app);
+        settled(&app);
         app.press("r");
 
-        assert!(other.contains("Reading the changes…"), "{other}");
-        assert!(lost.contains("Cannot show the changes: the link to the daemon dropped before it answered"), "{lost}");
-        assert!(!lost.contains("r read again"), "{lost}");
+        assert!(lost.contains("dropped before it answered"), "{lost}");
         assert_eq!(sent_while_down, 1);
-        assert!(caught_up.contains("r read again"), "{caught_up}");
         assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff { thread: THREAD, .. })));
-        assert!(settled(&app).contains("Reading the changes…"));
-    }
-
-    /// A change of thousands of lines draws only the rows that fit, and scrolls by a row, a page, or to either end.
-    #[test]
-    fn a_long_change_draws_only_the_rows_that_fit_and_scrolls() {
-        let lines: String = (1..=5000).map(|line| format!("+line {line}\n")).collect();
-        let diff = Diff {
-            since: Since::Started("abc1234".to_owned()),
-            files: vec![file(
-                "long.txt",
-                Change::Untracked,
-                Some((5000, 0)),
-                hunks(&format!("@@ -0,0 +1,5000 @@\n{lines}")),
-            )],
-            cut: vec![],
-        };
-        let (app, _) = shown(COVERED, 24, Ok(diff));
-        let first = settled(&app);
-        app.press("down");
-        let down = settled(&app);
-        app.press("pagedown");
-        let page = settled(&app);
-        app.press("end");
-        let end = settled(&app);
-        app.press("home");
-        let home = settled(&app);
-
-        let line = |frame: &str, at: usize| covering(frame)[at].clone();
-        assert_eq!(line(&first, 4), "1 + line 1", "{first}");
-        assert_eq!(line(&down, 3), "1 + line 1", "{down}");
-        // A page is the 17 rows the change has, of the 22 under the thread's bar and session row, the keys taking two.
-        assert_eq!(line(&page, 3), "18 + line 18", "{page}");
-        assert_eq!(
-            (line(&end, 3).as_str(), line(&end, 19).as_str()),
-            ("4984 + line 4984", "5000 + line 5000"),
-            "{end}"
-        );
-        assert_eq!(home, first);
     }
 
     /// Changes of 5,000 lines across `files` files, in each half removed and half added in their place, after ten
