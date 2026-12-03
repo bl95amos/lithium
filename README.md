@@ -86,7 +86,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the Linear API key and each project's teams
     machines/            this machine's key and its group
     keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden
+    interface.json       which columns are hidden, and the panes each thread had open
   worktrees/             the worktrees the daemon makes for threads
   scratch/               the folders of threads started without a project
 ```
@@ -134,9 +134,14 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose branch | `composer.branch` | Alt+G | A new thread's page |
 | Start in a new worktree | `composer.workspace` | Ctrl+G | A new thread's page |
 | Toggle terminal | `terminal.toggle` | Ctrl+] | The page |
+| Split pane left and right | `pane.splitRight` | Ctrl+Alt+D | The page and the panes beside it |
+| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+Shift+D | The page and the panes beside it |
+| Close pane | `rightPanel.close` | Ctrl+Alt+W | The panes beside the page but the terminal |
 | Close terminal | `terminal.close` | Ctrl+Alt+W | The terminal |
-| Focus next pane | `workspace.focusNext` | F6 | The page and the companion beside it |
-| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the companion beside it |
+| Zoom pane | `rightPanel.toggleMaximized` | Ctrl+Alt+E | The page and the panes beside it |
+| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
+| Focus next pane | `workspace.focusNext` | F6 | The page and the panes beside it |
+| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the panes beside it |
 | Choose steps | `thread.calls` | Ctrl+X | The page |
 | Git actions | `git.actions` | Ctrl+G | A thread's page |
 | Open issues | `issues.open` | Ctrl+L | The page |
@@ -166,7 +171,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 
 Where two commands share a key, the one that works there and then runs.
 
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there, and each Alt key arrives as Esc followed by the key.
+Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Ctrl+Enter, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key.
 
 To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
 
@@ -267,7 +272,7 @@ What members send each other to keep the group alike is that list of machines an
 
 The repository is one Cargo workspace with five crates, and one adapter.
 
-- `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its documentation describes the conversation in full.
+- `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminal, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
