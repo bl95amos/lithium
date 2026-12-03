@@ -624,6 +624,17 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     rows.filter(|row| !row.is_empty()).collect()
 }
 
+/// The columns of a screen that has no room for a companion beside the thread's pane, so that one opened covers it,
+/// as [`covering`] reads it.
+pub(crate) const COVERED: u16 = 90;
+
+/// The rows of a companion that covers the thread's pane, as [`rows`] gives them: those of `frame` under the thread's
+/// bar and session row, which stay over it.
+pub(crate) fn covering(frame: &str) -> Vec<String> {
+    let under: Vec<&str> = frame.lines().skip(usize::from(crate::page::OVER_COMPANION)).collect();
+    rows(&under.join("\n"))
+}
+
 /// The longest path inside its [`TestDirectory`] that a test binds or reaches a socket at, in bytes: the one whose
 /// name holds what a terminal must not be shown.
 const LONGEST_SOCKET_NAME: usize = 27;

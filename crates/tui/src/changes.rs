@@ -1,4 +1,4 @@
-//! What has changed in a thread's folder, which ctrl+o shows in the thread's place: since when, the files that changed
+//! What has changed in a thread's folder, which ctrl+o opens beside the thread: since when, the files that changed
 //! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side. Left and
 //! right choose instead one turn's own changes, as T3 Code's list of turns does, and back to all since the start.
 //!
@@ -385,18 +385,13 @@ impl Changes {
         self.named.rows().max(1)
     }
 
-    /// The keys that work in the view now, with `threads` and `terminal` as [`Self::draw`] has them.
-    fn key_names(
-        &mut self,
-        app: &App,
-        reachable: bool,
-        (threads, terminal): (&Option<Hint>, &Option<Hint>),
-    ) -> Vec<Hint> {
+    /// The keys that work in the view now, with `threads`, `terminal`, and `panes` as [`Self::draw`] has them.
+    fn key_names(&mut self, app: &App, reachable: bool, [threads, terminal, panes]: &[Option<Hint>; 3]) -> Vec<Hint> {
         let (width, files, parts) = (self.room.width(), self.files_read(), self.parts(app));
         let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
         let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
         let keys = [
-            Some(Hint::own("esc", "back")),
+            Some(Hint::own("esc", "close")),
             (files > 1).then_some(Hint::own("tab", "file")),
             (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
             (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),
@@ -405,25 +400,22 @@ impl Changes {
             threads.clone(),
             Some(Hint::own("ctrl+c", "quit")),
             terminal.clone().filter(|_| reachable),
+            panes.clone(),
         ];
         keys.into_iter().flatten().collect()
     }
 
     /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the keys that
-    /// read the changes again and show the thread's terminal only while the daemon is `reachable`. `threads` and
-    /// `terminal` name the keys that show the list and the terminal in its place, as the keys line names them, where
-    /// a key does.
-    pub fn draw(
-        &mut self,
-        app: &App,
-        down: Option<&str>,
-        reachable: bool,
-        (threads, terminal): (Option<Hint>, Option<Hint>),
-    ) {
+    /// read the changes again and open the thread's terminal only while the daemon is `reachable`. `others` name the
+    /// keys that show the list, open the terminal in its place, and give the next pane the keys, as the keys line names
+    /// them, where a key does. The bar is `lit` while the view's pane has the keys, as the row chosen is, and is a
+    /// panel's otherwise.
+    pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool, lit: bool, others: [Option<Hint>; 3]) {
         let theme = app.theme();
-        self.bar.bg(theme.highlight_bg);
-        self.title.fg(theme.highlight_fg);
-        self.status.fg(theme.highlight_fg);
+        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
+        self.bar.bg(fill);
+        self.title.fg(words);
+        self.status.fg(words);
         self.notes.fg(theme.warning);
         self.rule.fg(theme.border);
         self.keys.fg(theme.muted);
@@ -457,10 +449,10 @@ impl Changes {
             .visible(!notes.is_empty());
         // Whether the change scrolls depends on the rows the keys leave it, and the keys name it only where it does.
         let rows = self.keys_rows();
-        let keys = self.key_names(app, reachable, (&threads, &terminal));
+        let keys = self.key_names(app, reachable, &others);
         self.keys.set_text(self.named.row(app, keys, usize::from(width)));
         if self.keys_rows() != rows {
-            let keys = self.key_names(app, reachable, (&threads, &terminal));
+            let keys = self.key_names(app, reachable, &others);
             self.keys.set_text(self.named.row(app, keys, usize::from(width)));
         }
         let parts = self.parts(app);
@@ -979,7 +971,7 @@ mod tests {
     /// Esc, or ctrl+o again, gives the thread back as it was, with what was typed for it.
     #[test]
     fn ctrl_o_shows_what_changed_in_the_threads_place_and_esc_gives_the_thread_back() {
-        let (app, sent) = showing(100, 24, earlier());
+        let (app, sent) = showing(COVERED, 24, earlier());
         app.type_text("Half typed");
         settled(&app);
         app.press("ctrl+o");
@@ -1000,18 +992,18 @@ mod tests {
             })
             .collect();
         assert_eq!(asked, [THREAD, THREAD]);
-        assert_eq!(rows(&reading)[..2], ["Changes reading", "Reading the changes…"], "{reading}");
-        assert_eq!(rows(&read)[0], "Changes since the thread started, at abc1234 3 files", "{read}");
+        assert_eq!(covering(&reading)[..2], ["Changes reading", "Reading the changes…"], "{reading}");
+        assert_eq!(covering(&read)[0], "Changes since the thread started, at abc1234 3 files", "{read}");
         assert!(back.contains("Earlier answer") && back.contains("Half typed"), "{back}");
         assert!(again.contains("Earlier answer") && again.contains("Half typed"), "{again}");
     }
 
-    /// The changes show at 100 columns as the files that changed, with their counts, above the change of the first,
+    /// The changes show, where they cover the thread, as the files that changed, with their counts, above the change of the first,
     /// in one column, each line with its numbers before and after; s shows it side by side, the lines removed beside
     /// those added in their place, and Tab chooses the next file.
     #[test]
     fn the_changes_show_in_one_column_or_side_by_side_and_tab_chooses_the_next_file() {
-        let (app, _) = shown(100, 24, Ok(changed()));
+        let (app, _) = shown(COVERED, 24, Ok(changed()));
         let one_column = settled(&app);
         app.press("s");
         let side_by_side = settled(&app);
@@ -1021,7 +1013,7 @@ mod tests {
         app.press("tab");
         let last = settled(&app);
 
-        let rule = "─".repeat(100);
+        let rule = "─".repeat(usize::from(COVERED));
         let expected = [
             "Changes since the thread started, at abc1234 3 files",
             "› M crates/daemon/src/lib.rs +3 -1",
@@ -1037,8 +1029,8 @@ mod tests {
             "3 5",
             "4 6 fn run() {}",
         ];
-        assert_eq!(rows(&one_column)[..13], expected, "{one_column}");
-        assert!(one_column.contains("esc back · tab file · s side by side"), "{one_column}");
+        assert_eq!(covering(&one_column)[..13], expected, "{one_column}");
+        assert!(one_column.contains("esc close · tab file · s side by side"), "{one_column}");
         let paired = [
             "@@ -1,4 +1,5 @@",
             "1 use std::io; │ 1 use std::io;",
@@ -1048,10 +1040,10 @@ mod tests {
             "3 │ 5",
             "4 fn run() {} │ 6 fn run() {}",
         ];
-        assert_eq!(rows(&side_by_side)[5..12], paired, "{side_by_side}");
-        assert!(rows(&next).contains(&"› ? notes.txt +2 -0".to_owned()), "{next}");
-        assert!(rows(&next).contains(&"│ 1 + one".to_owned()), "{next}");
-        assert!(rows(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
+        assert_eq!(covering(&side_by_side)[5..12], paired, "{side_by_side}");
+        assert!(covering(&next).contains(&"› ? notes.txt +2 -0".to_owned()), "{next}");
+        assert!(covering(&next).contains(&"│ 1 + one".to_owned()), "{next}");
+        assert!(covering(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
     }
 
     /// Every line of a change shows as a terminal would leave it, with no escape sequence reaching the terminal and a
@@ -1065,10 +1057,10 @@ mod tests {
             files: vec![file("a.txt", Change::Modified, Some((2, 1)), hunks(&hunk))],
             cut: vec![],
         };
-        let (app, _) = shown(100, 24, Ok(diff));
+        let (app, _) = shown(COVERED, 24, Ok(diff));
         let frame = settled(&app);
 
-        let rows = rows(&frame);
+        let rows = covering(&frame);
         assert!(rows.contains(&"1 - red end".to_owned()), "{frame}");
         assert!(frame.contains("red    end"), "{frame}");
         assert!(!frame.contains('\x1b') && !frame.contains("title"), "{frame}");
@@ -1084,24 +1076,23 @@ mod tests {
     #[test]
     fn the_view_says_what_it_cannot_show_and_why() {
         let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
-        let (app, _) = shown(100, 24, Ok(nothing));
+        let (app, _) = shown(COVERED, 24, Ok(nothing));
         let unchanged = settled(&app);
-        let (app, _) = shown(100, 24, Err("Git finds no repository for the thread's folder: not a git repository"));
+        let (app, _) = shown(COVERED, 24, Err("not a git repository"));
         let refused = settled(&app);
         let mut cut = changed();
         cut.since = Since::Now("def5678".to_owned());
         cut.files[2].contents = Contents::Unread;
         cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
-        let (app, _) = shown(100, 24, Ok(cut));
+        let (app, _) = shown(COVERED, 24, Ok(cut));
         let noted = settled(&app);
 
-        assert_eq!(rows(&unchanged)[1], "Nothing has changed since the thread started.", "{unchanged}");
-        let reason = "Cannot show the changes: Git finds no repository for the thread's folder: not a git repository";
-        assert_eq!(rows(&refused)[1], reason, "{refused}");
-        assert_eq!(rows(&noted)[0], "Changes since def5678 3 files", "{noted}");
+        assert_eq!(covering(&unchanged)[1], "Nothing has changed since the thread started.", "{unchanged}");
+        assert_eq!(covering(&refused)[1], "Cannot show the changes: not a git repository", "{refused}");
+        assert_eq!(covering(&noted)[0], "Changes since def5678 3 files", "{noted}");
         for said in [
-            "This thread has no record of the commit it started at, so these are the changes since the commit",
-            "The changes are longer than the 4 MiB the daemon reads or sends, so those it did not reach show no",
+            "This thread has no record of the commit it started at, so these are the changes since",
+            "The changes are longer than the 4 MiB the daemon reads or sends, so those it did not",
             "Only the first 1000 files Git does not track are listed.",
         ] {
             assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
@@ -1115,10 +1106,10 @@ mod tests {
         let mut cut = changed();
         cut.since = Since::Now("def5678".to_owned());
         cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
-        let (app, _) = shown(60, 7, Ok(cut));
+        let (app, _) = shown(60, 9, Ok(cut));
         let short = settled(&app);
 
-        let said = rows(&short);
+        let said = covering(&short);
         for opening in ["This thread has no record", "The changes are longer", "Only the first 1000 files"] {
             assert!(said.iter().any(|row| row.starts_with(opening)), "{opening:?} is not said:\n{short}");
         }
@@ -1128,7 +1119,7 @@ mod tests {
     /// again before the first answer, is not taken, whichever comes first.
     #[test]
     fn only_the_answer_to_the_latest_request_shows() {
-        let (app, sent) = showing(100, 24, earlier());
+        let (app, sent) = showing(COVERED, 24, earlier());
         app.press("ctrl+o");
         let first = asked(&sent);
         app.press("r");
@@ -1139,7 +1130,7 @@ mod tests {
         let late = answer_to(&app, first, Err("Git cannot tell what changed"));
 
         assert!(after_older.contains("Reading the changes…"), "{after_older}");
-        assert_eq!(rows(&after_newer)[0], "Changes since the thread started, at abc1234 3 files", "{after_newer}");
+        assert_eq!(covering(&after_newer)[0], "Changes since the thread started, at abc1234 3 files", "{after_newer}");
         assert_eq!(late, after_newer);
     }
 
@@ -1147,7 +1138,7 @@ mod tests {
     /// in its row.
     #[test]
     fn the_file_chosen_stays_chosen_by_its_path_when_the_changes_are_read_again() {
-        let (app, sent) = shown(100, 24, Ok(changed()));
+        let (app, sent) = shown(COVERED, 24, Ok(changed()));
         app.press("tab");
         app.press("r");
         let mut more = changed();
@@ -1165,7 +1156,7 @@ mod tests {
     /// An answer that will not come, as the link drops, is said to be lost, and r reads again once the link is back.
     #[test]
     fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
-        let (app, sent) = showing(100, 24, earlier());
+        let (app, sent) = showing(COVERED, 24, earlier());
         app.press("ctrl+o");
         let other = settled(&app);
         app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
@@ -1200,7 +1191,7 @@ mod tests {
             )],
             cut: vec![],
         };
-        let (app, _) = shown(100, 24, Ok(diff));
+        let (app, _) = shown(COVERED, 24, Ok(diff));
         let first = settled(&app);
         app.press("down");
         let down = settled(&app);
@@ -1211,14 +1202,14 @@ mod tests {
         app.press("home");
         let home = settled(&app);
 
-        let line = |frame: &str, at: usize| rows(frame)[at].clone();
+        let line = |frame: &str, at: usize| covering(frame)[at].clone();
         assert_eq!(line(&first, 4), "1 + line 1", "{first}");
         assert_eq!(line(&down, 3), "1 + line 1", "{down}");
-        // A page is the 19 rows the change has, of the terminal's 24, the keys taking two.
-        assert_eq!(line(&page, 3), "20 + line 20", "{page}");
+        // A page is the 17 rows the change has, of the 22 under the thread's bar and session row, the keys taking two.
+        assert_eq!(line(&page, 3), "18 + line 18", "{page}");
         assert_eq!(
-            (line(&end, 3).as_str(), line(&end, 21).as_str()),
-            ("4982 + line 4982", "5000 + line 5000"),
+            (line(&end, 3).as_str(), line(&end, 19).as_str()),
+            ("4984 + line 4984", "5000 + line 5000"),
             "{end}"
         );
         assert_eq!(home, first);
@@ -1248,7 +1239,7 @@ mod tests {
         Diff { since: Since::Started("abc1234".to_owned()), files, cut: vec![] }
     }
 
-    /// Measures, rather than checks, how long the changes take to show at 100 by 40: from ctrl+o to the first screen of
+    /// Measures, rather than checks, how long the changes take to show at [`COVERED`] by 40: from ctrl+o to the first screen of
     /// [`five_thousand_lines`], across 50 files and in one, decoded from the line the daemon sends as the link decodes
     /// it, and each key after that scrolls, chooses a file, or shows the change another way. `bin/measure` runs it, in
     /// release.
@@ -1262,7 +1253,7 @@ mod tests {
 
     fn measure_changes(files: usize) {
         use std::time::{Duration, Instant};
-        let (app, sent) = showing(100, 40, earlier());
+        let (app, sent) = showing(COVERED, 40, earlier());
         let diff = five_thousand_lines(files);
         let line = lithium_protocol::encode(&DaemonMessage::Diff { thread: THREAD, request: 0, diff });
         let line = String::from_utf8(line).unwrap();

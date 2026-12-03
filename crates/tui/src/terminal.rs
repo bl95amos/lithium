@@ -1,4 +1,4 @@
-//! A thread's terminal, which ctrl+] shows in the thread's place: a bar, and under it the terminal that runs on the
+//! A thread's terminal, which ctrl+] opens beside the thread: a bar, and under it the terminal that runs on the
 //! daemon's machine, in the thread's folder, drawn as the daemon sends it by an emulator of the interface's own.
 //!
 //! The daemon runs the terminal, so it goes on while the interface shows the thread, or is closed, until the user
@@ -35,6 +35,9 @@ pub struct BarKeys {
     pub close: Option<String>,
 }
 
+/// That the terminal shown has taken the keyboard, as a click on it gives it.
+pub struct TerminalFocused;
+
 /// What the terminal shown hands its programs, for the screen to send the daemon: what is typed, or a `reply` to
 /// what they asked of the terminal.
 pub struct Typed {
@@ -63,7 +66,7 @@ const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 const CLOSE_ASKED: &str = "Close terminal? This stops what runs in it.";
 const CLOSE_KEYS: [(&str, &str); 2] = [("ctrl+y close", "ctrl+y"), ("any other key keeps it", "escape")];
 
-/// The page that shows a thread's terminal in the thread's place, hidden until it does.
+/// The page that shows a thread's terminal beside the thread, hidden until it does.
 pub struct TerminalPage {
     pub view: View,
     bar: View,
@@ -316,8 +319,6 @@ impl TerminalPage {
                     }
                 };
                 emulator.write(&screen.0);
-                // Focusing what has focus already changes nothing, and tells the programs nothing.
-                emulator.focus();
                 if let Stage::Opening(held) = std::mem::replace(&mut shown.stage, Stage::Running) {
                     for typing in held.typed {
                         let bytes = match typing {
@@ -360,6 +361,20 @@ impl TerminalPage {
         }
     }
 
+    /// Gives the terminal shown the keyboard, if it has one to take it: one the daemon has sent, that still runs.
+    /// Focusing what has focus already changes nothing, and tells the programs nothing.
+    pub fn focus(&self) {
+        if let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) {
+            emulator.focus();
+        }
+    }
+
+    /// Whether the terminal shown has the keyboard.
+    pub fn has_focus(&self) -> bool {
+        let emulator = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref());
+        emulator.is_some_and(TerminalView::is_focused)
+    }
+
     /// Gives the terminal shown the colors of the theme now in force as its own defaults, as it took those in force
     /// as it was made, for what runs in it to draw in and ask for.
     pub fn retheme(&self, app: &App) {
@@ -374,8 +389,9 @@ impl TerminalPage {
     /// Draws the bar, for the thread in `folder`, as the user knows it, which stands at `state`, or for the link to
     /// the daemon, which is `down` as it says, if it is, naming `keys` for the way back to the thread and, while there
     /// is a terminal to close and a daemon to ask, for closing it; or the question whether to close it, while that
-    /// asks; and what is said in the terminal's place.
-    pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys) {
+    /// asks; and what is said in the terminal's place. The bar is `lit` while its pane has the keys, as the row chosen
+    /// is, and is a panel's otherwise.
+    pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
         let Some(shown) = &self.shown else { return };
         let closing = shown.closing.is_some();
@@ -394,8 +410,8 @@ impl TerminalPage {
             let back = match (asking, plain) {
                 (true, true) => "answer in thread",
                 (true, false) => "answer",
-                (false, true) => "back to thread",
-                (false, false) => "thread",
+                (false, true) => "hide terminal",
+                (false, false) => "hide",
             };
             let back = keys.back.as_ref().map(|key| (format!("{key} {back}"), Some(key)));
             let close =
@@ -422,9 +438,10 @@ impl TerminalPage {
             keys.extend(key.filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
             at += part.len() + " · ".len();
         }
-        let (background, foreground) = match asking || closing {
-            true => (theme.warning, crate::theme::painted(&theme).background),
-            false => (theme.highlight_bg, theme.highlight_fg),
+        let (background, foreground) = match (asking || closing, lit) {
+            (true, _) => (theme.warning, crate::theme::painted(&theme).background),
+            (false, true) => (theme.highlight_bg, theme.highlight_fg),
+            (false, false) => (theme.surface, theme.muted),
         };
         // The bar's margins, and a gap before the status.
         let status = cut_end(app, &said, width.saturating_sub(2));
@@ -468,8 +485,14 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
     // focus is not what it was last told, and is a report, and all else it hands on as input is typing.
     let told = Rc::new(Cell::new(false));
     emulator.on_focus({
-        let told = told.clone();
-        move |_, focused| told.set(focused)
+        let (told, proxy) = (told.clone(), proxy.clone());
+        move |_, focused| {
+            told.set(focused);
+            if focused {
+                // Fails only once the app has ended, when nothing has the keys.
+                let _ = proxy.send(TerminalFocused);
+            }
+        }
     });
     let (proxy, seen) = (proxy.clone(), emulator.downgrade());
     emulator.on_data(move |_, bytes, source| {
@@ -528,12 +551,18 @@ mod tests {
     /// The shell's screen as a fresh terminal draws it: a command run, and its prompt.
     const LISTED: &[u8] = b"$ ls\r\nnotes.txt  src\r\n$ ";
 
-    /// A screen `width` by `height` showing the thread, with its terminal shown as the daemon sent it, of
-    /// `width` by `height` less the bar, and what it handed the daemon since.
-    fn opened(width: u16, height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        let (app, sent) = showing(width, height, earlier());
+    /// The terminal's room on a screen [`COVERED`] by `height`, where it covers the thread: all of the screen but the
+    /// thread's bar and session row over it, and its own bar.
+    fn room(height: u16) -> TerminalSize {
+        TerminalSize { cols: COVERED, rows: height - crate::page::OVER_COMPANION - 1 }
+    }
+
+    /// A screen [`COVERED`] by `height` showing the thread, with its terminal shown as the daemon sent it, at its
+    /// [`room`], and what it handed the daemon since.
+    fn opened(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = showing(COVERED, height, earlier());
         app.press("ctrl+]");
-        let size = TerminalSize { cols: width, rows: height - 1 };
+        let size = room(height);
         terminal(&app, 1, screen(size, LISTED));
         settled(&app);
         sent.borrow_mut().clear();
@@ -557,7 +586,7 @@ mod tests {
     /// terminal replies to what its programs ask goes as a reply.
     #[test]
     fn every_key_but_ctrl_close_bracket_goes_to_the_terminal_and_its_replies_go_as_replies() {
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         app.type_text("ls");
         for key in ["enter", "ctrl+c", "esc", "ctrl+t", "ctrl+o", "tab"] {
@@ -577,21 +606,48 @@ mod tests {
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
     }
 
+    /// What is typed goes to the pane that has the keys and nowhere else: with the terminal beside the thread, F6
+    /// gives the thread's pane the keys, and nothing typed there reaches the shell, until shift+F6 gives them back.
+    #[test]
+    fn what_is_typed_goes_only_to_the_pane_that_has_the_keys() {
+        let (app, sent) = showing(200, 30, earlier());
+        app.press("ctrl+]");
+        let asked = sent.borrow().iter().find_map(|message| match message {
+            ClientMessage::OpenTerminal { size, .. } => Some(*size),
+            _ => None,
+        });
+        terminal(&app, 1, screen(asked.expect("the terminal was asked for"), LISTED));
+        settled(&app);
+
+        app.type_text("ls");
+        app.press("f6");
+        app.type_text("Half typed");
+        let in_thread = settled(&app);
+        let typed_before = typed(&sent);
+        app.press("shift+f6");
+        app.type_text("x");
+        settled(&app);
+
+        assert_eq!(typed_before, [(b"l".to_vec(), false), (b"s".to_vec(), false)]);
+        assert!(in_thread.contains("┃  Half typed"), "{in_thread}");
+        assert_eq!(typed(&sent)[2..], [(b"x".to_vec(), false)]);
+    }
+
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
     /// gives it, which is the room of whoever typed into it last.
     #[test]
     fn a_resized_interface_asks_for_its_room_and_draws_the_terminal_at_the_size_given() {
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         app.resize(60, 20);
         settled(&app);
-        terminal(&app, 1, TerminalEvent::Resized { size: TerminalSize { cols: 60, rows: 19 } });
+        terminal(&app, 1, TerminalEvent::Resized { size: TerminalSize { cols: 60, rows: 17 } });
         output(&app, b"\r\n0123456789012345678901234567890123456789012345678901234567890123456789");
         let resized = settled(&app);
 
         assert_eq!(
             *sent.borrow(),
-            [ClientMessage::ResizeTerminal { thread: THREAD, size: TerminalSize { cols: 60, rows: 19 } }]
+            [ClientMessage::ResizeTerminal { thread: THREAD, size: TerminalSize { cols: 60, rows: 17 } }]
         );
         assert!(
             rows(&resized).iter().any(|row| row == "012345678901234567890123456789012345678901234567890123456789"),
@@ -621,7 +677,7 @@ mod tests {
     /// daemon has said that the thread shown is the one it holds.
     #[test]
     fn a_terminal_shown_as_the_link_comes_back_is_followed_again_once_its_thread_is_known_to_be_the_same() {
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         app.proxy().send(dropped()).unwrap();
         let down = settled(&app);
@@ -631,10 +687,10 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         settled(&app);
 
-        assert!(rows(&down)[0].contains("reconnecting"), "{down}");
-        assert_eq!(rows(&down)[1..], ["$ ls", "notes.txt src", "$"]);
+        assert!(covering(&down)[0].contains("reconnecting"), "{down}");
+        assert_eq!(covering(&down)[1..], ["$ ls", "notes.txt src", "$"]);
         assert_eq!(before, []);
-        let size = TerminalSize { cols: 100, rows: 29 };
+        let size = room(30);
         assert_eq!(opens(&sent), [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 }]);
     }
 
@@ -643,7 +699,7 @@ mod tests {
     /// only the user starts a new shell, with ctrl+] to the thread and back.
     #[test]
     fn a_terminal_that_ended_while_the_link_was_down_keeps_what_it_drew_and_only_the_user_starts_another() {
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         back_with(&app, DaemonMessage::Opened { thread: earlier() });
         terminal(&app, 2, ENDED);
@@ -652,15 +708,15 @@ mod tests {
         for key in ["enter", "tab", "shift+tab"] {
             app.press(key);
         }
-        app.click(2, 2);
+        app.click(2, 2 + crate::page::OVER_COMPANION);
         let after = settled(&app);
         let typed_after = typed(&sent);
         app.press("ctrl+]");
         app.press("ctrl+]");
 
-        let size = TerminalSize { cols: 100, rows: 29 };
-        assert!(rows(&ended)[0].contains("ended while disconnected"), "{ended}");
-        assert_eq!(rows(&ended)[1..], ["$ ls", "notes.txt src", "$"]);
+        let size = room(30);
+        assert!(covering(&ended)[0].contains("ended while disconnected"), "{ended}");
+        assert_eq!(covering(&ended)[1..], ["$ ls", "notes.txt src", "$"]);
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
         assert_eq!(
@@ -687,14 +743,14 @@ mod tests {
             ),
             (DaemonMessage::Opened { thread: other.clone() }, "what it holds as thread 1 is another conversation"),
         ] {
-            let (app, sent) = opened(100, 30);
+            let (app, sent) = opened(30);
 
             back_with(&app, answer);
             let gone = settled(&app);
 
             assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
             let said = format!("The daemon no longer has this thread: {why}");
-            assert!(rows(&gone)[1].starts_with(&said), "{gone}");
+            assert!(rows(&gone)[1..].join(" ").starts_with(&said), "{gone}");
             assert_eq!(opens(&sent), []);
         }
     }
@@ -707,7 +763,7 @@ mod tests {
         let gone = || DaemonMessage::Gone { thread: THREAD };
         let ended = || DaemonMessage::Terminal { thread: THREAD, following: 1, event: ENDED };
         for told in [[gone(), ended()], [ended(), gone()]] {
-            let (app, sent) = opened(100, 30);
+            let (app, sent) = opened(30);
 
             for message in told {
                 app.proxy().send(message).unwrap();
@@ -725,7 +781,7 @@ mod tests {
     /// asked by then; ctrl+c among them, which then quits nothing.
     #[test]
     fn keys_pressed_while_the_terminal_opens_reach_it_in_order_once_it_has() {
-        let (app, sent) = showing(100, 30, earlier());
+        let (app, sent) = showing(COVERED, 30, earlier());
 
         app.press("ctrl+]");
         app.type_text("ls");
@@ -734,13 +790,13 @@ mod tests {
         }
         let opening = settled(&app);
         let before = typed(&sent);
-        let size = TerminalSize { cols: 100, rows: 29 };
+        let size = room(30);
         // The shell's line editor asked for the cursor keys of an application.
         terminal(&app, 1, screen(size, b"\x1b[?1h$ "));
         settled(&app);
         settled(&app);
 
-        assert_eq!(rows(&opening)[1], "Opening the terminal…");
+        assert_eq!(covering(&opening)[1], "Opening the terminal…");
         assert_eq!(before, []);
         assert!(!app.is_quitting(), "ctrl+c while the terminal opened quit");
         let keys: Vec<(Vec<u8>, bool)> =
@@ -764,14 +820,14 @@ mod tests {
             (link_drops, "No terminal: the link to the daemon dropped before it opened"),
         ];
         for (fails, said) in cases {
-            let (app, sent) = showing(100, 30, earlier());
+            let (app, sent) = showing(COVERED, 30, earlier());
 
             app.press("ctrl+]");
             app.type_text("ls");
             fails(&app);
             let frame = settled(&app);
 
-            assert_eq!(rows(&frame)[1], said, "{frame}");
+            assert_eq!(covering(&frame)[1], said, "{frame}");
             assert_eq!(typed(&sent), []);
             assert_eq!(opens(&sent).len(), 1, "{:?}", sent.borrow());
         }
@@ -781,8 +837,8 @@ mod tests {
     /// so its programs hear of none; and the report of focus gained as it opened went as a reply, not as typing.
     #[test]
     fn taking_the_terminal_as_it_stands_changes_no_focus_and_a_focus_report_goes_as_a_reply() {
-        let (app, sent) = showing(100, 30, earlier());
-        let size = TerminalSize { cols: 100, rows: 29 };
+        let (app, sent) = showing(COVERED, 30, earlier());
+        let size = room(30);
         // A program that asked to hear of focus, as Vim, Neovim, and tmux do.
         let focusing = || screen(size, b"\x1b[?1004h$ ");
 
@@ -804,7 +860,7 @@ mod tests {
     /// they have turned it on.
     #[test]
     fn a_paste_goes_to_the_terminal_bracketed_only_once_its_programs_asked() {
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         app.paste("one two");
         output(&app, b"\x1b[?2004h");
@@ -819,14 +875,14 @@ mod tests {
     /// has, as its programs asked by then, here between the marks of a bracketed paste.
     #[test]
     fn pastes_made_while_the_terminal_opens_reach_it_with_the_keys_in_order() {
-        let (app, sent) = showing(100, 30, earlier());
+        let (app, sent) = showing(COVERED, 30, earlier());
 
         app.press("ctrl+]");
         app.type_text("a");
         app.paste("one two");
         app.press("enter");
         settled(&app);
-        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, b"\x1b[?2004h$ "));
+        terminal(&app, 1, screen(room(30), b"\x1b[?2004h$ "));
         settled(&app);
         settled(&app);
 
@@ -839,9 +895,9 @@ mod tests {
     /// it says it has focus; only that report goes as a reply.
     #[test]
     fn a_click_that_gives_the_view_focus_is_typing_and_only_the_focus_report_a_reply() {
-        let (app, sent) = showing(100, 30, earlier());
+        let (app, sent) = showing(COVERED, 30, earlier());
         app.press("ctrl+]");
-        let size = TerminalSize { cols: 100, rows: 29 };
+        let size = room(30);
         terminal(&app, 1, screen(size, b"\x1b[?1000h\x1b[?1006h\x1b[?1004h$ "));
         settled(&app);
         // What the emulator hands on reaches the screen a step after it is handed on.
@@ -850,7 +906,7 @@ mod tests {
         settled(&app);
         sent.borrow_mut().clear();
 
-        app.click(2, 2);
+        app.click(2, 2 + crate::page::OVER_COMPANION);
         settled(&app);
         settled(&app);
 
@@ -865,7 +921,7 @@ mod tests {
     #[test]
     fn a_terminal_is_closed_only_once_the_user_confirms_it() {
         rebind(r#"[{"key": "f5", "command": "terminal.close"}]"#);
-        let (app, sent) = opened(100, 30);
+        let (app, sent) = opened(30);
 
         app.press("f5");
         app.press("ctrl+y");
