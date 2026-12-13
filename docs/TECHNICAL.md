@@ -100,6 +100,8 @@ In Settings, open **Source control & issues** to connect Linear with a personal 
 
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
+Agents can inspect both directions of an issue link with `list_issue_relations`. Use `set_issue_relation` to add or remove a link. For example, when A must finish before B, use A as `key`, B as `otherKey` and `blocks` as the relation. Both teams must be selected for the Lithium project. Remove an existing link explicitly before changing its kind or direction.
+
 Each paired machine stores the key privately and calls Linear directly, even while another machine is offline. New members receive it over the encrypted group connection. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
 
 If machines already had different keys before upgrading, reconnect with the key you want the group to use and choose teams again.
