@@ -3,9 +3,9 @@
 //! one before the change is told, so none is kept or made until a listener runs again. Where members found this
 //! machine is theirs to write, and nothing here takes it away.
 //!
-//! `reachable.json` is the one place this machine's kind is kept, and it is read before the first listener opens. What
-//! this machine's entry of the group says of its kind and of where it listens is written from what is in force here
-//! each time the roster is written, and is never read back.
+//! `reachable.json` decides this machine's kind before the first listener opens. This machine publishes its kind and
+//! listening addresses to the group. Only a service without a saved kind consults its previous listening addresses
+//! to distinguish an existing listener from a machine that never chose to listen.
 
 use super::files::Own;
 use super::roster::Roster;
@@ -94,12 +94,22 @@ impl Listeners {
     }
 }
 
+impl Own {
+    // Only an explicit choice can enable a listener on an older installation that had none.
+    fn choosing(mut self, kind: MachineKind) -> Self {
+        self.kind = kind;
+        if kind != MachineKind::Controller && self.by.is_none() && tailscale::installed() {
+            self.by = Some(ReachableBy::Tailscale);
+        }
+        self
+    }
+}
+
 pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
-    let mut own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default();
-    own.kind = kind;
+    let own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default().choosing(kind);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -109,12 +119,14 @@ pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
 }
 
 fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
-    // A machine could join a group before it was ever asked for its kind.
     if let Some(own) = files::read_reachable(directory)? {
         return Ok(Some(own));
     }
+    // Before kinds, a service could already be listening. Membership alone does not mean it was.
+    let Some(key) = files::read_key(directory)? else { return Ok(None) };
     let roster = files::read_group(directory)?;
-    Ok(roster.members().next().map(|_| Own::default()))
+    let listened = roster.of(&key.public()).is_some_and(|kept| !kept.entry.listens.at.is_empty());
+    Ok(listened.then(Own::default))
 }
 
 pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
@@ -247,7 +259,7 @@ impl Machines {
     /// is nowhere to listen, though a machine made no controller with nowhere to listen is one all the same.
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
         let kept = match change {
-            Change::Kind(kind) => Own { kind, ..listeners.kept },
+            Change::Kind(kind) => listeners.kept.choosing(kind),
             Change::By(by) => Own { by: Some(by), ..listeners.kept },
         };
         let standing = listeners.standing(kept, false);

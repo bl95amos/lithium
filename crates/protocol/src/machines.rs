@@ -158,7 +158,7 @@ pub enum MachinesAnswer {
     Refused {
         reason: String,
     },
-    /// The other machine did not answer, which may change. `reason` is in words for the user.
+    /// A retry may succeed, including while a member learns of a first pairing. `reason` is in words for the user.
     Unreachable {
         reason: String,
     },
@@ -250,7 +250,7 @@ pub struct TailnetDevice {
     /// IPv4 only.
     pub addresses: Vec<IpAddr>,
     pub online: bool,
-    /// The member the group dials at one of `addresses`.
+    /// The paired machine recognized on this device, including a controller with no listener.
     pub member: Option<String>,
 }
 

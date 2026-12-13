@@ -1,8 +1,8 @@
-//! Each entry has four parts, each with writers of its own, so that no writer takes away what another wrote: its
+//! Each entry has five parts, each with writers of its own, so that no writer takes away what another wrote: its
 //! membership, written by a pairing and a removal; where members found it, written by a pairing that learns where it
-//! is; and where it listens and its kind, each written by the machine alone. Each part carries a [`stamp`], and
-//! [`Roster::merge`] takes each part where it is the greater, so that members that heard the same entries in any order
-//! hold the same roster.
+//! is; and where it listens and its kind, each written by the machine alone; and the Tailscale device observed
+//! when members connect. Each part carries a [`stamp`]. [`Roster::merge`] takes each part where it is the greater,
+//! so that members that heard the same entries in any order hold the same roster.
 
 use super::noise::PublicKey;
 use super::since_epoch;
@@ -27,6 +27,15 @@ pub(super) struct Entry {
     pub listens: Addresses,
     #[serde(default)]
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<TailnetId>,
+}
+
+/// For discovery only. A device can be renamed or change addresses independently of the link.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct TailnetId {
+    stamp: u64,
+    id: String,
 }
 
 /// Of stamp 0 until first written.
@@ -67,6 +76,10 @@ impl Addresses {
 }
 
 impl Entry {
+    pub fn device_id(&self) -> Option<&str> {
+        self.device.as_ref().map(|device| device.id.as_str())
+    }
+
     /// Where members found it comes first.
     pub fn found_or_listening(&self) -> Vec<SocketAddr> {
         let particular = self.listens.at.iter().filter(|address| !address.ip().is_unspecified());
@@ -94,6 +107,11 @@ impl Entry {
         self.found.take(theirs.found);
         self.listens.take(theirs.listens);
         self.kind.take(theirs.kind);
+        if self.removed {
+            self.device = None;
+        } else if theirs.device > self.device {
+            self.device = theirs.device;
+        }
     }
 }
 
@@ -222,7 +240,8 @@ impl Roster {
             Some(at) => at,
             None => {
                 let (found, listens, kind) = (Addresses::default(), Addresses::default(), Kind::default());
-                let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens, kind };
+                let entry =
+                    Entry { key, name: String::new(), joining: 0, removed: false, found, listens, kind, device: None };
                 self.members.push(StoredMember { entry, here: None });
                 self.members.len() - 1
             }
@@ -255,8 +274,25 @@ impl Roster {
         Ok(name)
     }
 
+    pub fn needs_device(&self, key: &PublicKey) -> bool {
+        self.of(key).is_some_and(|kept| kept.here.is_some() && kept.entry.device.is_none())
+    }
+
+    /// A lookup may complete after removal. It must never recreate a member.
+    pub fn identify(&mut self, key: PublicKey, id: &str) {
+        if let Some(kept) = self.of(&key)
+            && !kept.entry.removed
+            && kept.entry.device_id() != Some(id)
+        {
+            let previous = kept.entry.device.as_ref().map_or(0, |device| device.stamp);
+            self.entry_mut(key).device = Some(TailnetId { stamp: stamp(previous), id: id.to_owned() });
+        }
+    }
+
     pub fn remove(&mut self, key: PublicKey) {
-        self.entry_mut(key).removed = true;
+        let entry = self.entry_mut(key);
+        entry.removed = true;
+        entry.device = None;
         self.set_local(key, None);
     }
 
@@ -311,7 +347,7 @@ impl Roster {
     pub fn keep_before(&mut self, key: PublicKey, addresses: Vec<SocketAddr>, local: Local) {
         let name = self.named_after(&local.name);
         let (found, listens, kind) = (Addresses { at: addresses, stamp: 1 }, Addresses::default(), Kind::default());
-        let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens, kind };
+        let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens, kind, device: None };
         self.members.push(StoredMember { entry, here: Some(Local { name, ..local }) });
     }
 }
