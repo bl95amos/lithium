@@ -1,5 +1,5 @@
 //! Signed with the user's personal API key as it is, since `Bearer` is for OAuth tokens. Each call blocks until Linear
-//! answers, so it is made off the runtime's threads. Nothing Linear says reaches the daemon's log.
+//! answers or a minute passes, so it is made off the runtime's threads. Nothing Linear says reaches the daemon's log.
 
 use serde_json::{Value, json};
 
