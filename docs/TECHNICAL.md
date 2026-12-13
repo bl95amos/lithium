@@ -431,6 +431,8 @@ It fetches the native library if it is missing, checks formatting, runs Clippy w
 
 On Linux it then holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
+Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, which reads mise's own files in the home directory, so the check fails once the Agent SDK is installed. Run it as `mise exec node -- bin/check`, which puts node's own folder first on `PATH`.
+
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
 The same check runs on every pull request and every push to `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
