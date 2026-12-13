@@ -98,9 +98,9 @@ impl Entry {
 }
 
 /// Seconds since the Unix epoch, or one above `held` where that is greater, so that what a daemon writes stands over
-/// all it has heard of.
+/// all it has heard of. A `held` of the largest stamp is met, not passed.
 fn stamp(held: u64) -> u64 {
-    since_epoch(SystemTime::now()).max(held + 1)
+    since_epoch(SystemTime::now()).max(held.saturating_add(1))
 }
 
 /// Held by this daemon alone, never sent to another member.
@@ -376,5 +376,10 @@ mod tests {
             assert_eq!(before, [[2, 3].into(), [1, 3].into(), [1, 2].into()]);
             assert_eq!([members(&on_a), members(&on_b), members(&on_c)], [[3, 4].into(), [].into(), [1, 4].into()]);
         }
+    }
+
+    #[test]
+    fn a_stamp_after_the_largest_one_held_is_that_one() {
+        assert_eq!(stamp(u64::MAX), u64::MAX);
     }
 }
