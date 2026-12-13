@@ -1,0 +1,45 @@
+name: Release for Linux on ARM64
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, as v1.2.3
+        required: true
+
+permissions: {}
+
+jobs:
+  package:
+    name: bin/package
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    env:
+      RUST_VERSION: 1.99.1
+      NODE_VERSION: 26
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - run: bin/package
+
+      - name: Upload the archive to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload --clobber "$TAG" target/dist/lithium-*-linux-arm64.tar.gz target/dist/lithium-*-linux-arm64.tar.gz.sha256

@@ -26,7 +26,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 
 ## Installing
 
-Releases are built for Linux on x86-64 and for macOS on Apple silicon. Lithium uses these from your `PATH` without installing any of them:
+Releases are built for Linux on x86-64, for Linux on ARM64, and for macOS on Apple silicon. Lithium uses these from your `PATH` without installing any of them:
 
 - `node`, `git`, and `gh`.
 - The agents you mean to use, each signed in: `claude`, `codex`, and `agy`.

@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon.
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the archive that [Building](#building) describes, for Linux on x86-64, for Linux on ARM64, and for macOS on Apple silicon.
 
 Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
@@ -433,7 +433,7 @@ On Linux it then holds a conversation with the test agent through both programs 
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` and `.github/workflows/release-linux-arm64.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
 
 ### Measuring
 
@@ -456,7 +456,7 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 ### Releasing
 
-A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the two archives `bin/package` builds and the `.sha256` file of each. One is made on a Linux machine and one on a Mac, since each is built on the system it is for.
+A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the three archives `bin/package` builds and the `.sha256` file of each. One is made on a Linux machine, one on a Mac, and one by GitHub Actions on Linux on ARM64, since each is built on the system it is for.
 
 Versions are numbered `0.<minor>.<patch>`. The minor number rises when the protocol's version does, which is when an interface and a daemon of the two versions cannot speak to each other. The patch number rises otherwise.
 
@@ -464,6 +464,8 @@ Versions are numbered `0.<minor>.<patch>`. The minor number rises when the proto
 2. On Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz target/dist/lithium-<version>-linux-x64.tar.gz.sha256`, which makes the tag.
 3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz target/dist/lithium-<version>-macos-arm64.tar.gz.sha256`.
 
-The install script and mise both take the newest release, so between the second step and the third a Mac finds no archive for itself in it.
+Publishing the release starts `.github/workflows/release-linux-arm64.yml`, which runs `bin/package` at the tag on an ARM64 runner and uploads `lithium-<version>-linux-arm64.tar.gz` and its `.sha256` to the release. Run it by hand with the tag to build the archive again for a release that lacks it.
+
+The install script and mise both take the newest release, so between the second step and the third a Mac finds no archive for itself in it, nor an ARM64 Linux machine until that workflow ends.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges, not at the next release.
