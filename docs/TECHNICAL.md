@@ -19,7 +19,7 @@ The [README's steps](../README.md#installing) install Lithium from this reposito
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
-The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. For manual startup with either method, run `lithiumd` in a separate terminal.
+With either installation method, run `lithium` in a terminal. If the local daemon has no state directory or service yet and is not running, choose **Start now and at login** to [install the service](#running-as-a-service). **Start manually** initializes the state directory and exits. Start `lithiumd` in a separate terminal and run `lithium` again. Esc exits without making a choice.
 
 ### What each machine needs
 
@@ -33,7 +33,9 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-On a new machine, all providers start off. Press `Alt+,`, open **Providers**, select a provider under the machine that will run it, and press `Enter`. You can do this from any connected interface, including for a worker. Press `Alt+M` in a new thread to choose an enabled provider and model.
+On a new machine, all providers start off. The first time you open `lithium` in an empty, unpaired workspace, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then open a project, start a conversation without a project or connect another machine. A controller needs no local provider. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+
+In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.png)
 
@@ -63,7 +65,7 @@ Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carrie
 
 It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
 
-On first install, press Enter to start the daemon now and at login or type `n` to start it manually. The prompt reads from the terminal even when the script comes from a pipe. Without a terminal or an answer, startup stays manual. For an unattended install, end the command with `| sh -s -- --service` to enable the service, including Linux user lingering, or `| sh -s -- --no-service` to skip it. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
+The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` for manual startup. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -137,9 +139,17 @@ By default the agent starts beside it. With "Wait for it to finish before the ag
 
 A worktree an agent asks for, for a task it delegates or a thread it launches, runs the command only where that agent works in full access and not in plan mode. A scheduled task's worktree follows the task's own permissions the same way. A daemon stopped while the command runs ends it. When the daemon starts again, it runs the command again only where the agent was still waiting for it.
 
+### GitHub pull requests
+
+To change where an open pull request will merge, pass the target branch name as `base` to `pull_request_update`. For example, `{"repository":"owner/repo","number":7,"base":"dev"}` moves PR #7 to `dev`. Name the repository receiving the contribution, even when the source branch is in a fork. Omit `base` to keep the current target.
+
+Use `pull_request_read` with `"include":["diff"]` to confirm `baseBranch` and review the diff against the new base before merging.
+
 ### Linear
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
+
+Use `comment_on_issue` to post a new comment. To edit one, call `read_issue` and pass the same issue key or URL, the comment’s `id` as `commentId` and the full replacement Markdown as `body` to `update_issue_comment`. The issue must belong to a team selected for the project. Linear decides whether the connected account can edit the comment.
 
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
@@ -201,6 +211,12 @@ The details column shows loaded skills by default. It lists each skill once acro
 In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded skills. The choice applies to all threads on this interface. Upgrades keep saved settings, including the previous default of Hide.
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
+
+## Markdown files
+
+Markdown files open in Preview. A skill's YAML metadata stays visible above the rendered instructions. Press P or click the hint at the bottom of the pane to switch between Preview and the numbered Source view. Each view keeps its own scroll position.
+
+Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
 ## Keys
 
@@ -496,9 +512,11 @@ It fetches the native library if it is missing, checks formatting, runs Clippy w
 
 On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
+Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, which reads mise's own files in the home directory, so the check fails once the Agent SDK is installed. Run it as `mise exec node -- bin/check`, which puts node's own folder first on `PATH`.
+
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
 
 ### Measuring
 
@@ -523,15 +541,15 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 Keep `main` as the default branch. Start ordinary work from `dev` and target `dev` in pull requests. [Check](../.github/workflows/check.yml) runs on pull requests and pushes to both branches.
 
-- **Dev.** After Check passes on a push to `dev`, [Release](../.github/workflows/release.yml) builds that commit and publishes a prerelease. To retry the latest checked tip, use **Actions > Release > Run workflow** on `main`. Commits that have already shipped are skipped. The workflow runs from `main` so the release environment stays restricted to that branch.
+- **Dev.** At 6 AM and 6 PM Pacific time, [Release](../.github/workflows/release.yml) selects the latest push to `dev` that passed Check. A newer push still in testing can ship on the next run. For an early release, use **Actions > Release > Run workflow** on `main`. This builds the current tip of `dev` only if it passed Check. Both paths skip commits that have already shipped. An early release leaves the schedule unchanged.
 - **Stable.** Promote tested work with a pull request from `dev` into `main`. Check that its head is the commit you tested. Use a merge commit between these permanent branches so the next release includes only new work. After Check passes on the push to `main`, Release publishes the stable build as Latest. Its notes start at the previous stable tag, even if there have been several prereleases.
 - **Emergency fixes.** Branch from `main` under `fix/hotfix-*` and open a pull request into `main`. Merge `main` back into `dev` through a pull request with a merge commit before publishing another Dev build.
 
-The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
+Release runs from `main` so the release environment stays restricted to that branch. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the failed Release workflow to retry the same commit.
+Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun a failed Stable workflow to retry the same commit. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
@@ -550,6 +568,12 @@ After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`.
 
 #### Manual releases
 
-With automation off, set the workspace version in `Cargo.toml`, run `cargo update --workspace` and merge both files. Run `bin/package` at the merged commit on x86-64 Linux and on an Apple silicon Mac with signing and notarization configured. Create the release with `gh release create v<version> --target <commit> --generate-notes <files>`, supplying both archives and checksums. The [Linux ARM64 workflow](../.github/workflows/linux-arm64.yml) attaches the last two files after publication. Check for all six files before installing.
+To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before merging into `main`. Wait for Check to pass on the merge commit.
+
+1. Fetch tags with `git fetch origin --tags`. Run `bin/next-version "$(gh release view --json tagName --jq .tagName)" <commit> main` with the full commit SHA. If it prints no version, stop. That commit has already shipped.
+2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace` and leave the version changes uncommitted.
+3. Run `bin/package` on each machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
+4. Collect the three archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there and run both programs from each archive on its platform.
+5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all six files. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.

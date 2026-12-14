@@ -129,7 +129,7 @@ struct Code {
 
 impl Machines {
     pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
-        Self {
+        let machines = Self {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
@@ -149,7 +149,14 @@ impl Machines {
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
+        };
+        if let Err(error) = machines.rewrite(|roster| {
+            roster.repair_stamps();
+            Ok(())
+        }) {
+            eprintln!("lithiumd: cannot check the group timestamps: {error}");
         }
+        machines
     }
 
     pub(crate) fn with_threads(mut self, threads: &Arc<crate::daemon::ThreadTable>) -> Self {
@@ -390,6 +397,7 @@ impl Machines {
             self.say_own(&mut roster)?;
             let changed = roster != before;
             if changed {
+                roster.check_stamps()?;
                 files::write_group(&self.directory, &roster).map_err(said)?;
             }
             if roster.favorites != before.favorites {
