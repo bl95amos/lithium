@@ -23,6 +23,14 @@ impl Refusal {
         Self { reason: Reason::Failed, detail: detail.into() }
     }
 
+    fn timeout(query: &str) -> Self {
+        if query.trim_start().starts_with("mutation") {
+            Self::failed("The Linear request timed out. Check whether the change took effect before retrying.")
+        } else {
+            Self::failed("The Linear request timed out.")
+        }
+    }
+
     pub(crate) fn not_found() -> Self {
         let detail = "Linear has no issue by that identifier, or this account cannot see it.".to_owned();
         Self { reason: Reason::NotFound, detail }
@@ -50,10 +58,13 @@ impl Api<'_> {
             .header("authorization", self.key)
             .header("content-type", "application/json")
             .send(body.as_str());
-        let mut response = sent.map_err(|_| Refusal::failed("Linear could not be reached."))?;
+        let mut response = sent.map_err(|error| match error {
+            ureq::Error::Timeout(_) => Refusal::timeout(query),
+            _ => Refusal::failed("Linear could not be reached."),
+        })?;
         let status = response.status().as_u16();
-        let text = response.body_mut().read_to_string().ok();
-        let answer: Option<Value> = text.as_deref().and_then(|text| serde_json::from_str(text).ok());
+        let text = response.body_mut().read_to_string();
+        let answer: Option<Value> = text.as_deref().ok().and_then(|text| serde_json::from_str(text).ok());
         let errors: &[Value] = answer
             .as_ref()
             .and_then(|answer| answer.get("errors"))
@@ -65,6 +76,9 @@ impl Api<'_> {
         }
         if status == 401 || status == 403 || has_code("AUTHENTICATION_ERROR") {
             return Err(Refusal { reason: Reason::Unauthenticated, detail: "Linear rejected the API key.".to_owned() });
+        }
+        if matches!(text, Err(ureq::Error::Timeout(_))) {
+            return Err(Refusal::timeout(query));
         }
         if let Some(first) = errors.first() {
             let said = first["message"].as_str().map(str::trim).filter(|said| !said.is_empty());
