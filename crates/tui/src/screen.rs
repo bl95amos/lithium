@@ -2778,7 +2778,7 @@ impl Screen {
             }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.run(action, around);
+                    dialogs.settings.updates.run(app, action, around);
                     DialogOutcome::Took
                 });
             }
