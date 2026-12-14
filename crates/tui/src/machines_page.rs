@@ -12,12 +12,11 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machines::{
-    self, ADDRESS_FAULT, CANNOT_BE_DIALED, NOT_ASKED, answered, clock, is_pairing_link, lasting, pairing_link,
-    read_pairing_link,
+    self, ADDRESS_FAULT, NOT_ASKED, answered, clock, is_pairing_link, lasting, pairing_link, read_pairing_link,
 };
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
-use lithium_client::data::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
@@ -31,6 +30,7 @@ use std::net::{IpAddr, SocketAddr};
 #[derive(Debug, PartialEq, Eq)]
 pub enum MachinesPageChoice {
     Back,
+    Startup(bool),
     /// Sent by the page through its context, its answer awaited under the ticket it is sent with.
     Ask(Asked),
 }
@@ -39,6 +39,7 @@ pub enum MachinesPageChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
     Refresh,
+    Devices,
     Allow(String),
     Pair { name: String, address: SocketAddr, code: PairingCode },
     PairTailnet(String),
@@ -53,6 +54,7 @@ impl Asked {
     fn send(self, daemons: &Daemons) -> Ticket {
         match self {
             Asked::Refresh => daemons.refresh_machines(),
+            Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name) => daemons.make_pairing_code(name),
             Asked::Pair { name, address, code } => daemons.pair_machine(name, address, code),
             Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
@@ -75,14 +77,24 @@ impl Asked {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Destination {
+    Here,
+    /// The daemon's name for it, which no other member has there and which never changes.
+    Member(String),
+    Add,
+}
+
 /// By what it shows, so the cursor stays on it however the lists change around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
+    Open(Destination),
     Kind,
     Reachable,
+    Startup,
     Code(u64),
-    /// The daemon's name for it, which no other member has there and which never changes.
-    Member(String),
+    Switch(Switch),
+    ByCode,
     /// By its first tailnet address, which is its own where its name need not be.
     Device(IpAddr),
 }
@@ -90,7 +102,6 @@ enum Row {
 #[derive(Clone, PartialEq)]
 enum Mark {
     Row(Row),
-    Switch(Switch),
     Choice(Choosing),
 }
 
@@ -102,14 +113,10 @@ enum Choosing {
 }
 
 impl Choosing {
-    fn among(&self, pairing: Option<&Asked>) -> Vec<Self> {
+    fn among(&self) -> Vec<Self> {
         match self {
             Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
-            Choosing::Kind(machine, _) => KINDS
-                .into_iter()
-                .filter(|kind| *kind != MachineKind::Controller || !matches!(pairing, Some(Asked::Allow(_))))
-                .map(|kind| Choosing::Kind(machine.clone(), kind))
-                .collect(),
+            Choosing::Kind(machine, _) => KINDS.into_iter().map(|kind| Choosing::Kind(machine.clone(), kind)).collect(),
         }
     }
 }
@@ -121,14 +128,14 @@ enum Switch {
     Remove,
 }
 
-const SWITCHES: [Switch; 3] = [Switch::On, Switch::Kind, Switch::Remove];
+const MEMBER_ROWS: [Row; 4] =
+    [Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup, Row::Switch(Switch::Remove)];
 
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
 
 const KINDS: [MachineKind; 3] = [MachineKind::Controller, MachineKind::Worker, MachineKind::Both];
 
-/// The longest label under This machine.
-const LABEL: usize = "Listens for other machines at".len();
+const LABEL: usize = "Dialed by the group at".len();
 
 #[derive(Clone, Debug)]
 enum MachinesPrompt {
@@ -139,13 +146,14 @@ enum MachinesPrompt {
     TurnOff(Switch, Asked),
     /// Of this machine, or of a member by its name.
     Controller(Option<String>),
+    Startup(bool),
     Revoke(u64, String),
 }
 
 impl MachinesPrompt {
     /// Whether it is a question to confirm, where the others take what is typed.
     fn confirms(&self) -> bool {
-        matches!(self, Self::TurnOff(..) | Self::Controller(_) | Self::Revoke(..))
+        matches!(self, Self::TurnOff(..) | Self::Controller(_) | Self::Startup(_) | Self::Revoke(..))
     }
 }
 
@@ -155,8 +163,10 @@ struct Code {
     code: PairingCode,
 }
 
-struct Tailnet {
-    devices: Vec<TailnetDevice>,
+enum Startup {
+    Pending(Ticket, bool),
+    Known { enabled: bool, uses_linger: bool },
+    Failed(String),
 }
 
 pub struct MachinesPage {
@@ -167,21 +177,20 @@ pub struct MachinesPage {
     prompt: Text,
     keys: Text,
     pub named: KeysLine,
-    members: Option<Vec<Member>>,
-    dialed_at: Vec<SocketAddr>,
-    codes: Vec<UnusedCode>,
+    group: Option<MachinesListed>,
     /// What the daemon keeps in memory alone, its codes and the links that stand, is then not known.
     lost: bool,
     /// Seconds since the Unix epoch, as of the last draw.
     now: u64,
     /// All from the one message that carries them, so what is shown of this machine never disagrees.
     reachable: Option<Reachability>,
-    tailnet: Option<Result<Tailnet, String>>,
+    opened: Option<Destination>,
+    startup: Option<Startup>,
+    tailnet: Option<Result<Vec<TailnetDevice>, String>>,
     /// Waits apart from `waiting`, as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<Ticket>,
     cursor: Option<Row>,
     window: Window<Mark>,
-    opened: Option<(String, Switch)>,
     choosing: Option<Choosing>,
     pairing: Option<Asked>,
     refused: Option<(Choosing, String)>,
@@ -224,9 +233,7 @@ impl MachinesPage {
             keys,
             named,
             window,
-            members: None,
-            dialed_at: Vec::new(),
-            codes: Vec::new(),
+            group: None,
             lost: false,
             now: 0,
             reachable: None,
@@ -234,6 +241,7 @@ impl MachinesPage {
             listing: None,
             cursor: None,
             opened: None,
+            startup: None,
             choosing: None,
             pairing: None,
             refused: None,
@@ -252,35 +260,38 @@ impl MachinesPage {
     pub fn open(&mut self) -> Option<MachinesPageChoice> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
-        self.cursor = self.rows_in_order().into_iter().next();
+        self.startup = None;
+        self.cursor = self.group.as_ref().map(initial_row);
         self.view.visible(true);
-        self.refresh()
+        Some(MachinesPageChoice::Ask(Asked::Refresh))
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
     /// asked of the member as it shows.
-    pub fn listed(&mut self, members: Vec<Member>, dialed_at: Vec<SocketAddr>, codes: Vec<UnusedCode>) {
-        self.code.take_if(|made| !codes.iter().any(|code| code.id == made.id));
-        if let Some(Row::Device(ip)) = self.cursor
-            && let Some(member) = members.iter().find(|member| member_at(member, ip))
+    fn listed(&mut self, group: MachinesListed) {
+        self.code.take_if(|made| !group.codes.iter().any(|code| code.id == made.id));
+        let listed = |name: &str| group.members.iter().find(|member| member.name == name);
+        if let (Some((MachinesPrompt::TurnOff(..) | MachinesPrompt::Startup(_), _)), Some(Destination::Member(name))) =
+            (&self.asking, &self.opened)
         {
-            self.cursor = Some(Row::Member(member.name.clone()));
-        }
-        let listed = |name: &str| members.iter().find(|member| member.name == name);
-        if let (Some((MachinesPrompt::TurnOff(..), _)), Some((name, _))) = (&self.asking, &self.opened) {
-            let unchanged = |(now, before): (&Member, &Member)| {
-                SWITCHES.into_iter().all(|switch| is_on(now, switch) == is_on(before, switch))
-            };
+            let unchanged = |(now, before): (&Member, &Member)| now.off == before.off;
             if !listed(name).zip(self.member(name)).is_some_and(unchanged) {
                 self.asking = None;
                 let said = format!("{name} changed meanwhile, so nothing was done: ask again of what shows now.");
                 self.said = Some((said, true));
             }
         }
-        self.opened.take_if(|(name, _)| listed(name).is_none());
+        if let Some(Destination::Member(name)) = &self.opened
+            && listed(name).is_none()
+        {
+            self.back();
+        }
         self.choosing.take_if(|choosing| matches!(choosing, Choosing::Kind(Some(name), _) if listed(name).is_none()));
         self.keeping_cursor(|page| {
-            (page.members, page.dialed_at, page.codes, page.lost) = (Some(members), dialed_at, codes, false);
+            if page.group.is_none() {
+                page.cursor = Some(initial_row(&group));
+            }
+            (page.group, page.lost) = (Some(group), false);
         });
         (self.listed_since_asked, self.settling) = (true, false);
     }
@@ -289,7 +300,7 @@ impl MachinesPage {
         let ticket = asked.clone().send(cx.daemons());
         cx.hear(ticket);
         match asked {
-            Asked::Refresh => self.listing = Some(ticket),
+            Asked::Refresh | Asked::Devices => self.listing = Some(ticket),
             asked => self.waiting = Some((ticket, asked)),
         }
     }
@@ -300,6 +311,8 @@ impl MachinesPage {
     }
 
     pub fn daemon_lost(&mut self) {
+        self.code = None;
+        self.startup = None;
         self.pairing = None;
         (self.reachable, self.choosing, self.refused) = (None, None, None);
         self.keeping_cursor(|page| page.lost = true);
@@ -319,15 +332,13 @@ impl MachinesPage {
         }
     }
 
-    fn refresh(&mut self) -> Option<MachinesPageChoice> {
-        self.listing.is_none().then_some(MachinesPageChoice::Ask(Asked::Refresh))
-    }
-
     fn answered(&mut self, app: &App, ticket: Ticket, response: Response, cx: &mut dyn Context) {
         let answer = answered(response);
         if self.listing.take_if(|waits_on| *waits_on == ticket).is_some() {
             let listed = match answer {
-                Ok(MachinesResponse::Tailnet(devices)) => Ok(Tailnet { devices }),
+                Ok(MachinesResponse::Tailnet(devices)) => {
+                    Ok(devices.into_iter().filter(|device| device.member.is_none()).collect())
+                }
                 Err(reason) => Err(reason),
                 Ok(_) => Err(NOT_ASKED.to_owned()),
             };
@@ -380,6 +391,10 @@ impl MachinesPage {
             }
             return;
         }
+        if answer.is_ok() && matches!(asked, Asked::Pair { .. } | Asked::PairTailnet(_)) {
+            self.back();
+            self.cursor = Some(Row::Open(Destination::Add));
+        }
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
         let doing = match &asked {
             Asked::Allow(_) => "make a code",
@@ -394,9 +409,12 @@ impl MachinesPage {
             (_, Err(reason)) => Some(failed(doing, &reason)),
             (Asked::Allow(_), Ok(MachinesResponse::Code { id, code, .. })) => {
                 self.code = Some(Code { id, code });
+                self.opened = Some(Destination::Here);
+                self.cursor = Some(Row::Code(id));
                 None
             }
             (Asked::Switch { name, on }, Ok(MachinesResponse::Switched { told, not_told })) => {
+                self.startup = None;
                 self.settling = !self.listed_since_asked;
                 Some((machines::switched(&name, on, told, not_told), false))
             }
@@ -414,22 +432,24 @@ impl MachinesPage {
 
     /// `now` is seconds since the Unix epoch.
     fn at(&mut self, now: u64) {
-        self.keeping_cursor(|page| page.now = now);
-        let good = |id: u64| self.unused().any(|code| code.id == id);
-        let (shown, asked) = (
-            self.code.as_ref().is_some_and(|made| self.codes.iter().any(|code| code.id == made.id) && !good(made.id)),
-            matches!(&self.asking, Some((MachinesPrompt::Revoke(id, _), _)) if !good(*id)),
-        );
-        if shown {
-            self.code = None;
+        // A code can arrive before its listing. Keep the cursor on it until the listing catches up.
+        if self.unused().any(|code| code.expires <= now) {
+            self.keeping_cursor(|page| page.now = now);
+        } else {
+            self.now = now;
         }
-        if asked {
+        if let Some(group) = &self.group {
+            self.code.take_if(|made| group.codes.iter().any(|code| code.id == made.id && code.expires <= now));
+        }
+        if let Some((MachinesPrompt::Revoke(id, _), _)) = &self.asking
+            && !self.unused().any(|code| code.id == *id)
+        {
             self.asking = None;
         }
     }
 
     fn unused(&self) -> impl Iterator<Item = &UnusedCode> {
-        self.codes.iter().filter(|code| !self.lost && code.expires > self.now)
+        self.group.iter().flat_map(|group| &group.codes).filter(|code| !self.lost && code.expires > self.now)
     }
 
     fn busy(&self) -> bool {
@@ -450,40 +470,61 @@ impl MachinesPage {
         if self.choosing.is_some() {
             return self.choice_key(key);
         }
-        if self.opened.is_some() {
-            return self.view_key(key);
-        }
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
-            () if key.matches("escape") => return Some(MachinesPageChoice::Back),
+            () if key.matches("escape") => return self.back(),
             () if key.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if key.kind == KeyEventKind::Repeat => {}
-            () if key.matches("r") => return self.refresh(),
+            () if key.matches("r") => {
+                if !matches!(self.startup, Some(Startup::Pending(..))) {
+                    self.startup = None;
+                }
+                return Some(MachinesPageChoice::Ask(Asked::Refresh));
+            }
             () if self.busy() => {}
-            () if key.matches("p") => self.asking = Some((MachinesPrompt::Address, String::new())),
-            () if key.matches("a") => self.asking = Some((MachinesPrompt::Allowed, String::new())),
+            () if key.matches("p") || key.matches("a") => {
+                if matches!(self.opened, Some(Destination::Member(_))) {
+                    self.back();
+                }
+                let prompt = if key.matches("p") { MachinesPrompt::Address } else { MachinesPrompt::Allowed };
+                self.asking = Some((prompt, String::new()));
+            }
             () if key.matches("enter") => match self.cursor.clone() {
                 Some(Row::Kind) if let Some(reachable) = &self.reachable => {
                     (self.choosing, self.refused) = (Some(Choosing::Kind(None, reachable.kind)), None);
                 }
-                Some(Row::Reachable) => match &self.reachable {
-                    Some(Reachability { kind: MachineKind::Controller, .. }) => {
-                        let said = "A controller listens nowhere, so no machine reaches it: Kind, above, changes that.";
-                        self.said = Some((said.to_owned(), false));
-                    }
-                    Some(reachable) => {
-                        let on = reachable.by.unwrap_or(ReachableBy::Tailscale);
-                        (self.choosing, self.refused) = (Some(Choosing::Reach(on)), None);
-                    }
-                    None => {}
-                },
+                Some(Row::Reachable) if let Some(reachable) = &self.reachable => {
+                    let on = reachable.by.unwrap_or(ReachableBy::Tailscale);
+                    (self.choosing, self.refused) = (Some(Choosing::Reach(on)), None);
+                }
                 Some(Row::Code(id)) => {
                     let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
                     self.asking = name.map(|name| (MachinesPrompt::Revoke(id, name), String::new()));
                 }
-                Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
+                Some(Row::Startup) => match self.startup {
+                    Some(Startup::Known { enabled, uses_linger }) => {
+                        if (enabled && self.shown_member().is_some()) || (!enabled && uses_linger) {
+                            self.asking = Some((MachinesPrompt::Startup(!enabled), String::new()));
+                        } else {
+                            return Some(MachinesPageChoice::Startup(!enabled));
+                        }
+                    }
+                    Some(Startup::Failed(_)) => self.startup = None,
+                    _ => {}
+                },
+                Some(Row::Switch(switch)) => return self.turn(switch),
+                Some(Row::Open(destination)) => {
+                    self.opened = Some(destination);
+                    if self.opened == Some(Destination::Add) {
+                        self.tailnet = None;
+                        self.cursor = None;
+                        return Some(MachinesPageChoice::Ask(Asked::Devices));
+                    }
+                    self.cursor = self.rows_in_order().into_iter().next();
+                }
+                Some(Row::ByCode) => self.asking = Some((MachinesPrompt::Address, String::new())),
                 Some(Row::Device(address)) => {
                     let device = address.to_string();
                     return self.pair(Asked::PairTailnet(device));
@@ -496,41 +537,20 @@ impl MachinesPage {
     }
 
     fn marked(&self) -> Option<Mark> {
-        match (&self.opened, &self.choosing, &self.cursor) {
-            (_, Some(on), _) => Some(Mark::Choice(on.clone())),
-            (Some((_, switch)), None, _) => Some(Mark::Switch(*switch)),
-            (None, None, cursor) => cursor.clone().map(Mark::Row),
-        }
+        self.choosing.clone().map(Mark::Choice).or_else(|| self.cursor.clone().map(Mark::Row))
     }
 
-    fn view_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
-        let (named, on) = self.opened.clone()?;
-        let at = SWITCHES.iter().position(|switch| *switch == on).unwrap_or(0);
-        let moved = |to: usize| SWITCHES[to.min(SWITCHES.len() - 1)];
-        match () {
-            () if key.matches("escape") => {
-                self.opened = None;
-                self.cursor = Some(Row::Member(named));
-            }
-            () if key.matches("up") => self.opened = Some((named, moved(at.saturating_sub(1)))),
-            () if key.matches("down") => self.opened = Some((named, moved(at + 1))),
-            () if key.kind == KeyEventKind::Repeat => {}
-            () if key.matches("r") => return self.refresh(),
-            () if self.busy() => {}
-            () if key.matches("p") || key.matches("a") => {
-                (self.opened, self.cursor) = (None, Some(Row::Member(named)));
-                let asking = if key.matches("p") { MachinesPrompt::Address } else { MachinesPrompt::Allowed };
-                self.asking = Some((asking, String::new()));
-            }
-            () if key.matches("enter") => return self.turn(on),
-            () => {}
-        }
+    fn back(&mut self) -> Option<MachinesPageChoice> {
+        let Some(destination) = self.opened.take() else { return Some(MachinesPageChoice::Back) };
+        self.startup = None;
+        self.asking = None;
+        self.cursor = Some(Row::Open(destination));
         None
     }
 
     fn choice_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let on = self.choosing.clone()?;
-        let among = on.among(self.pairing.as_ref());
+        let among = on.among();
         let at = among.iter().position(|each| *each == on).unwrap_or(0);
         match () {
             () if key.matches("escape") => (self.choosing, self.refused, self.pairing) = (None, None, None),
@@ -555,8 +575,6 @@ impl MachinesPage {
         }
     }
 
-    /// Making a machine a controller is confirmed where it ends a link: of a member always, and of this machine where
-    /// its group has another.
     fn choose(&mut self, on: Choosing) -> Option<MachinesPageChoice> {
         self.reachable.as_ref()?;
         if self.chosen_now(&on).as_ref() == Some(&on) {
@@ -565,7 +583,7 @@ impl MachinesPage {
         match on {
             Choosing::Reach(by) => Some(self.ask(Asked::SetReachability(by))),
             Choosing::Kind(machine, MachineKind::Controller)
-                if machine.is_some() || self.members.as_ref().is_some_and(|members| !members.is_empty()) =>
+                if machine.is_some() || self.group.as_ref().is_some_and(|group| !group.members.is_empty()) =>
             {
                 self.asking = Some((MachinesPrompt::Controller(machine), String::new()));
                 None
@@ -599,20 +617,22 @@ impl MachinesPage {
     /// asked it.
     fn typed(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (asking, typed) = self.asking.as_mut()?;
-        let confirmed = match asking {
-            MachinesPrompt::TurnOff(_, off) => Some(off.clone()),
-            MachinesPrompt::Controller(machine) => {
-                Some(Asked::SetKind { machine: machine.clone(), kind: MachineKind::Controller })
-            }
-            MachinesPrompt::Revoke(id, _) => Some(Asked::Revoke(*id)),
-            _ => None,
-        };
-        if let Some(confirmed) = confirmed {
+        if asking.confirms() {
             if key.kind == KeyEventKind::Repeat {
                 return None;
             }
-            self.asking = None;
-            return key.matches("ctrl+y").then(|| self.ask(confirmed));
+            if !key.matches("ctrl+y") {
+                self.asking = None;
+                return None;
+            }
+            let confirmed = match self.asking.take()?.0 {
+                MachinesPrompt::Startup(on) => return Some(MachinesPageChoice::Startup(on)),
+                MachinesPrompt::TurnOff(_, off) => off,
+                MachinesPrompt::Controller(machine) => Asked::SetKind { machine, kind: MachineKind::Controller },
+                MachinesPrompt::Revoke(id, _) => Asked::Revoke(id),
+                _ => unreachable!("only a confirmation"),
+            };
+            return Some(self.ask(confirmed));
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
@@ -638,7 +658,10 @@ impl MachinesPage {
                     MachinesPrompt::Allowed => {
                         return self.pair(Asked::Allow(typed.to_owned()));
                     }
-                    MachinesPrompt::TurnOff(..) | MachinesPrompt::Controller(_) | MachinesPrompt::Revoke(..) => {
+                    MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::Controller(_)
+                    | MachinesPrompt::Startup(_)
+                    | MachinesPrompt::Revoke(..) => {
                         unreachable!("a question is confirmed before")
                     }
                 };
@@ -663,11 +686,6 @@ impl MachinesPage {
 
     fn pair(&mut self, asked: Asked) -> Option<MachinesPageChoice> {
         let here = self.reachable.as_ref()?;
-        if matches!(asked, Asked::Allow(_)) && here.kind == MachineKind::Controller {
-            self.said =
-                Some(("Make the code on the other machine. A controller must initiate pairing.".to_owned(), true));
-            return None;
-        }
         if !here.needs_kind {
             return Some(self.ask(asked));
         }
@@ -683,35 +701,36 @@ impl MachinesPage {
     }
 
     fn member(&self, name: &str) -> Option<&Member> {
-        self.members.as_ref()?.iter().find(|member| member.name == name)
+        self.group.as_ref()?.members.iter().find(|member| member.name == name)
     }
 
     fn shown_member(&self) -> Option<&Member> {
-        self.opened.as_ref().and_then(|(name, _)| self.member(name))
+        let Destination::Member(name) = self.opened.as_ref()? else { return None };
+        self.member(name)
     }
 
     fn rows_in_order(&self) -> Vec<Row> {
-        let Some(members) = &self.members else { return Vec::new() };
-        let codes = self.unused().map(|code| Row::Code(code.id));
-        let (reached, in_only): (Vec<&Member>, Vec<&Member>) =
-            members.iter().partition(|member| member.can_be_dialed());
-        let members = reached.into_iter().chain(in_only).map(|member| Row::Member(member.name.clone()));
-        let devices = self.outside().filter_map(|device| device.addresses.first().copied().map(Row::Device));
-        [Row::Kind, Row::Reachable].into_iter().chain(codes).chain(members).chain(devices).collect()
-    }
-
-    /// A member that listens nowhere the group knows of and that the daemon did not name is listed as a device too, as
-    /// nothing tells which device it is.
-    fn outside(&self) -> impl Iterator<Item = &TailnetDevice> {
-        let members = self.members.as_deref().unwrap_or_default();
-        let devices = self.tailnet.as_ref().and_then(|listed| listed.as_ref().ok());
-        let devices = devices.map_or(&[][..], |tailnet| &tailnet.devices);
-        let of_member = |device: &TailnetDevice| {
-            members.iter().any(|member| {
-                device.member.as_ref() == Some(&member.name) || device.addresses.iter().any(|ip| member_at(member, *ip))
-            })
-        };
-        devices.iter().filter(move |device| !of_member(device))
+        let Some(group) = &self.group else { return Vec::new() };
+        match &self.opened {
+            None => {
+                let members = group.members.iter().map(|member| Destination::Member(member.name.clone()));
+                [Destination::Here].into_iter().chain(members).chain([Destination::Add]).map(Row::Open).collect()
+            }
+            Some(Destination::Here) => {
+                let codes = self.unused().map(|code| Row::Code(code.id));
+                [Row::Kind, Row::Reachable, Row::Startup].into_iter().chain(codes).collect()
+            }
+            Some(Destination::Member(_)) => MEMBER_ROWS.to_vec(),
+            Some(Destination::Add) => {
+                let Some(available) = &self.tailnet else { return Vec::new() };
+                let devices = available
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|device| device.addresses.first().copied().map(Row::Device));
+                devices.chain([Row::ByCode]).collect()
+            }
+        }
     }
 
     fn keys_now(&self) -> Vec<Hint> {
@@ -722,6 +741,10 @@ impl MachinesPage {
                     Switch::On | Switch::Kind => "switch off",
                 };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
+            }
+            Some((MachinesPrompt::Startup(on), _)) => {
+                let action = if *on { "enable startup" } else { "disable startup" };
+                return vec![Hint::own("ctrl+y", action), Hint::own("any other key", "cancel")];
             }
             Some((MachinesPrompt::Controller(_), _)) => {
                 return vec![Hint::own("ctrl+y", "make it a controller"), Hint::own("any other key", "keeps it")];
@@ -748,31 +771,28 @@ impl MachinesPage {
             keys.extend(MOVE_KEYS.iter().cloned());
             return keys;
         }
-        if !self.busy() && self.members.is_some() {
-            match (&self.opened, self.shown_member()) {
-                (Some((_, switch)), Some(member)) => {
-                    let does = match switch {
-                        Switch::Remove => Some("remove"),
-                        Switch::Kind => member.can_be_dialed().then_some("choose"),
-                        Switch::On if is_on(member, *switch) => Some("switch off"),
-                        Switch::On => Some("switch on"),
-                    };
-                    keys.extend(does.map(|does| Hint::own("enter", does)));
+        if !self.busy() && self.group.is_some() {
+            let action = match &self.cursor {
+                Some(Row::Switch(Switch::Remove)) => Some("remove"),
+                Some(Row::Switch(Switch::Kind)) => {
+                    self.shown_member().is_some_and(Member::can_be_dialed).then_some("choose")
                 }
-                _ => match &self.cursor {
-                    Some(Row::Kind) if self.reachable.is_some() => keys.push(Hint::own("enter", "choose")),
-                    Some(Row::Reachable)
-                        if self.reachable.as_ref().is_some_and(|said| said.kind != MachineKind::Controller) =>
-                    {
-                        keys.push(Hint::own("enter", "choose"));
-                    }
-                    Some(Row::Kind | Row::Reachable) => {}
-                    Some(Row::Code(_)) => keys.push(Hint::own("enter", "revoke")),
-                    Some(Row::Member(_)) => keys.push(Hint::own("enter", "open")),
-                    Some(Row::Device(_)) => keys.push(Hint::own("enter", "add")),
-                    None => {}
+                Some(Row::Switch(Switch::On)) => {
+                    Some(if self.shown_member().is_some_and(|member| member.off) { "switch on" } else { "switch off" })
+                }
+                Some(Row::Kind) => self.reachable.as_ref().map(|_| "choose"),
+                Some(Row::Reachable) => self.reachable.as_ref().map(|_| "choose"),
+                Some(Row::Startup) => match self.startup {
+                    Some(Startup::Known { enabled, .. }) => Some(if enabled { "turn off" } else { "turn on" }),
+                    Some(Startup::Failed(_)) => Some("retry"),
+                    _ => None,
                 },
-            }
+                Some(Row::Code(_)) => Some("revoke"),
+                Some(Row::Open(_)) => Some("open"),
+                Some(Row::Device(_) | Row::ByCode) => Some("pair"),
+                None => None,
+            };
+            keys.extend(action.map(|action| Hint::own("enter", action)));
             keys.extend(PAGE_KEYS.iter().cloned());
         }
         keys.extend(MOVE_KEYS.iter().cloned());
@@ -786,18 +806,23 @@ impl MachinesPage {
             MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
             MachinesPrompt::Name(address, _) => format!("Name to know {address} by: "),
             MachinesPrompt::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
-            MachinesPrompt::Controller(None) => {
-                return Some(
-                    "Make this machine a controller? Its daemon stops listening, and the other machines of its group \
-                     lose their links to it and can no longer dial it."
-                        .to_owned(),
-                );
+            MachinesPrompt::Startup(on) => {
+                let name =
+                    self.shown_member().map_or_else(|| "this machine".into(), |member| one_line(app, &member.name));
+                return Some(if *on {
+                    format!(
+                        "Start Lithium at login on {name}? Linux user lingering lets all services for this account keep running after logout."
+                    )
+                } else {
+                    format!(
+                        "Turn off startup at login on {name}? After reboot you may need to start lithiumd on {name} before you can reconnect."
+                    )
+                });
             }
-            MachinesPrompt::Controller(Some(name)) => {
-                let name = one_line(app, name);
+            MachinesPrompt::Controller(machine) => {
+                let name = machine.as_ref().map_or_else(|| "this machine".into(), |name| one_line(app, name));
                 return Some(format!(
-                    "Make {name} a controller? Its daemon stops listening, every link to it ends, and its kind is \
-                     changed from then on only on {name} itself."
+                    "Make {name} a controller? Its projects become inactive and queued turns wait until it can run work again. Active turns can finish."
                 ));
             }
             MachinesPrompt::Revoke(id, name) => {
@@ -861,19 +886,21 @@ impl MachinesPage {
             false => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
-        let mut lines = Lines { app, theme, inside, drawn: Vec::new(), rows: Vec::new() };
-        match (&self.members, self.shown_member(), &self.choosing) {
+        let mut lines = Lines { app, theme, inside, drawn: Vec::new(), kept: None, rows: Vec::new() };
+        match (&self.group, &self.choosing, &self.opened) {
             (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
-            (Some(_), _, Some(on)) => self.choice_lines(&mut lines, on),
-            (Some(_), Some(member), None) => self.view_lines(&mut lines, member, &down),
-            (Some(members), None, None) => self.list_lines(&mut lines, members, &down),
+            (_, Some(on), _) => self.choice_lines(&mut lines, on),
+            (Some(group), None, Some(Destination::Here)) => self.local_lines(&mut lines, group),
+            (Some(group), None, Some(Destination::Add)) => self.device_lines(&mut lines, group.members.is_empty()),
+            (Some(group), None, _) => match self.shown_member() {
+                Some(member) => self.view_lines(&mut lines, member, &down),
+                None => self.list_lines(&mut lines, group),
+            },
         }
         self.rows.clear();
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + asked.len() + noticed.len());
-        let kept: Vec<usize> = (0..lines.drawn.len()).filter(|at| lines.drawn[*at].0).collect();
-        let kept = kept.first().zip(kept.last()).map(|(first, last)| *first..last + 1);
-        let shown = self.window.show(lines.drawn.len(), room, self.marked().zip(kept));
-        for (_, line) in &lines.drawn[shown] {
+        let shown = self.window.show(lines.drawn.len(), room, self.marked().zip(lines.kept));
+        for line in &lines.drawn[shown] {
             self.rows.add(line);
         }
         for (mark, row) in lines.rows {
@@ -881,19 +908,91 @@ impl MachinesPage {
         }
     }
 
-    fn list_lines(&self, lines: &mut Lines, members: &[Member], down: &impl Fn(&str) -> Option<Disconnected>) {
+    fn local_availability(&self, theme: Theme, group: &MachinesListed) -> Option<Part> {
+        if group.members.is_empty() {
+            return None;
+        }
+        let connected = group.members.iter().any(|member| member.connected);
+        Some(self.availability(theme, if connected { Availability::Online } else { Availability::Offline }))
+    }
+
+    fn list_lines(&self, lines: &mut Lines, group: &MachinesListed) {
+        let app = lines.app;
+        let local_kind = self.reachable.as_ref().map(|here| match (here.needs_kind, group.members.is_empty()) {
+            (true, true) => "Local only",
+            (true, false) => "Choose a kind",
+            (false, _) => kind_title(here.kind),
+        });
+        let kinds = group.members.iter().map(|member| kind_title(member.kind));
+        let widest = kinds.chain(local_kind).map(str::len).max().unwrap_or_default();
+        let room = lines.inside.saturating_sub(4);
+        let minimum = if group.local_name.is_some() { LOCAL_SUFFIX.len() + 2 } else { machines::THIS_MACHINE.len() };
+        let show_status = !group.members.is_empty() && room >= minimum + 3 + "Unknown".len();
+        let room = if show_status { room - 3 - "Unknown".len() } else { room };
+        let show_kind = room >= minimum + 3 + widest;
+        let room = if show_kind { room - 3 - widest } else { room };
+        let here = local_label(app, group, room);
+        let width = group
+            .members
+            .iter()
+            .map(|member| columns(app, &one_line(app, &member.name)))
+            .fold(columns(app, &here), usize::max)
+            .min(room);
+        let theme = lines.theme;
+        let mut machine = |destination, name: &str, kind: Option<&str>, status: Option<Part>| {
+            let row = Row::Open(destination);
+            let chosen = self.cursor.as_ref() == Some(&row);
+            let mut parts = vec![(pad(app, &cut_end(app, name, width), width), None)];
+            if let Some(kind) = kind.filter(|_| show_kind) {
+                parts.push((kind.to_owned(), Some(theme.muted)));
+            }
+            lines.add(Some(chosen), &parts, status.filter(|_| show_status));
+            lines.on(Mark::Row(row));
+        };
+        machine(Destination::Here, &here, local_kind, self.local_availability(theme, group));
+        for member in &group.members {
+            machine(
+                Destination::Member(member.name.clone()),
+                &one_line(app, &member.name),
+                Some(kind_title(member.kind)),
+                Some(self.availability(theme, member.availability())),
+            );
+        }
+        lines.text("");
+        let action = if group.members.is_empty() { "Join a group" } else { "+ Add machine" };
+        let row = Row::Open(Destination::Add);
+        lines.add(Some(self.cursor.as_ref() == Some(&row)), &[(action.to_owned(), None)], None);
+        lines.on(Mark::Row(row));
+    }
+
+    fn local_lines(&self, lines: &mut Lines, group: &MachinesListed) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
-        lines.text("This machine");
+        let members = &group.members;
+        let status = self.local_availability(lines.theme, group);
+        let name = local_label(app, group, lines.inside.saturating_sub(3 + "Unknown".len()));
+        lines.add(None, &[(name, None)], status);
+        if self.lost {
+            lines.said("Waiting for this machine's daemon.", 0);
+        } else {
+            let links: Vec<_> =
+                members.iter().filter(|member| member.connected).map(|member| one_line(app, &member.name)).collect();
+            if !links.is_empty() {
+                lines.said(&format!("Connected to {}", links.join(", ")), 0);
+            }
+        }
+        lines.text("");
         let untold = || ("not yet told by the daemon".to_owned(), muted);
         let chosen = Some(self.cursor == Some(Row::Kind));
         let label = pad(app, "Kind", LABEL);
         match &self.reachable {
             Some(Reachability { needs_kind: true, .. }) => {
-                lines.add(
-                    chosen,
-                    &[(label, None), ("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)],
-                    None,
-                );
+                let mut parts = vec![(label, None)];
+                if members.is_empty() {
+                    parts.extend([("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)]);
+                } else {
+                    parts.push(("Choose a kind".to_owned(), None));
+                }
+                lines.add(chosen, &parts, None);
                 lines.on(Mark::Row(Row::Kind));
             }
             Some(Reachability { kind, .. }) => {
@@ -907,91 +1006,50 @@ impl MachinesPage {
         let chosen = Some(self.cursor == Some(Row::Reachable));
         let label = pad(app, "Can be reached by", LABEL);
         match &self.reachable {
-            Some(Reachability { kind, by, listening, .. }) => {
-                let room = lines.inside.saturating_sub(4 + LABEL + 3);
-                let value = match (kind, by) {
-                    (MachineKind::Controller, _) => ("No machine, as a controller".to_owned(), muted),
-                    (MachineKind::Worker | MachineKind::Both, None) => {
-                        ("No machine yet: nowhere to listen".to_owned(), muted)
-                    }
-                    (MachineKind::Worker | MachineKind::Both, Some(by)) => match reachable_by(*by) {
+            Some(Reachability { by, listening, needs_kind, .. }) => {
+                let room = lines.inside.saturating_sub(LABEL + 7);
+                let value = match by {
+                    None => ("No one yet".to_owned(), muted),
+                    Some(by) => match reachable_by(*by) {
                         full if columns(app, full) <= room => (full.to_owned(), None),
                         _ => (reachable_by_shortly(*by).to_owned(), None),
                     },
                 };
                 lines.add(chosen, &[(label, None), value], None);
                 lines.on(Mark::Row(Row::Reachable));
-                let listens = addresses_or(listening, "nowhere");
-                lines.add(None, &[("    Listens for other machines at".to_owned(), muted), (listens, None)], None);
+                if listening.is_empty() && (!*needs_kind || !members.is_empty()) {
+                    let reason = if by.is_none() {
+                        "Other machines cannot manage this one yet. Choose how it can be reached and check Tailscale or the listening address."
+                    } else {
+                        "No listener is active. Check Tailscale or the listening address in the daemon log."
+                    };
+                    lines.said_in(reason, 4, lines.theme.warning);
+                }
+                if !listening.is_empty() {
+                    let label = format!("    {}", pad(app, "Listening at", LABEL));
+                    lines.add(None, &[(label, muted), (addresses_or(listening, ""), None)], None);
+                }
             }
             None => lines.add(chosen, &[(label, None), untold()], None),
         }
-        if !members.is_empty() {
-            let dialed = addresses_or(&self.dialed_at, "nowhere it knows of");
+        if !group.dialed_at.is_empty() && self.reachable.as_ref().is_some_and(|here| here.listening != group.dialed_at)
+        {
+            let dialed = addresses_or(&group.dialed_at, "");
             let label = format!("    {}", pad(app, "Dialed by the group at", LABEL));
             lines.add(None, &[(label, muted), (dialed, None)], None);
         }
-        for code in self.unused() {
-            let chosen = Some(self.cursor == Some(Row::Code(code.id)));
-            let label = pad(app, &format!("Code {} for {}", code.id, one_line(app, &code.name)), LABEL);
-            let left = format!("not yet used, expires in {}", lasting(code.expires - self.now));
-            lines.add(chosen, &[(label, None), (left, muted)], None);
-            lines.on(Mark::Row(Row::Code(code.id)));
-        }
-        lines.text("");
-        lines.text("Connected devices");
-        let (reached, in_only): (Vec<&Member>, Vec<&Member>) =
-            members.iter().partition(|member| member.can_be_dialed());
-        let kinds = members.iter().map(|member| columns(app, kind_title(member.kind))).max().unwrap_or(0);
-        let named: Vec<[String; 2]> =
-            reached.iter().map(|member| [one_line(app, &member.name), addresses_or(&member.addresses, "")]).collect();
-        let widths = [0, 1].map(|column| named.iter().map(|cells| columns(app, &cells[column])).max().unwrap_or(0));
-        for (member, [name, addresses]) in reached.iter().zip(named) {
-            let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
-            let disconnected = down(&member.name);
-            let (word, color) = stands(lines.theme, member, disconnected.as_ref());
-            let why = disconnected.map(|disconnected| format!(": {}", shown_reason(app, &disconnected.reason)));
-            let parts = [
-                (pad(app, &name, widths[0]), None),
-                (pad(app, kind_title(member.kind), kinds), muted),
-                (pad(app, &addresses, widths[1]), muted),
-                (word + &why.unwrap_or_default(), color),
-            ];
-            lines.add(Some(chosen), &parts, None);
-            lines.on(Mark::Row(Row::Member(member.name.clone())));
-        }
-        if reached.is_empty() {
-            lines.said("None yet: enter on a device below connects it, and p pairs with one by code.", 4);
-        }
-        if !in_only.is_empty() {
-            lines.text("");
-            let note = format!("{CANNOT_BE_DIALED}, so nothing here reaches it");
-            lines.add(None, &[("Reaches in only".to_owned(), None), (note, muted)], None);
-            let width = in_only.iter().map(|member| columns(app, &one_line(app, &member.name))).max().unwrap_or(0);
-            for member in in_only {
-                let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
-                let parts = [
-                    (pad(app, &one_line(app, &member.name), width), None),
-                    (pad(app, kind_title(member.kind), kinds), muted),
-                    (self.connected(member), muted),
-                ];
-                lines.add(Some(chosen), &parts, None);
-                lines.on(Mark::Row(Row::Member(member.name.clone())));
-            }
-        }
-        let made = self.code.as_ref().and_then(|made| Some((made, self.unused().find(|code| code.id == made.id)?)));
-        if let Some((code, listed)) = made {
-            lines.text("");
+        self.startup_line(lines, LABEL);
+        for listed in self.unused() {
+            let chosen = Some(self.cursor == Some(Row::Code(listed.id)));
             let name = one_line(app, &listed.name);
-            lines.text(&format!("Code {} for {name} to pair with this machine, good once:", listed.id));
-            lines.text(&format!("    {}", code.code.written()));
+            let label = pad(app, &format!("Code {} for {name}", listed.id), LABEL);
+            let left = format!("not yet used, expires in {}", lasting(listed.expires - self.now));
+            lines.add(chosen, &[(label, None), (left, muted)], None);
+            lines.on(Mark::Row(Row::Code(listed.id)));
+            let Some(code) = self.code.as_ref().filter(|made| made.id == listed.id) else { continue };
+            lines.continuation(&code.code.written());
             match &self.reachable {
                 None => lines.said("Not yet told by the daemon where it listens, so no pairing link shows.", 0),
-                Some(Reachability { kind: MachineKind::Controller, .. }) => lines.said(
-                    "No machine can pair with the code while this machine is a controller, which listens nowhere: \
-                     Kind, above, changes that.",
-                    0,
-                ),
                 Some(Reachability { listening, .. }) if listening.is_empty() => lines.said(
                     "This daemon listens at no address yet, so no machine can pair with the code until it does: its \
                      pairing links show here then.",
@@ -1008,21 +1066,24 @@ impl MachinesPage {
                     lines.said(&pair, 0);
                 }
             }
-            lines.said(&format!("Expires in {}", lasting(listed.expires - self.now)), 0);
         }
+    }
+
+    fn device_lines(&self, lines: &mut Lines, joining: bool) {
+        let (app, muted) = (lines.app, Some(lines.theme.muted));
+        lines.text(if joining { "Join a group" } else { "Add machine" });
+        lines.said("Pick a machine that accepts connections.", 0);
         lines.text("");
-        let again =
-            (self.listing.is_some() && self.tailnet.is_some()).then(|| ("asking Tailscale again".to_owned(), muted));
-        let heading = [("On your tailnet, not connected".to_owned(), None)].into_iter().chain(again);
-        lines.add(None, &heading.collect::<Vec<_>>(), None);
+        lines.text("Your Tailscale devices");
+        lines.said("Online means the device is on Tailscale. It may not be running Lithium.", 0);
         match &self.tailnet {
             None => lines.said("Asking Tailscale for this machine's devices.", 4),
             Some(Err(reason)) => {
                 lines.said(&format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason)), 4)
             }
-            Some(Ok(_)) => {
-                let devices: Vec<_> = self
-                    .outside()
+            Some(Ok(available)) => {
+                let devices: Vec<_> = available
+                    .iter()
                     .map(|device| {
                         let addresses = device.addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                         (device, one_line(app, &device.name), addresses)
@@ -1043,10 +1104,16 @@ impl MachinesPage {
                     }
                 }
                 if devices.is_empty() {
-                    lines.said("None: every other device signed in to Tailscale as your user is connected.", 4);
+                    lines.said("No other devices to add.", 4);
                 }
             }
         }
+        if self.tailnet.is_none() {
+            return;
+        }
+        lines.text("");
+        lines.add(Some(self.cursor == Some(Row::ByCode)), &[("Pair by code".to_owned(), None)], None);
+        lines.on(Mark::Row(Row::ByCode));
     }
 
     fn choice_lines(&self, lines: &mut Lines, on: &Choosing) {
@@ -1070,9 +1137,14 @@ impl MachinesPage {
             }
         };
         lines.add(None, &heading, None);
+        if matches!(on, Choosing::Kind(None, _))
+            && self.reachable.as_ref().is_some_and(|here| here.needs_kind && here.by.is_none())
+        {
+            lines.said("Setup enables listening on Tailscale if installed. Your other devices signed in as you can then pair without a code.", 0);
+        }
         lines.text("");
         let now = self.chosen_now(on);
-        for choice in on.among(self.pairing.as_ref()) {
+        for choice in on.among() {
             let mark = if now.as_ref() == Some(&choice) { "●" } else { "○" };
             let (title, means) = match &choice {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
@@ -1091,43 +1163,54 @@ impl MachinesPage {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         let name = one_line(app, &member.name);
         let reached = member.can_be_dialed();
-        let disconnected = down(&member.name).filter(|_| reached);
-        let stood = reached.then(|| {
-            [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected.as_ref())]
-        });
-        let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
-        lines.add(None, &heading.collect::<Vec<_>>(), None);
+        let disconnected = down(&member.name).filter(|_| reached && !member.off && !self.lost);
+        lines.add(
+            None,
+            &[(name.clone(), None), (kind_title(member.kind).to_owned(), muted)],
+            Some(self.availability(lines.theme, member.availability())),
+        );
+        if self.lost {
+            lines.said("Waiting for this machine's daemon.", 0);
+        } else if let Some(links) = machines::connections(member) {
+            lines.said(&one_line(app, &links), 0);
+        } else if member.availability() == Availability::Unknown {
+            lines.said("Some members cannot report their connections right now.", 0);
+        }
+        lines.text("");
+        if reached {
+            lines.said(&format!("Address   {}", addresses_or(&member.addresses, "")), 0);
+        }
+        if !self.lost {
+            lines.said(&self.direct_link(member), 0);
+        }
         if let Some(disconnected) = disconnected {
-            lines.said(&shown_reason(app, &disconnected.reason), 0);
+            if disconnected.untried {
+                lines.said("Trying to connect directly.", 0);
+            } else {
+                let action = if disconnected.retrying { "Retrying the" } else { "Could not open an" };
+                lines.said(&format!("{action} outgoing connection. {}", shown_reason(app, &disconnected.reason)), 0);
+            }
         }
-        lines.said(&self.connected(member), 0);
-        if !reached {
-            let why = match member.kind {
-                MachineKind::Controller => "is a controller, which listens nowhere",
-                MachineKind::Worker | MachineKind::Both => "has not said where it listens",
-            };
-            lines.said(
-                &format!(
-                    "{name} {why}, so nothing here reaches it. It links to this machine where it can, and learns of \
-                     the group as it does."
-                ),
-                0,
-            );
+        if !reached && !member.connected && !self.lost {
+            let why = "This member has no known listening address.";
+            lines.said(why, 0);
         }
-        if let Some(unreached) = self.unreached(&name) {
+        if !member.connected
+            && let Some(unreached) = self.unreached(&name)
+        {
             lines.said(&unreached, 0);
         }
         lines.text("");
-        for switch in SWITCHES {
+        for row in MEMBER_ROWS {
+            let Row::Switch(switch) = row else {
+                self.startup_line(lines, 24);
+                continue;
+            };
             let (title, value, means) = match switch {
                 Switch::On => {
                     let (value, means) = match is_on(member, switch) {
-                        true => {
-                            ("Yes", "off keeps it in the group, and links nothing here to it until it is switched on")
-                        }
-                        false => {
-                            ("No ", "in the group, but not linked from here: no threads shown, no agent works there")
-                        }
+                        true => ("Yes", "Switch off here and keep in the group"),
+                        false => ("No ", "Off here, still in the group"),
                     };
                     ("Switched on", Some(value), means)
                 }
@@ -1140,30 +1223,63 @@ impl MachinesPage {
             let mut parts = vec![(pad(app, title, 24), None)];
             parts.extend(value.map(|value| (value.to_owned(), None)));
             parts.push((means.to_owned(), muted));
-            let chosen = self.opened.as_ref().is_some_and(|(_, on)| *on == switch);
+            let chosen = self.cursor == Some(Row::Switch(switch));
             lines.add(Some(chosen), &parts, None);
-            lines.on(Mark::Switch(switch));
+            lines.on(Mark::Row(Row::Switch(switch)));
         }
     }
 
-    fn connected(&self, member: &Member) -> String {
+    fn startup_line(&self, lines: &mut Lines, width: usize) {
+        let (state, hint) = match &self.startup {
+            Some(Startup::Known { enabled: true, .. }) => ("On", ""),
+            Some(Startup::Known { enabled: false, .. }) => ("Off", "Start lithiumd manually after reboot"),
+            Some(Startup::Pending(_, true)) => ("Saving…", ""),
+            Some(Startup::Failed(_)) => ("Unavailable", ""),
+            _ if self.lost => ("Unknown", ""),
+            _ => ("Checking…", ""),
+        };
+        let label = pad(lines.app, "Start at login", width);
+        let parts = [(label, None), (state.into(), None), (hint.into(), Some(lines.theme.muted))];
+        lines.add(Some(self.cursor == Some(Row::Startup)), &parts, None);
+        lines.on(Mark::Row(Row::Startup));
+        if let Some(Startup::Failed(reason)) = &self.startup {
+            lines.said(&shown_reason(lines.app, reason), 4);
+        }
+    }
+
+    fn request_startup(&mut self, enabled: Option<bool>, cx: &mut dyn Context) {
+        let machine = match &self.opened {
+            Some(Destination::Here) => None,
+            Some(Destination::Member(name)) => Some(name.clone()),
+            _ => return,
+        };
+        let ticket = cx.daemons().startup(machine, enabled);
+        cx.hear(ticket);
+        self.startup = Some(Startup::Pending(ticket, enabled.is_some()));
+    }
+
+    fn availability(&self, theme: Theme, status: Availability) -> Part {
+        let status = if self.lost { Availability::Unknown } else { status };
+        let color = match status {
+            Availability::Online => theme.success,
+            Availability::Offline | Availability::Unknown => theme.muted,
+        };
+        (machines::availability(status).to_owned(), Some(color))
+    }
+
+    fn direct_link(&self, member: &Member) -> String {
         match (member.connected, member.last_connected) {
-            _ if self.lost => "Not yet told by the daemon whether it is connected".to_owned(),
-            (true, Some(since)) => format!("Connected for {}", lasting(self.now.saturating_sub(since))),
-            (true, None) => "Connected".to_owned(),
-            (false, Some(at)) => format!("Last connected at {}", clock(at)),
-            (false, None) => "Not connected yet".to_owned(),
+            (true, Some(since)) => format!("Direct connection for {}", lasting(self.now.saturating_sub(since))),
+            (true, None) => "Direct connection active".to_owned(),
+            (false, Some(at)) => format!("No direct connection. Last connected here at {}", clock(at)),
+            (false, None) => "No direct connection to this machine.".to_owned(),
         }
     }
 
     fn unreached(&self, name: &str) -> Option<String> {
         match &self.reachable {
-            Some(Reachability { kind: MachineKind::Controller, .. }) => Some(format!(
-                "Nothing can reach this machine while it is a controller: {name} stays in the group, and links again \
-                 once Kind, the page's first row, is Both."
-            )),
             Some(Reachability { listening, .. }) if listening.is_empty() => {
-                Some(format!("This machine listens at no address yet, so {name} cannot reach it until it does."))
+                Some(format!("This machine has no listening address for {name} to dial."))
             }
             _ => None,
         }
@@ -1174,7 +1290,8 @@ struct Lines<'a> {
     app: &'a App,
     theme: Theme,
     inside: usize,
-    drawn: Vec<(bool, View)>,
+    drawn: Vec<View>,
+    kept: Option<std::ops::Range<usize>>,
     rows: Vec<(Mark, View)>,
 }
 
@@ -1182,7 +1299,7 @@ type Part = (String, Option<Color>);
 
 impl Lines<'_> {
     fn on(&mut self, mark: Mark) {
-        if let Some((_, line)) = self.drawn.last() {
+        if let Some(line) = self.drawn.last() {
             self.rows.push((mark, line.clone()));
         }
     }
@@ -1193,6 +1310,7 @@ impl Lines<'_> {
         let mut room = self.inside;
         if let Some(chosen) = chosen {
             if chosen {
+                self.kept = Some(self.drawn.len()..self.drawn.len() + 1);
                 view.bg(self.theme.highlight_bg);
             }
             view.add(&Text::new(app, if chosen { "  › " } else { "    " }).shrink(0.0).wrap(WrapMode::None));
@@ -1217,7 +1335,18 @@ impl Lines<'_> {
         if let Some((right, color)) = right {
             view.add(&shown(format!("{}{right}", " ".repeat(room + kept - columns(app, &right))), color));
         }
-        self.drawn.push((chosen == Some(true), view));
+        self.drawn.push(view);
+    }
+
+    /// Keep the code in view with the row that revokes it, even in a short terminal.
+    fn continuation(&mut self, text: &str) {
+        if let Some(range) = &mut self.kept
+            && range.end == self.drawn.len()
+        {
+            range.end += 1;
+        }
+        let indent = self.inside.saturating_sub(columns(self.app, text)).min(4);
+        self.text(&format!("{}{text}", " ".repeat(indent)));
     }
 
     fn text(&mut self, text: &str) {
@@ -1235,14 +1364,19 @@ impl Lines<'_> {
     }
 }
 
-fn stands(theme: Theme, member: &Member, disconnected: Option<&Disconnected>) -> Part {
-    match disconnected {
-        _ if member.off => ("switched off".to_owned(), Some(theme.muted)),
-        Some(disconnected) => {
-            let word = if disconnected.retrying { "reconnecting" } else { "disconnected" };
-            (word.to_owned(), Some(theme.warning))
+fn initial_row(group: &MachinesListed) -> Row {
+    Row::Open(if group.members.is_empty() { Destination::Add } else { Destination::Here })
+}
+
+const LOCAL_SUFFIX: &str = " (this machine)";
+
+fn local_label(app: &App, group: &MachinesListed, room: usize) -> String {
+    match &group.local_name {
+        Some(name) if room >= LOCAL_SUFFIX.len() + 2 => {
+            let name = cut_end(app, &one_line(app, name), room - LOCAL_SUFFIX.len());
+            format!("{name}{LOCAL_SUFFIX}")
         }
-        None => ("connected".to_owned(), Some(theme.success)),
+        _ => machines::THIS_MACHINE.to_owned(),
     }
 }
 
@@ -1271,7 +1405,7 @@ fn kind_shortly(kind: MachineKind) -> &'static str {
 
 fn kind_means(kind: MachineKind) -> &'static str {
     match kind {
-        MachineKind::Controller => "Send work to other machines. This machine never listens for incoming connections.",
+        MachineKind::Controller => "Send work to other machines. No projects or agents run here.",
         MachineKind::Worker => "Receive delegated work from the group. Start new conversations on another machine.",
         MachineKind::Both => "Start conversations here, send work and receive work from the group.",
     }
@@ -1313,10 +1447,6 @@ fn is_on(member: &Member, switch: Switch) -> bool {
     }
 }
 
-fn member_at(member: &Member, ip: IpAddr) -> bool {
-    member.addresses.iter().any(|address| address.ip() == ip)
-}
-
 fn pad(app: &App, text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(columns(app, text))))
 }
@@ -1326,6 +1456,10 @@ impl MachinesPage {
     pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Startup(on)) => {
+                self.request_startup(Some(on), around);
+                DialogOutcome::Took
+            }
             Some(MachinesPageChoice::Ask(asked)) => {
                 self.send(asked, around);
                 DialogOutcome::Took
@@ -1338,7 +1472,17 @@ impl MachinesPage {
 /// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        if let Answer::Response(response) = answer {
+        if matches!(self.startup, Some(Startup::Pending(pending, _)) if pending == ticket) {
+            let result = match answer {
+                Answer::Response(response) => answered(response),
+                Answer::Dropped => Err("No reply. Refresh to check startup at login.".into()),
+            };
+            self.startup = Some(match result {
+                Ok(MachinesResponse::Startup { enabled, uses_linger, .. }) => Startup::Known { enabled, uses_linger },
+                Ok(_) => Startup::Failed(NOT_ASKED.into()),
+                Err(reason) => Startup::Failed(reason),
+            });
+        } else if let Answer::Response(response) = answer {
             self.answered(app, ticket, response, cx);
         }
     }
@@ -1349,11 +1493,18 @@ impl Feature for MachinesPage {
         let told = cx.daemons().group_told();
         let (listed, reached) = (told.0 != self.told.0, told.1 != self.told.1);
         self.told = told;
-        if listed && let Some(MachinesListed { members, dialed_at, codes }) = cx.daemons().machines_listed().cloned() {
-            self.listed(members, dialed_at, codes);
+        if listed && let Some(group) = cx.daemons().machines_listed().cloned() {
+            self.listed(group);
+            if self.opened == Some(Destination::Add) {
+                // Only the daemon can match devices, including members that have no listening address.
+                self.send(Asked::Devices, cx);
+            }
         }
         if reached && let Some(reachable) = cx.daemons().reachability().cloned() {
             self.reached(reachable);
+        }
+        if !self.lost && self.startup.is_none() {
+            self.request_startup(None, cx);
         }
         listed || reached
     }
@@ -1366,6 +1517,11 @@ impl Dialog for MachinesPage {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, among the machines", self.named.all())
+    }
+
+    fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
+        self.opened = None;
+        self.startup = None;
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
@@ -1382,7 +1538,6 @@ impl Dialog for MachinesPage {
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         match self.window.pointed(row).filter(|_| self.asking.is_none())? {
             Mark::Row(row) => self.cursor = Some(row),
-            Mark::Switch(switch) => self.opened = Some((self.opened.take()?.0, switch)),
             Mark::Choice(on) => self.choosing = Some(on),
         }
         Some(PointerAction::enter())
@@ -1422,43 +1577,13 @@ mod tests {
             kind: MachineKind::Both,
             off: false,
             connected: false,
+            other_links: Some(Vec::new()),
             last_connected: None,
         }
     }
 
     fn listed(members: Vec<Member>) -> GroupUpdate {
-        GroupUpdate::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }
-    }
-
-    #[test]
-    fn a_member_this_machine_cannot_reach_is_not_shown_as_connected() {
-        let (app, _) = starting(100, 40, StartPage::Home { agent: None });
-        in_settings(&app, &["Environments"]);
-        let hs420 = Member { kind: MachineKind::Controller, addresses: Vec::new(), ..member("hs420") };
-        let nas = Member { addresses: Vec::new(), ..member("nas") };
-        app.proxy().send(listed(vec![hs420, member("mac-mini"), nas])).unwrap();
-        let frame = settled(&app);
-
-        // The dialog's columns alone, since the page behind it shows to its left.
-        let heading = frame.lines().find(|line| line.trim() == "Machines").expect(&frame);
-        let left = heading.chars().take_while(|character| *character == ' ').count();
-        let dialog: Vec<String> = frame.lines().map(|line| line.chars().skip(left).collect()).collect();
-        let mut blocks = vec![Vec::new()];
-        for line in &dialog {
-            match line.trim().is_empty() {
-                true => blocks.push(Vec::new()),
-                false => blocks.last_mut().unwrap().push(line.as_str()),
-            }
-        }
-        blocks.retain(|block| !block.is_empty());
-        let at = blocks.iter().position(|block| block[0].trim() == "Connected devices").expect(&frame);
-        let shown_in = |block: &[&str]| {
-            let names = ["mac-mini", "hs420", "nas"];
-            let shows = |name: &&str| block.iter().any(|line| line.split_whitespace().any(|word| word == *name));
-            names.into_iter().filter(shows).collect::<Vec<_>>()
-        };
-        assert_eq!(shown_in(&blocks[at]), ["mac-mini"], "{frame}");
-        assert_eq!(shown_in(&blocks[at + 1]), ["hs420", "nas"], "{frame}");
+        GroupUpdate::Machines(lithium_protocol::MachinesListed { members, ..Default::default() })
     }
 
     #[test]
@@ -1473,6 +1598,8 @@ mod tests {
             listening: Vec::new(),
         };
         app.proxy().send(said(ReachableBy::Tailscale)).unwrap();
+        settled(&app);
+        app.press("enter");
         let told = settled(&app);
         app.press("down");
         app.press("enter");

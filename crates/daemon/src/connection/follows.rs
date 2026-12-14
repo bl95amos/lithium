@@ -95,7 +95,7 @@ async fn whole(daemon: &Daemon) -> (u64, Workspace, ListChanges) {
     let (agents, remembered) = (daemon.agents(), daemon.remembered());
     let workspace = Workspace {
         favorites: daemon.machines.favorites(),
-        agents: agents.names(),
+        agents: agents.offered(),
         choosing: agents.choosing(),
         accounts: daemon.accounts().listed(agents),
         projects,
@@ -123,7 +123,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
         ListChange::ProjectGone(project) => WorkspaceUpdate::ProjectUnlisted { project },
         ListChange::Remembered(agent, remembered) => WorkspaceUpdate::Remembered { agent, remembered },
         ListChange::Accounts => WorkspaceUpdate::Accounts {
-            agents: daemon.agents().names(),
+            agents: daemon.agents().offered(),
             choosing: daemon.agents().choosing(),
             accounts: daemon.accounts().listed(daemon.agents()),
         },
@@ -164,8 +164,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
             match machines {
                 Err(_) => return Streamed::End(Ended::Failed(stopping())),
                 // A roster that cannot be read is not sent; the next change sends it.
-                Ok(true) => match self.daemon.machines.told() {
-                    Ok(told) => return Streamed::Item(told),
+                Ok(true) => match self.daemon.machines.list() {
+                    Ok(list) => return Streamed::Item(GroupUpdate::Machines(list)),
                     Err(_) => continue,
                 },
                 Ok(false) => {

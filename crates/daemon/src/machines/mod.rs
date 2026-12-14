@@ -6,7 +6,9 @@ mod files;
 mod kind;
 mod link;
 mod noise;
+mod presence;
 mod reachable;
+mod release;
 mod roster;
 mod tailnet;
 #[cfg(test)]
@@ -20,11 +22,11 @@ pub(crate) use reachable::{Standing, install_kind, stored_reachability};
 use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
-use lithium_protocol::Favorites;
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
-    REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member,
+    PAIRING, PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
+use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
 use std::io;
@@ -52,6 +54,9 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 pub(crate) struct Machines {
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
+    // Keep the launch link before an upgrade moves it away from the running binary.
+    launcher: Result<PathBuf, String>,
+    updates: release::Updates,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -65,10 +70,8 @@ pub(crate) struct Machines {
     held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
     /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
-    /// Kept nowhere else.
-    seen: Mutex<Vec<link::LinkCount>>,
-    /// Told when the roster changes, a code is made, used, or revoked, or a member's first link comes to stand or its
-    /// last ends.
+    seen: Mutex<presence::Links>,
+    /// Told when the roster, codes or live links change.
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
@@ -129,6 +132,8 @@ impl Machines {
         Self {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
+            launcher: crate::service::launcher(),
+            updates: release::Updates::default(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
@@ -140,31 +145,24 @@ impl Machines {
             going_off: Mutex::default(),
             seen: Mutex::default(),
             changed: watch::channel(()).0,
-            reachable: reachable::ReachableSetting::default(),
+            reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
         }
     }
 
+    pub(crate) fn with_threads(mut self, threads: &Arc<crate::daemon::ThreadTable>) -> Self {
+        self.updates.threads = Arc::downgrade(threads);
+        self
+    }
+
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    pub(crate) fn told(&self) -> Result<lithium_protocol::GroupUpdate, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, dialed_at, codes } => {
-                Ok(lithium_protocol::GroupUpdate::Machines { members, dialed_at, codes })
-            }
-            _ => unreachable!("a list answers with the group"),
-        }
-    }
-
     pub(crate) fn members(&self) -> Result<Vec<Member>, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, .. } => Ok(members),
-            _ => unreachable!("a list answers with the group"),
-        }
+        Ok(self.list()?.members)
     }
 
     pub(crate) fn going_off(&self, name: &str) -> bool {
@@ -178,9 +176,13 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
+            MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
-            MachinesRequest::List => self.list(),
+            MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
+                MachinesAnswer::Machines { members, dialed_at, codes }
+            }),
             MachinesRequest::Forget { name } => self.forget(&name),
             MachinesRequest::Link { name } => {
                 return self
@@ -219,6 +221,36 @@ impl Machines {
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
+    }
+
+    async fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Result<MachinesAnswer, String> {
+        let answer = match machine {
+            None => self.own_startup(enabled).await,
+            Some(name) => {
+                let (key, addresses) = self.settings_target(&name)?;
+                self.ask(&key, addresses, &exchange::Request::Startup { enabled })
+                    .await
+                    .map_err(|_| "No reply. Refresh to check startup at login.")?
+            }
+        };
+        match answer {
+            exchange::Answer::Startup { result, uses_linger, managed } => {
+                result.map(|enabled| MachinesAnswer::Startup { enabled, uses_linger, managed })
+            }
+            _ => Err("Update Lithium on that machine first".into()),
+        }
+    }
+
+    async fn own_startup(&self, enabled: Option<bool>) -> exchange::Answer {
+        let launcher = self.launcher.clone();
+        let result = tokio::task::spawn_blocking(move || crate::service::startup(launcher, enabled))
+            .await
+            .unwrap_or_else(|_| Err("Could not check startup at login".into()));
+        exchange::Answer::Startup {
+            result,
+            uses_linger: cfg!(target_os = "linux"),
+            managed: crate::service::running_as_service(),
+        }
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
@@ -301,23 +333,14 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    fn list(&self) -> Result<MachinesAnswer, String> {
+    pub(crate) fn list(&self) -> Result<MachinesListed, String> {
         let roster = self.roster()?;
-        let members = roster
-            .members()
-            .map(|(entry, local)| Member {
-                name: local.name.clone(),
-                addresses: entry.dialed_at(),
-                kind: entry.kind(),
-                off: local.off,
-                connected: self.standing(&entry.key),
-                last_connected: local.last_connected,
-            })
-            .collect();
+        let members = lock(&self.seen).snapshot(&roster).members(&roster);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
-        Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
+        let local_name = here.map(|kept| kept.entry.name.clone()).filter(|name| !name.is_empty());
+        Ok(MachinesListed { local_name, members, dialed_at, codes: self.unused() })
     }
 
     fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
@@ -401,28 +424,8 @@ impl Machines {
     }
 
     /// Every connection accepted and not yet handed on is ended before this returns.
-    async fn listen(
-        self: Arc<Self>,
-        place: ListenAddress,
-        first: Bound,
-        serve: mpsc::UnboundedSender<DuplexStream>,
-        stop: impl Future<Output = ()>,
-    ) {
+    async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
         let mut accepted = JoinSet::new();
-        tokio::select! {
-            () = self.answer_at(place, first, &serve, &mut accepted) => {}
-            () = stop => {}
-        }
-        accepted.shutdown().await;
-    }
-
-    async fn answer_at(
-        self: &Arc<Self>,
-        place: ListenAddress,
-        first: Bound,
-        serve: &mpsc::UnboundedSender<DuplexStream>,
-        accepted: &mut JoinSet<()>,
-    ) {
         let listener = match first {
             Ok((listener, _)) => listener,
             Err(why) => {
@@ -469,13 +472,16 @@ impl Machines {
         }
     }
 
-    async fn hear(&self, mut stream: TcpStream) -> io::Result<Heard> {
+    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Heard> {
         Ok(match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| Heard::Nothing)?,
             TAILNET_PAIRING if self.pairs_over_tailnet() => {
                 self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
             }
-            LINK => self.linked(stream).await?.map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
+            first @ (LINK | LINK_WITH_REPORTS) => self
+                .linked(first, stream)
+                .await?
+                .map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
             GROUP => self.grouped(stream).await?.map_or(Heard::Nothing, Heard::Group),
             _ => Heard::Nothing,
         })

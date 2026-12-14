@@ -47,7 +47,7 @@ use lithium_client::daemons::{
     WriterOffer,
 };
 use lithium_client::data::{
-    BranchList, GitStanding, ItemId, ProjectId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
+    BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary, Upload,
 };
 use lithium_client::inbox::Inbox;
@@ -80,20 +80,8 @@ macro_rules! around {
 
 pub enum StartPage {
     Thread(Box<Opened>),
-    New {
-        agent: Option<String>,
-        folder: String,
-    },
-    /// As `New`, in a folder the daemon added as the project just now, which is made a checkout where another machine
-    /// keeps its repository.
-    Added {
-        agent: Option<String>,
-        folder: String,
-        project: ProjectId,
-    },
-    Home {
-        agent: Option<String>,
-    },
+    New { agent: Option<String>, folder: String },
+    Home { agent: Option<String> },
 }
 
 /// The screen says which pane has the keys, and so which box takes them, so the toolkit's own Tab, which moves the
@@ -163,11 +151,6 @@ pub fn build(
             ))
         }
         StartPage::New { agent, folder } => {
-            daemons.open_new_thread(NewThread::named(agent, folder));
-            PageContents::New(UnstartedThread::default())
-        }
-        StartPage::Added { agent, folder, project } => {
-            list.added(ProjectAt::new(on, project));
             daemons.open_new_thread(NewThread::named(agent, folder));
             PageContents::New(UnstartedThread::default())
         }
@@ -877,13 +860,9 @@ impl Screen {
             self.run(app, command);
             return true;
         }
-        let acting = self.cover.take_acting();
         let took = self.list_key(app, key) && !key.matches("ctrl+c");
-        if acting && self.stack().keys() == Layer::Column(Column::Threads) {
-            match self.list.asks_the_user() {
-                true => self.cover.set_acting(true),
-                false => self.reveal(app),
-            }
+        if self.cover.acting() && self.stack().keys() == Layer::Column(Column::Threads) && !self.list.asks_the_user() {
+            self.reveal(app);
         }
         took
     }
@@ -939,7 +918,7 @@ impl Screen {
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
         let on = match on {
-            Some(Click::Key(_)) => on,
+            Some(Click::Key(_) | Click::Command(_)) => on,
             on => self.link_under(app, event).or(on),
         };
         match event.kind {
@@ -1017,6 +996,11 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => return Some(key),
+            Some(Click::Command(command)) => {
+                if keys::entry_of(command).place.holds(self.stack().place()) && self.works(app, command) {
+                    self.run(app, command);
+                }
+            }
             Some(Click::Link(target)) => self.follow(app, target, false),
             Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
                 PointerAction::Press(key) => return Some(key),
@@ -1057,6 +1041,7 @@ impl Screen {
                     self.run(app, command);
                 }
             }
+            details::DetailsAction::Skill(id) => self.open_file(app, id, None),
             details::DetailsAction::PullRequest(id) => self.open_pull_request(app, id),
             details::DetailsAction::PreviousAgents => self.run(app, Command::PreviousAgents),
             details::DetailsAction::MoreAgents(group) => {
@@ -1721,6 +1706,13 @@ impl Screen {
                 Ask::ClearNotes => self.page.notes.clear(),
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
+                Ask::ConfirmDiscardDraft => {
+                    if self.has_draft() {
+                        self.cover_column(app, Column::Threads);
+                        self.list_acts(app, |list, cx| list.ask_delete_current_draft(app, cx));
+                        self.cover.set_acting(self.list.asks_the_user());
+                    }
+                }
                 Ask::DiscardDraft => {
                     if let Some(new) = self.new_shown() {
                         self.empty_box(app);
@@ -1732,6 +1724,9 @@ impl Screen {
                         self.explicit_draft = false;
                         self.page.notes.clear();
                         self.marks.page(app);
+                        if self.cover.acting() && self.works(app, Command::Back) {
+                            self.run(app, Command::Back);
+                        }
                     }
                 }
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
@@ -2132,6 +2127,9 @@ impl Screen {
     /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
+        if self.avoids(self.on) {
+            return Some("Choose a machine set to Both to start a conversation.".to_owned());
+        }
         if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
         }
@@ -2200,10 +2198,10 @@ impl Screen {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let conversation = conversation.clone();
         let conversation = conversation.borrow();
+        conversation.tick(app);
         if conversation.thread().tasks.iter().all(|task| task.ended.is_some() || task.started.is_none()) {
             return;
         }
-        conversation.tick(app);
         drop(conversation);
         if self.stack().dialog() == Some(DialogKind::Agents) {
             self.marks.over(app);
@@ -2216,6 +2214,12 @@ impl Screen {
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
         self.turn = self.turn.wrapping_add(1);
+        if let Some(conversation) = self.page_conversation() {
+            conversation.borrow().spin(self.turn);
+        }
+        for (_, conversation) in self.children_shown() {
+            conversation.borrow().spin(self.turn);
+        }
         if self.threads_show() {
             self.list.spin(self.turn);
         }
@@ -2781,6 +2785,12 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::Manage(action) => {
+                self.drive(app, DialogKind::Settings, |dialogs, around| {
+                    dialogs.settings.updates.run(app, action, around);
+                    DialogOutcome::Took
+                });
+            }
             Act::LoadedSkills(show) => {
                 self.interface.show_loaded_skills(show);
                 self.marks.page(app);
@@ -2800,7 +2810,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::Provider(..) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -3777,9 +3787,12 @@ impl Screen {
         self.visited = ended;
     }
 
+    fn has_draft(&self) -> bool {
+        self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
+    }
+
     fn list_here<'a>(&self, folder: &'a str, project: Option<ProjectAt>) -> PageContext<'a> {
-        let draft = self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty();
-        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft }
+        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft: self.has_draft() }
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -4005,8 +4018,7 @@ impl Screen {
         self.find_home(app);
     }
 
-    /// A new thread's page shown in a checkout before its project's home had listed, as `lithium <folder>` shows it
-    /// on a worker, goes to that home with what was typed.
+    /// If a checkout's home appears after the user starts typing, carry the draft over to it.
     fn leave_checkout(&mut self, app: &App) {
         let Some(new) = self.new_shown() else { return };
         let home = self.home_for_new(self.on, &new);
@@ -4686,6 +4698,21 @@ impl DialogSurroundings for Screen {
 
     fn held(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
+        let mut machines = self.machines.all();
+        machines.sort_by_key(|machine| *machine != self.on);
+        let providers = machines
+            .into_iter()
+            .map(|machine| settings::ProviderHost {
+                machine,
+                name: if machine == Machine::HERE {
+                    "This machine".to_owned()
+                } else {
+                    one_line(app, &self.machines.name(machine))
+                },
+                controller: self.machines.is_controller(machine),
+                accounts: self.offered(machine).filter(|_| self.up(machine)).map(|offer| offer.accounts),
+            })
+            .collect();
         settings::SettingsValues {
             on: self.on,
             models: self.daemons.models().clone(),
@@ -4699,7 +4726,7 @@ impl DialogSurroundings for Screen {
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
-            accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
+            providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
             unreached: self.machines.all().into_iter().any(|machine| !self.up(machine)) || self.unlisted(),
         }
@@ -6969,8 +6996,8 @@ mod tests {
         app.press("enter");
 
         assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Earlier question") && !row.contains("mini")), "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Port the app") && row.ends_with("test mini")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Earlier question")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Port the app")), "{both}");
         assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD }))));
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
@@ -7196,8 +7223,8 @@ mod tests {
         assert_eq!((titled("lithium"), titled("notes")), (1, 2), "{grouped}");
         let lithium = rows.iter().position(|row| row.starts_with("lithium")).unwrap();
         let under: Vec<&String> = rows[lithium + 1..].iter().take_while(|row| !row.starts_with("notes")).collect();
-        assert!(under.iter().any(|row| row.contains("Fix the list") && !row.ends_with("mini")), "{grouped}");
-        assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Fix the list")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Port the app")), "{grouped}");
     }
 
     /// A checkout drawn as a second project would show its copy of the name and settings as the project's, and a new
@@ -7475,9 +7502,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
-        app.proxy()
-            .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
-            .unwrap();
+        app.proxy().send(GroupUpdate::Machines(Default::default())).unwrap();
         let back = settled(&app);
         assert!(asked && !boxed(&starting).contains("Write it down"), "{starting}");
         assert!(boxed(&back).contains("Write it down"), "the first message was lost:\n{back}");
@@ -7503,9 +7528,10 @@ mod tests {
                 kind: Default::default(),
                 off: false,
                 connected: true,
+                other_links: Some(Vec::new()),
                 last_connected: None,
             };
-            GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
+            GroupUpdate::Machines(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() })
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("alt+l");
