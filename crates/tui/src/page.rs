@@ -265,7 +265,7 @@ impl PageFacts {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 3] = [Command::Project, Command::Model, Command::Mode];
+const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Mode, Command::Settings];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -1001,7 +1001,7 @@ impl Page {
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
-        let shows_machine = model.on() != Machine::HERE || model.run_on().len() > 1;
+        let shows_machine = model.on() != Machine::HERE || model.can_change_host();
         let (mut left, mut right) = (Vec::new(), Vec::new());
         if shows_machine {
             left.extend(label(&model.machine_name(model.on()), theme.muted, "", host.clone(), 0));
@@ -1028,6 +1028,15 @@ impl Page {
         let link = match &facts.down {
             Some(disconnected) => Some(down_said(app, disconnected)),
             None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
+            None if model.agent().is_none()
+                && !model.avoided().contains(&model.on())
+                && model
+                    .offered(model.on())
+                    .is_some_and(|offer| !offer.accounts.is_empty() && offer.agent_names.is_empty()) =>
+            {
+                let key = facts.key(Command::Settings).map(|key| format!(" ({key})")).unwrap_or_default();
+                Some(format!("Enable a provider in Settings{key} > Providers to start a conversation."))
+            }
             None => None,
         };
         let not_listed = facts.not_listed.iter().cloned();
@@ -1288,6 +1297,10 @@ impl Page {
         }
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => conversation.clone(),
+            PageContents::New(new) if !new.starting() && key.matches("escape") => {
+                cx.queue(Ask::ConfirmDiscardDraft);
+                return feature::Keyed::Took;
+            }
             PageContents::New(_) if self.wants_worktree(cx.model().unsent()) && key.matches("tab") => {
                 self.choice.switch(&self.message_box.message);
                 return feature::Keyed::Took;

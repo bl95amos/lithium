@@ -860,13 +860,9 @@ impl Screen {
             self.run(app, command);
             return true;
         }
-        let acting = self.cover.take_acting();
         let took = self.list_key(app, key) && !key.matches("ctrl+c");
-        if acting && self.stack().keys() == Layer::Column(Column::Threads) {
-            match self.list.asks_the_user() {
-                true => self.cover.set_acting(true),
-                false => self.reveal(app),
-            }
+        if self.cover.acting() && self.stack().keys() == Layer::Column(Column::Threads) && !self.list.asks_the_user() {
+            self.reveal(app);
         }
         took
     }
@@ -1045,6 +1041,7 @@ impl Screen {
                     self.run(app, command);
                 }
             }
+            details::DetailsAction::Skill(id) => self.open_file(app, id, None),
             details::DetailsAction::PullRequest(id) => self.open_pull_request(app, id),
             details::DetailsAction::PreviousAgents => self.run(app, Command::PreviousAgents),
             details::DetailsAction::MoreAgents(group) => {
@@ -1709,6 +1706,13 @@ impl Screen {
                 Ask::ClearNotes => self.page.notes.clear(),
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
+                Ask::ConfirmDiscardDraft => {
+                    if self.has_draft() {
+                        self.cover_column(app, Column::Threads);
+                        self.list_acts(app, |list, cx| list.ask_delete_current_draft(app, cx));
+                        self.cover.set_acting(self.list.asks_the_user());
+                    }
+                }
                 Ask::DiscardDraft => {
                     if let Some(new) = self.new_shown() {
                         self.empty_box(app);
@@ -1720,6 +1724,9 @@ impl Screen {
                         self.explicit_draft = false;
                         self.page.notes.clear();
                         self.marks.page(app);
+                        if self.cover.acting() && self.works(app, Command::Back) {
+                            self.run(app, Command::Back);
+                        }
                     }
                 }
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
@@ -2120,6 +2127,9 @@ impl Screen {
     /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
+        if self.avoids(self.on) {
+            return Some("Choose a machine set to Both to start a conversation.".to_owned());
+        }
         if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
         }
@@ -2775,10 +2785,11 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
-            Act::Channel(channel) => {
-                if !self.interface.choose_channel(channel) {
-                    self.dialogs.borrow_mut().settings.tell("Could not save the update channel on this machine.");
-                }
+            Act::Manage(action) => {
+                self.drive(app, DialogKind::Settings, |dialogs, around| {
+                    dialogs.settings.updates.run(app, action, around);
+                    DialogOutcome::Took
+                });
             }
             Act::LoadedSkills(show) => {
                 self.interface.show_loaded_skills(show);
@@ -2799,7 +2810,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::Provider(..) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -3776,9 +3787,12 @@ impl Screen {
         self.visited = ended;
     }
 
+    fn has_draft(&self) -> bool {
+        self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
+    }
+
     fn list_here<'a>(&self, folder: &'a str, project: Option<ProjectAt>) -> PageContext<'a> {
-        let draft = self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty();
-        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft }
+        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft: self.has_draft() }
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -4684,6 +4698,21 @@ impl DialogSurroundings for Screen {
 
     fn held(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
+        let mut machines = self.machines.all();
+        machines.sort_by_key(|machine| *machine != self.on);
+        let providers = machines
+            .into_iter()
+            .map(|machine| settings::ProviderHost {
+                machine,
+                name: if machine == Machine::HERE {
+                    "This machine".to_owned()
+                } else {
+                    one_line(app, &self.machines.name(machine))
+                },
+                controller: self.machines.is_controller(machine),
+                accounts: self.offered(machine).filter(|_| self.up(machine)).map(|offer| offer.accounts),
+            })
+            .collect();
         settings::SettingsValues {
             on: self.on,
             models: self.daemons.models().clone(),
@@ -4693,12 +4722,11 @@ impl DialogSurroundings for Screen {
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
             loaded_skills: self.interface.shows_loaded_skills(),
-            channel: self.interface.update_channel(),
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
-            accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
+            providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
             unreached: self.machines.all().into_iter().any(|machine| !self.up(machine)) || self.unlisted(),
         }

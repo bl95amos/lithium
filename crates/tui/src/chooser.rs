@@ -263,7 +263,8 @@ impl Chooser {
                 self.shows = ChooserList::Defaults { title, own: defaults.mode, all: mode };
             }
             ChooserSubject::RunOn { machines, on, worktree } => {
-                (self.cursor, self.placed) = (Some(Choice::Machine(on)), true);
+                let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
+                (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
                 self.shows = ChooserList::RunOn { machines, on, worktree };
@@ -648,7 +649,7 @@ impl Dialog for Chooser {
         let Some(command) = self.opening.take() else { return };
         let model = around.model();
         let (on, offered) = (model.on(), model.offered(model.on()));
-        let subject = match (command, choosing(&model)) {
+        let subject = match (command, choosing(&model, command)) {
             (Command::Host, _) => {
                 let machines = model.run_on().into_iter().map(|at| (at.machine, model.machine_name(at.machine)));
                 let worktree = model.offers_worktree().then(|| wants_worktree(&model));
@@ -742,10 +743,10 @@ impl Feature for Chooser {
     fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
         match command {
             Command::Model | Command::Effort | Command::Mode => {
-                choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
+                choosing(model, command).is_some() && (model.shown().is_none() || model.allows(Action::Send))
             }
             Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
-            Command::Host | Command::CycleHost => !model.unsent().starting() && model.run_on().len() > 1,
+            Command::Host | Command::CycleHost => !model.unsent().starting() && model.can_change_host(),
             _ => false,
         }
     }
@@ -763,8 +764,8 @@ impl Feature for Chooser {
             Command::CycleHost => {
                 let model = cx.model();
                 let machines = model.run_on();
-                let at = machines.iter().position(|at| at.machine == model.on()).unwrap_or_default();
-                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(at + 1) {
+                let next = machines.iter().position(|at| at.machine == model.on()).map_or(0, |at| at + 1);
+                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(next) {
                     cx.queue(Ask::MoveNew { machine, folder });
                 }
             }
@@ -772,7 +773,7 @@ impl Feature for Chooser {
                 self.opening = Some(command);
                 cx.cover(DialogKind::Chooser);
             }
-            _ if choosing(&cx.model()).is_some() => {
+            _ if choosing(&cx.model(), command).is_some() => {
                 self.opening = Some(command);
                 cx.cover(DialogKind::Chooser);
             }
@@ -805,9 +806,31 @@ impl Feature for Chooser {
 }
 
 /// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
-fn choosing(model: &feature::Model) -> Option<(Selection, String)> {
-    let chooses = model.reachable() && !model.unsent().starting();
-    Some((model.selection().filter(|_| chooses)?, model.agent()?))
+fn choosing(model: &feature::Model, command: Command) -> Option<(Selection, String)> {
+    if !model.reachable() || model.unsent().starting() {
+        return None;
+    }
+    let agent = model.agent()?;
+    if let Some(offered) = model.offered(model.on())
+        && offered.accounts.iter().any(|account| account.id == agent && !account.active())
+    {
+        // Let the user redirect an unsent draft explicitly, without silently switching its destination.
+        let new = model.unsent().new_thread();
+        if command == Command::Model
+            && model.shown().is_none()
+            && new.handoff.is_none()
+            && offered.accounts.iter().any(|account| account.active())
+        {
+            let selection = Selection {
+                mode: new.mode.unwrap_or(offered.default_mode),
+                plan: new.plan.unwrap_or(false),
+                ..Selection::default()
+            };
+            return Some((selection, agent));
+        }
+        return None;
+    }
+    Some((model.selection()?, agent))
 }
 
 fn wants_worktree(model: &feature::Model) -> bool {
@@ -966,10 +989,10 @@ mod tests {
         let account = |agent: &String| Account {
             id: agent.clone(),
             provider: agent.clone(),
+            enabled: true,
+            missing_programs: Vec::new(),
             name: agent.clone(),
-            variables: Vec::new(),
             arguments: None,
-            sign_in: None,
             limits: Limits::NoSource,
         };
         let projects = vec![Project { defaults, ..project(folder) }];

@@ -4,7 +4,7 @@ The [README](../README.md) says what Lithium is, how to install it, and the basi
 
 Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine's agents, state, worktrees, and terminals. The interface, `lithium`, is a client of it.
 
-The daemon knows four agents:
+The daemon supports these agents. [Choose which providers to enable](#choosing-providers) on each machine.
 
 - `claude` is Claude Code, reached through Anthropic's Agent SDK.
 - `codex` is OpenAI's Codex, reached through `codex app-server`.
@@ -17,11 +17,41 @@ This page does not describe what each view does. The interface does that itself:
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
 
-Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
+
+The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. For manual startup with either method, run `lithiumd` in a separate terminal.
+
+### What each machine needs
+
+A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
+
+You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Codex (`codex`) and Antigravity (`agy`) directly. For Claude Code it needs both `claude` and `node`. Node runs Lithium's adapter even when `claude` is a native executable.
+
+Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
+
+The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. A [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
+
+### Choosing providers
+
+On a new machine, all providers start off. Press `Alt+,`, open **Providers**, select a provider under the machine that will run it, and press `Enter`. You can do this from any connected interface, including for a worker. Press `Alt+M` in a new thread to choose an enabled provider and model.
+
+![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.png)
+
+**Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
+
+Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
+
+Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
+
+#### Upgrading from a version without provider switches
+
+Update the daemon and interface together on each machine. Lithium keeps providers used by local threads, remembered choices, scheduled tasks and an explicitly saved text generation model enabled. A provider stays unavailable while its executable is missing. If you only installed a provider, enable it in Settings.
+
+Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carries forward names and launch arguments. The original may contain API keys or environment variables. Keep it private. Lithium no longer supplies those values or manages a separate Antigravity sign-in. Set any environment variables you still need outside Lithium. If you used a saved key or a different configuration directory, sign in through the CLI before resuming work. A provider may need its original configuration directory to resume an old session. The conversation in Lithium remains readable.
 
 ### The install script
 
-`install.sh` needs `sh`, `curl`, `tar`, and `sha256sum` or `shasum`. It downloads the newest release's archive for this machine, checks it against the SHA-256 the release carries beside it, and unpacks it into Lithium's home:
+`install.sh` needs `sh`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. It downloads the newest release's archive for this machine, checks it against the SHA-256 the release carries beside it, and unpacks it into Lithium's home:
 
 ```
 ~/.lithium/versions/
@@ -32,6 +62,8 @@ Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service instal
 ```
 
 It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
+
+On first install, press Enter to start the daemon now and at login or type `n` to start it manually. The prompt reads from the terminal even when the script comes from a pipe. Without a terminal or an answer, startup stays manual. For an unattended install, end the command with `| sh -s -- --service` to enable the service, including Linux user lingering, or `| sh -s -- --no-service` to skip it. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -53,13 +85,17 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-Open **Settings > General > Update channel** to see the running version and choose which releases this machine follows. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage any reachable member. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+
+**Check for updates** asks each reachable machine to find a compatible GitHub release on its own channel. **Check** on a machine asks just that one. Choose **Update** for one machine or **Update all** for the group and confirm with Ctrl+Y. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
+
+A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. After the daemon reports the new version, save any unsent drafts and choose **Reopen Lithium** to launch the updated interface. A foreground daemon needs the command line.
 
 Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 
 Keep linked machines on compatible builds. A change to the protocol can interrupt connections until the other machines are updated too. Dev builds can change the protocol more than once before the next stable release.
 
-After installing, `lithium update` offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
 
 ## Running
 
@@ -70,7 +106,7 @@ cargo run --bin lithiumd
 cargo run --bin lithium
 ```
 
-Installed, the service already runs the daemon, and `lithium` is all there is to type.
+With the daemon running, type `lithium` to open the interface.
 
 ```
 lithium [--on <machine>] [--agent <name>]
@@ -129,6 +165,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
+    accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
@@ -159,13 +196,17 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 ## Skills loaded
 
-In Settings (Alt+,), open General and choose Show loaded skills. The details column lists each skill once across the thread, including earlier turns after compaction. This starts off and applies to all threads on this interface, even when tool calls are hidden in chat.
+The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.
+
+In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded skills. The choice applies to all threads on this interface. Upgrades keep saved settings, including the previous default of Hide.
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 
 ## Keys
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+
+Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft or Ctrl+Y when prompted to discard it and return to the previous conversation if available.
 
 In the model picker, press F on a model to add it to favorites or remove it.
 
@@ -271,7 +312,11 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 
 ## Running as a service
 
-The daemon is meant to run from login on, whether or not an interface is open.
+Open **Settings > Environments**, choose this machine or a reachable member and toggle **Start at login**. The change leaves the running daemon and its work alone. Turning startup off keeps the service definition and Linux user lingering intact. After a reboot, run `lithiumd` on that machine before connecting again. A remote change asks for confirmation before you give up that access.
+
+Turning startup on uses the saved service settings or creates a service from the running daemon if none exists. A foreground daemon stays in the foreground. The service takes over at the next login on macOS or when the user service manager next starts on Linux, usually at boot. To start it immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
+
+To install or replace the service explicitly, restart it or remove it, use these commands.
 
 ```sh
 lithiumd service install [--kind (controller | worker | both)]
@@ -282,7 +327,7 @@ lithiumd service uninstall
 `install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
-- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. With `LITHIUM_LISTEN` unset and the `tailscale` command installed, the service uses `LITHIUM_LISTEN=tailscale-after-kind`. It starts locally and listens on Tailscale once you choose `worker` or `both`. Giving an explicit address opts into listening immediately unless this machine is a controller.
+- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. With `LITHIUM_LISTEN` unset and the `tailscale` command installed, the service uses `LITHIUM_LISTEN=tailscale-after-kind`. It starts locally and listens on Tailscale after initial setup for any kind. An explicit address enables listening immediately unless a previous installation explicitly disabled it.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
@@ -292,7 +337,7 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-Pair once with a machine that accepts connections to join its group. Members share the list of machines, including controllers that can only connect out. Adding or removing a machine on any member changes the group for all of them.
+Pair once with a machine that accepts connections to join its group. All members share the same list. Any member can add or remove machines, manage updates and startup at login, or change the kind of another reachable member. These requests use the encrypted group connection and respect local switches.
 
 ```
 lithium pair --allow <name> [--kind <kind>]
@@ -308,7 +353,7 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group. The first row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a reachable member, or choose **Pair by code**. Once paired, this page lists each member with its kind and availability in the group. The first row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
@@ -316,11 +361,11 @@ Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose
 
 Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
-The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This lets a controller learn about new members even though the host cannot dial it. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
+The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This works even if the host cannot dial the caller. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 
-On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. A controller must initiate pairing, so make a code on the other machine. Making a code here offers `worker` and `both`.
+On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. Any member that listens can issue a pairing code.
 
-To pair by code, start on a worker or a machine set to both. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
+To pair by code, start on any machine that accepts connections. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
 - `--list` shows each member, its kind, addresses, availability, known connections and local switch.
 - `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
@@ -328,13 +373,13 @@ To pair by code, start on a worker or a machine set to both. There, `lithium pai
 
 ### What a machine is for
 
-Each machine of the group has a kind, which says what it is for:
+Each machine has a kind that determines where work runs and projects live.
 
-- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it.
-- `controller`. The machine is sat at and sends work, and takes none. Its daemon listens nowhere, so no machine can pair with it or link to it, and it reaches the others by dialing them. No agent may be delegated to it. In its interface a new thread starts on another machine of the group unless this one is picked, and with no other machine linked it starts here as on any machine.
-- `worker`. The machine takes work and sends none. Its daemon listens as that of a `both` machine does. The agents of every other member may work on it from the moment it is one, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. It keeps no projects. Its daemon lists every folder it keeps as a checkout: a place the work of a project runs, with no name, defaults, or setup command of its own, and a request to set one is refused. A project is shown once, by the machine that keeps it, with the worker's folder of the same repository named beside it under Settings > Projects, where the checkout can be removed. What a folder held as a project stays in the worker's `projects.json`, unshown, and is the project's again once the machine is set to another kind. No thread is started on a worker directly: an interface opens on another machine where one is linked, the Choose machine key leaves the worker out, a new thread asked for in a checkout starts on the machine that keeps its project, and one asked for in a checkout whose project no linked machine keeps is refused. A thread already there is opened and continued as any other, by `lithium --on <machine> --thread <id>` too. A thread delegated to it shows under the thread that delegated it.
+- `both` sends and takes work, hosts projects and runs new conversations.
+- `controller` sends work to other machines. It hosts no projects and runs no new agent turns. You can read existing threads. When switching to Controller, active turns can finish and queued messages wait until the machine can run work again.
+- `worker`. The machine takes work and sends none. The agents of every other member may work on it from the moment it is one, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. It keeps no projects. Its daemon lists every folder it keeps as a checkout: a place the work of a project runs, with no name, defaults, or setup command of its own, and a request to set one is refused. A project is shown once, by the machine that keeps it, with the worker's folder of the same repository named beside it under Settings > Projects, where the checkout can be removed. What a folder held as a project stays in the worker's `projects.json`, unshown, and is the project's again once the machine is set to `both`. No thread is started on a worker directly: an interface opens on another machine where one is linked, the Choose machine key leaves the worker out, a new thread asked for in a checkout starts on the machine that keeps its project, and one asked for in a checkout whose project no linked machine keeps is refused. A thread already there is opened and continued as any other, by `lithium --on <machine> --thread <id>` too. A thread delegated to it shows under the thread that delegated it.
 
-`lithium pair --kind` shows the kind of every machine, this one as its daemon keeps it and each other member as the group last heard it from that machine. `lithium pair --kind controller`, `lithium pair --kind worker`, and `lithium pair --kind both` set this machine's at once, with no restart, so no running turn is touched: a machine made a controller stops listening and every link another machine holds to it ends, and one made `both` again listens where it did. `--of <name>` sets a member's by asking that member, which works only while it can be dialed, so a controller is changed only on itself.
+`lithium pair --kind` shows local and reported kinds. Use `lithium pair --kind controller`, `lithium pair --kind worker`, or `lithium pair --kind both` to change this machine. Add `--of <name>` to change a member. Changing roles keeps existing connections and pairing settings.
 
 A machine keeps its own kind, and tells it to the group as it tells where it listens.
 
@@ -344,11 +389,11 @@ A project has one home: the machine that keeps its name, its defaults, and its s
 
 - **Adding a folder.** A folder added on one machine while another machine of the group keeps its repository as a project is added as a checkout of that project, and the interface says so. It is added as a project of its own where the other machine cannot be reached at that moment, or where the daemon does not make it a checkout, which the interface also says. A folder a machine already kept as a project stays one.
 - **Two projects of one repository.** Machines that each added the repository while apart each keep a project of it, and each shows, with the other's machine named beside it, until its home is chosen.
-- **Choosing the home.** Settings > Projects shows a Home row under a project where two or more machines that are sat at hold its repository, and under a checkout whose project no machine keeps. It lists those machines, and never a worker. Choosing one asks first, and says what the choice does: the project's name, defaults, and setup command go to the machine chosen, where they replace that machine's own for the folder, and every other machine's folder becomes a checkout. Threads stay on the machine they ran on. The same row moves a home later, and choosing a project's own machine makes it the only home where another machine kept a second project.
+- **Choosing the home.** Settings > Projects shows a Home row under a project where two or more machines set to `both` hold its repository, and under a checkout whose project no machine keeps. It lists only those machines. Choosing one asks first, and says what the choice does: the project's name, defaults, and setup command go to the machine chosen, where they replace that machine's own for the folder, and every other machine's folder becomes a checkout. Threads stay on the machine they ran on. The same row moves a home later, and choosing a project's own machine makes it the only home where another machine kept a second project.
 - **What a checkout keeps.** A folder made a checkout by choice keeps what it held as a project in its machine's `projects.json`, unshown and unused. Choosing it as the home of a checkout no machine keeps the project of makes it a project again with what it held.
 - **While a machine is away.** A home is chosen only while every machine the choice changes can be reached, and the interface names the one that cannot. A machine that is not linked at that moment is not changed: where it keeps the project too, both show once it is back, until the home is chosen again.
 - **A choice cut short.** The interface asks the machine chosen first, and the others only once it has answered. Where that machine refuses, nothing is changed. Where another then fails to answer, both keep the project, the interface says which machine still does, and choosing the home again finishes it.
-- **A controller.** No other machine reaches a controller, so a project it is the home of shows only in its own interface, and it is chosen or changed only there.
+- **Changing kinds.** A machine that stops hosting projects keeps its folders as checkouts. Its saved settings return when it becomes `both` again.
 
 Every machine the choice changes must run a Lithium that knows the request. If its thread protocol is incompatible, the member's details show why the direct connection failed. Its folders and threads stay unavailable here until it is updated, even if another member sees it online.
 
@@ -359,15 +404,15 @@ How another machine proves itself when it pairs with this one is a setting the d
 - `code`. A machine pairs with it by code, and the members of its group link to it.
 - `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
 
-`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. The daemon saves that choice. A fresh daemon listens only at addresses you give it. Choosing `worker` or `both` enables Tailscale pairing by default where Tailscale is installed. A saved choice of `code` still requires a code. A controller keeps its settings and never listens.
+`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. The daemon saves that choice. A fresh daemon listens only at addresses you give it. Initial setup for any kind enables Tailscale pairing by default where Tailscale is installed. A saved choice of `code` still requires a code.
 
-An older machine can belong to a group without ever having chosen its kind or opened a listener. Upgrading it leaves it that way. Choose Controller to send work only, or select Worker or Both to receive work. You can select Both even if that was already the default. If the machine is set to listen but no listener is active, check Tailscale and the daemon log.
+An older machine can belong to a group without ever choosing its kind or opening a listener. An upgrade alone leaves that machine local. In **Environments**, select this machine and choose its kind. Check **Can be reached by** and **Listening at**. If no address appears, choose a pairing method with `lithium pair --reachable-by code` or `lithium pair --reachable-by tailscale` and check Tailscale or the configured address. If a previous version cannot accept updates remotely, update it locally first.
 
-`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is not a controller's and has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
+`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
 
 ### Pairing over Tailscale
 
-`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is not a controller and is set to be reached by `tailscale`.
+`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is set to be reached by `tailscale`.
 
 What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
 
@@ -389,7 +434,7 @@ A task already delegated runs to its end whatever kind is set afterwards.
 
 ### What pairing keeps
 
-Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine is a controller. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
+Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine starts as a controller with listening disabled. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
 Alongside group membership, paired daemons share changes in live connections over their encrypted links. They identify machines by the public keys they already share. A report can pass through several members. Each daemon holds reports in memory and discards what it learned through a link when that link closes. The reports contain no thread, project, local name or switch. A daemon that predates reports can still connect with a compatible thread protocol.
 
@@ -402,6 +447,7 @@ The repository is one Cargo workspace with six crates, and one adapter.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol crate and on nothing of a terminal's.
+- `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
 - `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
@@ -417,7 +463,7 @@ bin/fetch-opentui
 
 The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The interface links the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
 
-The Claude adapter needs Node and the Agent SDK, at the version its lockfile pins. Install it once, inside the repository:
+To run Claude from a source checkout, use npm to install the locked Agent SDK once in that checkout.
 
 ```sh
 (cd adapters/claude && npm ci)
@@ -448,7 +494,7 @@ bin/check
 
 It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, and runs every test. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
 
-On Linux it then holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
+On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 

@@ -455,6 +455,7 @@ impl PullRequestPane {
     pub fn differs(&self, snapshot: &PullRequestSnapshot) -> bool {
         self.read.as_ref().is_some_and(|read| {
             (read.state, read.is_draft, read.title.as_str()) != (snapshot.state, snapshot.is_draft, &snapshot.title)
+                || snapshot.lines.is_some_and(|lines| (read.additions, read.deletions) != (lines.added, lines.removed))
         })
     }
 
@@ -739,7 +740,7 @@ impl PullRequestPane {
     }
 
     pub fn draw(&mut self, app: &App, around: PullRequestSurroundings) {
-        let PullRequestSurroundings { title, status, lit, others: [threads, next], now, watch } = around;
+        let PullRequestSurroundings { title, status, lit, others: [threads, next], now, watch, lines } = around;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, _) = self.room.size();
@@ -754,7 +755,7 @@ impl PullRequestPane {
         self.draw_asking(app, inside);
         self.draw_said(app);
         if self.face == Face::Summary {
-            self.draw_body(app, theme, width, now);
+            self.draw_body(app, theme, width, now, lines);
         }
         let keys = match (self.face, &self.asking) {
             (_, Some(asking)) => {
@@ -821,16 +822,14 @@ impl PullRequestPane {
     }
 
     /// The review threads it builds, and the mark left on one still there, are what the keys line then offers.
-    fn draw_body(&mut self, app: &App, theme: Theme, width: u16, now: u64) {
+    fn draw_body(&mut self, app: &App, theme: Theme, width: u16, now: u64, lines: Option<(u64, u64)>) {
         theme::scrollbars(&self.scroll, &theme);
-        let built = BuildInputs {
-            read: self.read.clone(),
-            failed: self.failed.clone(),
-            all: self.all,
-            width,
-            theme,
-            minute: now / 60,
-        };
+        // Draw the same totals as thread details while the rest of a new reading is still on its way.
+        let mut read = self.read.clone();
+        if let (Some(read), Some((added, removed))) = (&mut read, lines) {
+            (read.additions, read.deletions) = (added, removed);
+        }
+        let built = BuildInputs { read, failed: self.failed.clone(), all: self.all, width, theme, minute: now / 60 };
         if self.built.as_ref() != Some(&built) {
             let pen = Pen { app, theme: &theme, inside: usize::from(width).saturating_sub(3), now };
             self.column.clear();
@@ -918,6 +917,7 @@ impl PullRequestPane {
 
 /// What the pane draws with, of what is around it.
 pub struct PullRequestSurroundings<'a> {
+    pub lines: Option<(u64, u64)>,
     pub title: &'a str,
     pub status: &'a str,
     pub lit: bool,
@@ -1011,6 +1011,11 @@ struct Pen<'a> {
 
 type Line = Vec<Span<'static>>;
 
+pub(crate) fn line_counts(added: u64, removed: u64, theme: &Theme) -> [Span<'static>; 3] {
+    let colors = theme::diff(theme);
+    [format!("+{added}").fg(colors.added_sign), " ".into(), format!("−{removed}").fg(colors.removed_sign)]
+}
+
 impl Pen<'_> {
     /// Each review thread drawn goes into `threads`, in the order drawn.
     fn body(&self, built: &BuildInputs, threads: &mut Vec<(String, View)>) -> Vec<View> {
@@ -1042,13 +1047,8 @@ impl Pen<'_> {
         }
         let branches = format!("{} ← {}", one_line(self.app, &read.base_branch), one_line(self.app, &read.head_branch));
         let files = if read.changed_files == 1 { "1 file".to_owned() } else { format!("{} files", read.changed_files) };
-        let colors = theme::diff(theme);
-        let size = vec![
-            format!("{files}  ").fg(theme.muted),
-            format!("+{}", read.additions).fg(colors.added_sign),
-            " ".into(),
-            format!("−{}", read.deletions).fg(colors.removed_sign),
-        ];
+        let mut size = vec![format!("{files}  ").fg(theme.muted)];
+        size.extend(line_counts(read.additions, read.deletions, theme));
         vec![first, vec![cut_end(self.app, &branches, self.inside).fg(theme.muted)], size]
     }
 
@@ -1321,9 +1321,10 @@ impl CompanionPane for PullRequestPane {
         // Until it is read, what the daemon last synced of it stands in.
         let thread = model.thread_shown();
         let linked = thread.as_ref().and_then(|thread| self.id.in_thread(thread));
-        let synced = linked.and_then(|link| link.snapshot.as_ref()).map(|snapshot| snapshot.title.as_str());
+        let synced = linked.and_then(|link| link.snapshot.as_ref());
+        let lines = synced.and_then(|snapshot| snapshot.lines).map(|lines| (lines.added, lines.removed));
         let number = self.id.number();
-        let title = match self.title().or(synced) {
+        let title = match self.title().or_else(|| synced.map(|snapshot| snapshot.title.as_str())) {
             Some(title) => format!("#{number} {}", one_line(app, title)),
             None => format!("Pull request #{number}"),
         };
@@ -1339,7 +1340,7 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::draw(
             self,
             app,
-            PullRequestSurroundings { title: &title, status: &status, lit, others, now, watch },
+            PullRequestSurroundings { title: &title, status: &status, lit, others, now, watch, lines },
         );
     }
 
@@ -1645,6 +1646,7 @@ mod tests {
                 head_branch: "checks".to_owned(),
                 base_branch: "main".to_owned(),
                 is_draft: false,
+                lines: None,
                 ended: None,
             };
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
@@ -1726,6 +1728,7 @@ mod tests {
             head_branch: "checks".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            lines: None,
             ended: None,
         };
         let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());

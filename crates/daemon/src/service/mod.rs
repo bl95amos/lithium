@@ -30,12 +30,12 @@ Usage: lithiumd service <command>
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-By default, worker and both let your Tailscale devices pair without a code.
+By default, all kinds let your Tailscale devices pair without a code.
 
 Installing again restarts the service. A restart ends running turns and
 processes in thread terminals.";
 
-const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
+const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET", "LITHIUM_SERVICE"];
 
 /// Given named from the root: the service runs in the user's home, not where `install` ran.
 const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
@@ -84,6 +84,46 @@ struct Service {
     file: PathBuf,
 }
 
+pub(crate) fn running_as_service() -> bool {
+    std::env::args_os().nth(1).is_some_and(|arg| arg == LOGIN)
+}
+
+pub(crate) fn require_login_service() -> Result<(), String> {
+    if !running_as_service() {
+        return Err("Foreground daemon. Use lithium update on this machine.".into());
+    }
+    service()?.installed()
+}
+
+pub(crate) fn launcher() -> Result<PathBuf, String> {
+    started_as().map_err(|error| format!("cannot name this program to the service: {error}"))
+}
+
+/// A settings change applies at the next login. Installing again would replace the saved
+/// environment and end the very session that asked for the change.
+pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -> Result<bool, String> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let service = service()?;
+    let installed = service.file.try_exists().map_err(|e| format!("Cannot check the login service: {e}"))?;
+    if !installed && enabled != Some(true) {
+        return Ok(false);
+    }
+    if let Some(on) = enabled {
+        if !installed {
+            service.configure(&program?, None)?;
+        } else if on {
+            service.manager.linger()?;
+        }
+        service.manager.set_enabled(&service.name, on)?;
+    }
+    let actual = service.manager.enabled(&service.name)?;
+    if enabled.is_some_and(|asked| asked != actual) {
+        return Err("The service manager did not apply the change. Refresh to check again.".into());
+    }
+    Ok(actual)
+}
+
 /// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
 fn service() -> Result<Service, String> {
     let name = match std::env::var("LITHIUM_SERVICE") {
@@ -104,8 +144,7 @@ fn service() -> Result<Service, String> {
 }
 
 impl Service {
-    fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
-        let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
+    fn configure(&self, program: &Path, kind: Option<MachineKind>) -> Result<String, String> {
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
         let mut settings = settings()?;
@@ -114,19 +153,25 @@ impl Service {
         if on_tailnet {
             settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
         }
-        let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
+        let written = self.manager.written(&self.home, &self.name, program, &settings)?;
         self.manager.linger()?;
         if let Some(kind) = kind {
             crate::machines::install_kind(kind)?;
         }
         write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
+        Ok(given(&settings, on_tailnet, crate::machines::stored_reachability()))
+    }
+
+    fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
+        let program = launcher()?;
+        let settings = self.configure(&program, kind)?;
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
             "The service {} runs {} from every login on, and runs now. Its log: {}\n{}",
             self.name,
             program.display(),
             self.manager.log(&self.home, &self.name),
-            given(&settings, on_tailnet, crate::machines::stored_reachability())
+            settings
         ))
     }
 
@@ -196,21 +241,13 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
     let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
     let own = match stored {
         Err(why) => {
-            return format!("It cannot read this machine's kind, so it listens nowhere, as a controller does: {why}");
+            return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
         Ok(None) if on_tailnet || !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
         Ok(own) => own.unwrap_or_default(),
     };
-    if own.kind == MachineKind::Controller {
-        let controller = "machine is a controller, which wins, so it listens nowhere: lithium pair --kind both changes \
-                          that.";
-        return match (on_tailnet, named) {
-            (true, _) => format!("{defaulted}, but this {controller}"),
-            (false, true) => format!("LITHIUM_LISTEN names where to listen, but this {controller}"),
-            (false, false) => "This machine is a controller, so it listens nowhere: lithium pair --kind both changes \
-                               that."
-                .to_owned(),
-        };
+    if own.closed {
+        return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();
     }
     let Some(by) = own.by else {
         return match (on_tailnet, named) {
@@ -242,7 +279,7 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
         ),
         (false, false) if crate::tailscale::installed() => format!(
             "LITHIUM_LISTEN names no place, but this machine is {set}, which wins, so it listens for other machines \
-             at {tailnet}: lithium pair --kind controller has it listen nowhere."
+             at {tailnet}."
         ),
         (false, false) => format!(
             "This machine is {set}, but LITHIUM_LISTEN names no place and Tailscale is not installed here, so it has \

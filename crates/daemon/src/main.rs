@@ -161,8 +161,21 @@ fn raise_open_files_limit() {
 
 fn clear_restart_pending(marker: &Path) {
     let Ok(awaited) = std::fs::read_to_string(marker) else { return };
-    if newer(awaited.trim(), env!("CARGO_PKG_VERSION")) {
+    let current = env!("CARGO_PKG_VERSION");
+    if newer(awaited.trim(), current) {
         return;
+    }
+    // Only a service actually running the requested script install can retire its predecessor.
+    if awaited.trim() == current
+        && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
+        && let Ok(binary) = versions.join("current/bin/lithiumd").canonicalize()
+        && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
+        && let Ok(selected) = versions.join("current/bin/lithium").canonicalize()
+        && let Ok(script @ lithium_update::Installer::Script { .. }) =
+            lithium_update::Installer::of(Path::new("mise"), &selected)
+        && script.version().as_deref() == Ok(current)
+    {
+        script.remove_older();
     }
     if let Err(error) = std::fs::remove_file(marker) {
         eprintln!("lithiumd: cannot remove {}: {error}", marker.display());
@@ -170,8 +183,8 @@ fn clear_restart_pending(marker: &Path) {
 }
 
 fn newer(version: &str, than: &str) -> bool {
-    let numbers = |version: &str| version.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
-    matches!((numbers(version), numbers(than)), (Some(version), Some(than)) if version > than)
+    use lithium_update::Version;
+    matches!((Version::parse(version), Version::parse(than)), (Ok(version), Ok(than)) if version > than)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,9 +228,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     let (claude_git, codex_git) = (git.clone(), git.clone());
     let claude = Provider {
         name: "Claude".to_owned(),
+        programs: &["claude", "node"],
         hears_limits: true,
         takes_arguments: true,
-        takes_key: false,
         agent: Arc::new(move |launching| {
             let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
@@ -228,9 +241,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     };
     let codex = Provider {
         name: "Codex".to_owned(),
+        programs: &["codex"],
         hears_limits: true,
         takes_arguments: true,
-        takes_key: false,
         agent: Arc::new(move |launching| {
             let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
@@ -242,9 +255,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     };
     let antigravity = Provider {
         name: "Antigravity".to_owned(),
+        programs: &["agy"],
         hears_limits: true,
         takes_arguments: false,
-        takes_key: true,
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());

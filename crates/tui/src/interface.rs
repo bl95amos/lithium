@@ -1,5 +1,5 @@
 //! `interface.json` in the state directory holds `threads_column` and `details_column`, in `every_project` whether the
-//! list shows a folder for each project, in `loaded_skills` whether details list skills (off by default),
+//! list shows a folder for each project, in `loaded_skills` whether details list skills (on by default),
 //! in `update_channel` the local release choice (Stable by default),
 //! in `readable_line_length` whether a thread keeps to the lane, in `panes` the panes of each thread that has
 //! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
@@ -12,9 +12,9 @@
 
 use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
-use crate::update::Channel;
+use lithium_client::data::Channel;
 use lithium_client::data::SendId;
-use lithium_client::files::write_whole;
+use lithium_client::local::edit_interface;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ struct InterfaceFile {
     details_column: bool,
     #[serde(default)]
     every_project: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     loaded_skills: bool,
     #[serde(default)]
     update_channel: Channel,
@@ -75,7 +75,7 @@ impl Default for InterfaceFile {
             threads_column: true,
             details_column: true,
             every_project: false,
-            loaded_skills: false,
+            loaded_skills: true,
             update_channel: Channel::Stable,
             readable_line_length: true,
             panes: Map::new(),
@@ -162,15 +162,6 @@ impl Interface {
         self.kept.update_channel
     }
 
-    // The update command runs in another process. Only show a choice it can actually read.
-    pub fn choose_channel(&mut self, channel: Channel) -> bool {
-        let saved = self.write(|kept| kept.update_channel = channel);
-        if saved {
-            self.kept.update_channel = channel;
-        }
-        saved
-    }
-
     pub fn keeps_readable(&self) -> bool {
         self.kept.readable_line_length
     }
@@ -207,14 +198,6 @@ impl Interface {
 
     fn write(&self, change: impl FnOnce(&mut InterfaceFile)) -> bool {
         let Some(state) = &self.state else { return false };
-        let mut kept = InterfaceFile::read(state);
-        change(&mut kept);
-        let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
-        let text = serde_json::to_string_pretty(&kept).map(|text| text + "\n");
-        let saved = text.is_ok_and(|text| write_whole(state, &incoming, &state.join(FILE), &text).is_ok());
-        if !saved {
-            let _ = std::fs::remove_file(&incoming);
-        }
-        saved
+        edit_interface(state, change).is_ok()
     }
 }

@@ -431,7 +431,11 @@ impl DaemonOffer {
     /// The accounts of the agent's provider, the agent's own among them.
     pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
-        self.accounts.iter().filter(|account| Some(&account.provider) == provider).cloned().collect()
+        self.accounts
+            .iter()
+            .filter(|account| account.active() && Some(&account.provider) == provider)
+            .cloned()
+            .collect()
     }
 
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
@@ -1142,8 +1146,7 @@ impl Daemons {
 
     /// Where the new thread on `machine` could run instead: each machine that keeps the same repository as a project,
     /// or, out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s
-    /// own among them, this machine first and the rest by name. A worker is among them only as `machine`, and a
-    /// checkout never.
+    /// own among them if eligible, this machine first and the rest by name.
     pub fn run_on(&self, machine: Machine) -> Vec<FolderAt> {
         let folder = self.unsent.new_thread().folder.clone();
         if folder.is_empty() || self.unsent.new_thread().handoff.is_some() {
@@ -1156,8 +1159,9 @@ impl Daemons {
             }
             false => self.group_folders(machine, &folder),
         };
-        machines.retain(|other| other.machine != machine && !self.machines.is_worker(other.machine));
+        machines.retain(|other| other.machine != machine);
         machines.push(FolderAt { machine, folder });
+        machines.retain(|other| self.machines.hosts_projects(other.machine));
         let name = |machine: Machine| self.machines.name(machine).to_lowercase();
         machines.sort_by_key(|at| (at.machine != Machine::HERE, name(at.machine)));
         machines
@@ -1643,21 +1647,19 @@ impl Daemons {
 
     /// The machine a thread without a project starts on, of those up that offer one and are not [`Self::avoided`]:
     /// this one, else `on`, else the only one. Where this machine is avoided, it is `on`, else the first of the others
-    /// by name, and this one only with no other.
+    /// by name.
     pub fn starts_alone(&self, on: Machine) -> Option<Machine> {
         let offers = |machine: &Machine| {
             self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
         };
-        let offering: Vec<Machine> = self.machines.all().into_iter().filter(offers).collect();
         let avoided = self.avoided();
-        let taken: Vec<Machine> = offering.iter().copied().filter(|machine| !avoided.contains(machine)).collect();
+        let taken: Vec<_> =
+            self.machines.all().into_iter().filter(offers).filter(|machine| !avoided.contains(machine)).collect();
         if !avoided.contains(&Machine::HERE) {
             let first = [Machine::HERE, on].into_iter().find(|machine| taken.contains(machine));
             return first.or(if let [only] = taken[..] { Some(only) } else { None });
         }
-        let other =
-            taken.into_iter().min_by_key(|machine| (*machine != on, self.machines.name(*machine).to_lowercase()));
-        other.or(offering.contains(&Machine::HERE).then_some(Machine::HERE))
+        taken.into_iter().min_by_key(|machine| (*machine != on, self.machines.name(*machine).to_lowercase()))
     }
 
     /// Only an agent that takes the user's choice lists its models, and each is asked once.
