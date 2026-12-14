@@ -1,10 +1,9 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
+use lithium_protocol::machines::{MachineKind, Member};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use tokio::io::AsyncReadExt;
 
 struct Daemon {
     machines: Arc<Machines>,
@@ -35,7 +34,7 @@ impl Daemon {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
-        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve, std::future::pending())));
+        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve)));
         address
     }
 
@@ -89,6 +88,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
         kind: MachineKind::Both,
         off: false,
         connected: false,
+        other_links: Some(Vec::new()),
         last_connected: None,
     }
 }
@@ -129,9 +129,10 @@ async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_and_switche
     let members = daemon.list().await;
 
     let at = |address: &str| address.parse::<SocketAddr>().unwrap();
-    let mini = Member { off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
-    let desk = Member { last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
-    assert_eq!(members, [mini, desk, member("Framework", &[])]);
+    let mini = Member { other_links: None, off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
+    let desk =
+        Member { other_links: None, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
+    assert_eq!(members, [mini, desk, Member { other_links: None, ..member("Framework", &[]) }]);
     let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
     assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
 }
@@ -188,33 +189,16 @@ async fn the_machines_files_are_the_users_alone() {
 }
 
 #[tokio::test]
-async fn made_a_controller_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
-    let target = Daemon::new();
-    let (serve, _served) = mpsc::unbounded_channel();
-    let _running =
-        tokio::spawn(target.machines.keep_listening(vec![ListenAddress::At("127.0.0.1:0".parse().unwrap())], serve));
-    let set = |by| target.ask(MachinesRequest::SetReachability { by });
-    let MachinesAnswer::Reachability { listening, .. } = set(ReachableBy::Code).await else { panic!("not listening") };
-    let code = target.allow("Framework").await;
-    let own = PrivateKey::generate().unwrap();
-    let mut pairing = TcpStream::connect(listening[0]).await.unwrap();
-    let mut handshake = noise::handshake(PAIRING, &own, &pre_shared_key(&code), true).unwrap();
-    pairing.write_all(&[PAIRING]).await.unwrap();
-    write_handshake(&mut pairing, &mut handshake).await.unwrap();
-    read_handshake(&mut handshake, &read_frame(&mut pairing, HANDSHAKE_FRAME).await.unwrap()).unwrap();
-    let mut link = TcpStream::connect(listening[0]).await.unwrap();
-    link.write_all(&[LINK]).await.unwrap();
-
-    let controller = MachineKind::Controller;
-    let made = target.ask(MachinesRequest::SetKind { machine: None, kind: controller }).await;
-    assert_eq!(made, MachinesAnswer::Kind { machine: None, kind: controller });
-
-    for stream in [&mut pairing, &mut link] {
-        // Well within HANDSHAKE_WITHIN, after which an unfinished connection ends however the setting stands.
-        let read = tokio::time::timeout(HANDSHAKE_WITHIN / 5, stream.read(&mut [0; 1])).await;
-        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
-    }
-    let _ = write_handshake(&mut pairing, &mut handshake).await;
-    assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
-    assert_eq!(target.list().await, []);
+async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers_channel() {
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+    let (target, caller, _) = paired().await;
+    let file = target.directory.state().join("interface.json");
+    std::fs::write(&file, r#"{"panes":{"kept":1}}"#).unwrap();
+    let set =
+        MachinesRequest::Release { machine: Some("Mac mini".into()), action: ReleaseAction::Choose(Channel::Dev) };
+    assert!(matches!(caller.ask(set).await, MachinesAnswer::Release { .. }));
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(kept, serde_json::json!({"panes":{"kept":1},"update_channel":"dev"}));
+    let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(caller.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
 }

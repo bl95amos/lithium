@@ -11,7 +11,7 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
@@ -33,7 +33,6 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -207,8 +206,7 @@ pub struct Claude {
 enum Program {
     /// Or the SDK's own copy if `None`.
     Given(Option<String>),
-    /// Looked for as each turn starts, so that nothing is looked for until a thread needs it; the SDK's own copy if
-    /// there is none.
+    /// The packaged SDK omits its own copy of Claude Code.
     OnPath,
 }
 
@@ -421,17 +419,6 @@ impl Claude {
             goal_command: None,
         }
     }
-}
-
-fn find_program(name: &str) -> Option<String> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|folder| folder.join(name))
-        .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })?
-        .into_os_string()
-        .into_string()
-        .ok()
 }
 
 /// The session's identifier is kept in the thread's record, so that an adapter started again, by this daemon or a later
@@ -931,7 +918,11 @@ impl ClaudeAgent {
         }
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
-            Program::OnPath => find_program("claude"),
+            Program::OnPath => {
+                required_program("Claude Code", "node")?;
+                let claude = required_program("Claude Code", "claude")?;
+                Some(claude.into_os_string().into_string().map_err(|_| "The path to Claude Code is not UTF-8.")?)
+            }
         };
         if let Some(program) = program {
             options["pathToClaudeCodeExecutable"] = json!(program);
@@ -946,12 +937,7 @@ impl ClaudeAgent {
             options["forkSession"] = json!(true);
         }
         if let Some(environment) = &self.claude.environment {
-            let mut environment = environment.clone();
-            let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
-            for (name, value) in setup.variables(home.as_deref()) {
-                environment.insert(name, json!(value.to_string_lossy()));
-            }
-            options["env"] = Value::Object(environment);
+            options["env"] = Value::Object(environment.clone());
         }
         launch::add(&mut options, &setup.arguments);
         if let Some(Server { command, args, env }) = tools {
@@ -1017,7 +1003,8 @@ impl ClaudeAgent {
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
         let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
-        let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
+        let mut options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
+        launch::summaries(&mut options);
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
         let told =

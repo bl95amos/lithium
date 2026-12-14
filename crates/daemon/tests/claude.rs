@@ -74,6 +74,8 @@ fn options(session: Option<&str>) -> Value {
     let mut options = json!({
         "cwd": temp_folder(),
         "includePartialMessages": true,
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "settings": {"showThinkingSummaries": true},
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
         "permissionMode": "bypassPermissions",
@@ -2290,9 +2292,9 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
     let claude = stand_in(&launches, "lasts");
     let provider = Provider {
         name: "Claude".to_owned(),
+        programs: &[],
         hears_limits: false,
         takes_arguments: true,
-        takes_key: false,
         agent: Arc::new(move |launching| {
             let claude = claude.on(launching);
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
@@ -2305,6 +2307,8 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
     };
     client::start_daemon(&path, Agents::new().provide("claude", provider));
     let mut client = Client::join(&path.0).await;
+    let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };
+    client.call(request::ChangeAccount { change }).await.unwrap_or_else(|failure| panic!("{}", failure.message));
     let arguments = format!("--append-system-prompt-file '{}' --append-system-prompt 'Inline words.'", file.display());
     let change = AccountChange::SetArguments { account: "claude".to_owned(), arguments };
     let changed = client.call(request::ChangeAccount { change }).await;
@@ -2633,7 +2637,7 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
     assert!(first.iter().any(|line| line["type"] == "apply_flag_settings" && line["settings"] == flags), "{first:#?}");
     let again = given_to("Third").expect("the third message reached no Claude");
     assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
-    assert_eq!((&again[0]["effort"], &again[0]["settings"]), (&json!("high"), &json!({"fastMode": true})));
+    assert_eq!((&again[0]["effort"], &again[0]["settings"]["fastMode"]), (&json!("high"), &json!(true)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

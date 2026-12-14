@@ -5,9 +5,9 @@
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
-use super::{Machines, lock};
+use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +24,12 @@ use tokio::task::JoinSet;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    Startup {
+        enabled: Option<bool>,
+    },
+    Release {
+        action: ReleaseAction,
+    },
     /// The target takes it, answering with its own.
     Roster(Shared),
     Linear(linear::Shared),
@@ -37,6 +43,14 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    Startup {
+        result: Result<bool, String>,
+        uses_linger: bool,
+        managed: bool,
+    },
+    Release {
+        result: Result<ReleaseStatus, String>,
+    },
     Roster(Shared),
     Linear(linear::Shared),
     /// The answer to a request of a `type` this daemon does not know.
@@ -173,6 +187,9 @@ impl Machines {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
                 let given = self.give_roster(&key, &mut connection).await;
+                if given.is_ok() {
+                    self.identify_link(key, &connection.stream);
+                }
                 connection.close().await;
                 given
             }
@@ -181,6 +198,19 @@ impl Machines {
         if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
         }
+    }
+
+    pub(super) fn settings_target(&self, name: &str) -> Result<(PublicKey, Vec<SocketAddr>), String> {
+        let roster = self.roster()?;
+        let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
+        if local.off {
+            return Err("Switched off here".into());
+        }
+        let addresses = entry.dialed_at();
+        if addresses.is_empty() {
+            return Err("No address. Check “Can be reached by” there.".into());
+        }
+        Ok((entry.key, addresses))
     }
 
     /// A member yet to be given the present roster is given it first, over the same connection, so that it holds every
@@ -267,17 +297,30 @@ impl Machines {
                     Ok(Ok(None)) => None,
                     Ok(Err(_)) | Err(_) => return,
                 };
+            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. } | Request::SetKind { .. })) {
+                let allowed = self.roster().is_ok_and(|roster| {
+                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
+                });
+                if !allowed {
+                    return;
+                }
+            }
             let answered = match request {
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
+                Some(Request::Release { action }) => Ok(Answer::Release { result: self.handle_release(action).await }),
+                Some(Request::Startup { enabled }) => Ok(self.own_startup(enabled).await),
                 Some(Request::SetKind { kind }) => {
-                    if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
-                        self.answer_kind(GroupConnection { stream, transport, caller }, kind);
+                    if let Err(error) = self.set_own_kind(kind).await {
+                        eprintln!("lithiumd: cannot take the kind another member requested: {error}");
                     }
-                    return;
+                    self.roster().map(|roster| Answer::Roster(roster.told_to(&caller)))
                 }
-                Some(Request::Roster(members)) => self.answer_roster(caller, members).map(Answer::Roster),
+                Some(Request::Roster(members)) => self.answer_roster(caller, members).map(|roster| {
+                    self.identify_link(caller, &stream);
+                    Answer::Roster(roster)
+                }),
                 None => Ok(Answer::Unknown),
             };
             let answer = match answered {
@@ -291,23 +334,6 @@ impl Machines {
                 return;
             }
         }
-    }
-
-    /// Becoming a controller ends the listener the connection came in by, and with it every connection that listener
-    /// has not handed on, so this one is handed to a task of its own, which answers once the kind is set or refused.
-    /// A controller dials no other controller, so the answer may be all the caller ever hears of it.
-    fn answer_kind(self: &Arc<Self>, grouped: GroupConnection, kind: MachineKind) {
-        let GroupConnection { mut stream, mut transport, caller } = grouped;
-        let machines = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = machines.set_own_kind(kind).await {
-                eprintln!("lithiumd: cannot take the kind another member of the group asked for: {error}");
-            }
-            if let Ok(roster) = machines.roster() {
-                let _ = send(&mut stream, &mut transport, &Answer::Roster(roster.told_to(&caller))).await;
-            }
-            let _ = stream.shutdown().await;
-        });
     }
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
@@ -337,7 +363,13 @@ impl Connection {
             send(&mut self.stream, &mut self.transport, request).await?;
             receive::<Answer>(&mut self.stream, &mut self.transport).await
         };
-        match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
+        // Checking can make two GitHub requests. Installing also downloads the archive.
+        let within = match request {
+            Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
+            Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
+            _ => ANSWERED_WITHIN,
+        };
+        match tokio::time::timeout(within, asked).await {
             Ok(Ok(Some(answer))) => Ok(answer),
             Ok(Ok(None)) | Err(_) => Err(ExchangeFailure::Unanswered),
             Ok(Err(error)) => Err(ExchangeFailure::Failed(error)),
