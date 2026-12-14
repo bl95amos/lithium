@@ -370,13 +370,10 @@ impl Store {
     /// all content. Each thread comes with its conversation set aside where nothing works in it, so that no more than
     /// one is held whole at a time. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
-        let mut unread = false;
         for id in thread_ids(&self.0.threads)? {
             let path = self.thread_path(id);
             let read = self.read(&path);
-            unread |= read.is_err();
-            let referred = read.as_ref().map(|bytes| content::mentions(bytes)).unwrap_or_default();
-            self.0.content.note(id, referred);
+            self.0.content.note(id, read.as_deref().ok().map(content::mentions));
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
@@ -386,7 +383,7 @@ impl Store {
                 loaded
             }));
         }
-        if !unread && let Err(error) = self.sweep() {
+        if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
         }
         Ok(())
@@ -1426,7 +1423,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn content_a_thread_file_that_cannot_be_read_refers_to_stays() {
+    async fn an_unreadable_thread_keeps_its_image_through_startup_and_deletion_of_another_thread() {
         let directory = TestDirectory::new();
         let (thread, kept) = {
             let store = Store::open(&directory.0).unwrap();
@@ -1436,7 +1433,8 @@ pub(crate) mod tests {
         };
         // Reading a folder fails whoever reads it, root included.
         let file = directory.thread_file(thread.0);
-        std::fs::remove_file(&file).unwrap();
+        let saved = directory.beside("saved");
+        std::fs::rename(&file, &saved).unwrap();
         std::fs::create_dir(&file).unwrap();
 
         let store = Store::open(&directory.0).unwrap();
@@ -1444,7 +1442,21 @@ pub(crate) mod tests {
         store.load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
 
         assert_eq!(loaded, [false], "a thread file was loaded");
-        assert!(kept.exists(), "content a thread file that cannot be read refers to was removed");
+        assert!(kept.exists(), "startup removed the image");
+
+        let (other, journal, _) = showing(&directory, &store, &[1; 1000]);
+        store.delete(other, &journal).unwrap();
+        assert!(kept.exists(), "deleting another thread removed the shared image");
+        store.close();
+        drop(store);
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(saved, file).unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        let mut restored = None;
+        store.load_threads(|loaded| restored = Some(store.resume(loaded.unwrap()))).unwrap();
+        store.delete(thread, &restored.unwrap().journal).unwrap();
+        assert!(!kept.exists(), "cleanup did not resume after the file became readable");
     }
 
     #[tokio::test]
