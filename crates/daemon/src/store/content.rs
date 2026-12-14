@@ -23,15 +23,18 @@ pub(super) struct Content {
     state: Mutex<State>,
 }
 
+#[derive(Default)]
 struct State {
     next: u64,
+    /// An unreadable journal may refer to any file until the next startup can read it.
+    incomplete: bool,
     /// A thread that is not here, such as one deleted, keeps nothing.
     threads: HashMap<ThreadId, HashSet<ContentHash>>,
 }
 
 impl State {
-    fn refer_to(&self, hash: &ContentHash) -> bool {
-        self.threads.values().any(|referred| referred.contains(hash))
+    fn unreferenced(&self, hash: &ContentHash) -> bool {
+        !self.incomplete && self.threads.values().all(|referred| !referred.contains(hash))
     }
 }
 
@@ -44,11 +47,15 @@ impl Content {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        Ok(Self { directory, state: Mutex::new(State { next: 0, threads: HashMap::new() }) })
+        Ok(Self { directory, state: Mutex::new(State::default()) })
     }
 
-    pub(super) fn note(&self, thread: ThreadId, referred: HashSet<ContentHash>) {
-        self.lock().threads.entry(thread).or_default().extend(referred);
+    pub(super) fn note(&self, thread: ThreadId, referred: Option<HashSet<ContentHash>>) {
+        let mut state = self.lock();
+        match referred {
+            Some(hashes) => state.threads.entry(thread).or_default().extend(hashes),
+            None => state.incomplete = true,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -88,7 +95,7 @@ impl Content {
     fn hold(&self, thread: ThreadId, sha256: ContentHash, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.directory.join(name);
         let mut state = self.lock();
-        let State { next, threads } = &mut *state;
+        let State { next, threads, .. } = &mut *state;
         let Some(referred) = threads.get_mut(&thread) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
         };
@@ -125,14 +132,14 @@ impl Content {
     pub(super) fn forget(&self, thread: ThreadId) {
         let mut state = self.lock();
         let referred = state.threads.remove(&thread).unwrap_or_default();
-        let unreferred: HashSet<ContentHash> = referred.into_iter().filter(|hash| !state.refer_to(hash)).collect();
+        let unreferred: HashSet<ContentHash> = referred.into_iter().filter(|hash| state.unreferenced(hash)).collect();
         self.remove(unreferred);
     }
 
     /// Blocks on the disk.
     pub(super) fn sweep(&self) -> io::Result<()> {
         let state = self.lock();
-        self.remove_where(|hash| !state.refer_to(hash))
+        self.remove_where(|hash| state.unreferenced(hash))
     }
 
     /// Called with the content store held.
