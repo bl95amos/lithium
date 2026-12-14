@@ -268,7 +268,7 @@ impl Machines {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
             if roster.is_member(&key) {
-                roster.merge(members.clone(), &own);
+                roster.merge(members.clone(), &own)?;
             }
             Ok(())
         })?;
@@ -341,7 +341,7 @@ impl Machines {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
             if roster.is_member(&caller) {
-                roster.merge(members, &own);
+                roster.merge(members, &own)?;
             }
             Ok(())
         })?;

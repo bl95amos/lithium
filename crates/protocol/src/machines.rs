@@ -36,6 +36,19 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Even a machine whose clock has reset to 1970 can accept today's group.
+const CLOCK_LEEWAY: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// A moving limit leaves room for subsequent edits, unlike a fixed maximum that a peer could pin permanently.
+pub fn latest_group_time() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().saturating_add(CLOCK_LEEWAY)
+}
+
+/// Recovery must give every copy the same order regardless of restart time. A lost stamp counts as a legacy
+/// change, except that a removal must beat an old copy and still leave room to pair or star again at the epoch.
+pub const RECOVERED_REMOVAL: Duration = Duration::from_secs(CLOCK_LEEWAY.as_secs() - 1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

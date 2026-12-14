@@ -7,7 +7,7 @@
 use super::noise::PublicKey;
 use super::since_epoch;
 use lithium_protocol::Favorites;
-use lithium_protocol::machines::MachineKind;
+use lithium_protocol::machines::{MachineKind, RECOVERED_REMOVAL, latest_group_time};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::SystemTime;
@@ -76,6 +76,12 @@ impl Addresses {
 }
 
 impl Entry {
+    fn stamps(&mut self) -> impl Iterator<Item = &mut u64> {
+        [&mut self.joining, &mut self.found.stamp, &mut self.listens.stamp, &mut self.kind.stamp]
+            .into_iter()
+            .chain(self.device.as_mut().map(|device| &mut device.stamp))
+    }
+
     pub fn device_id(&self) -> Option<&str> {
         self.device.as_ref().map(|device| device.id.as_str())
     }
@@ -110,8 +116,15 @@ impl Entry {
     }
 }
 
-/// Seconds since the Unix epoch, or one above `held` where that is greater, so that what a daemon writes stands over
-/// all it has heard of. A `held` of the largest stamp is met, not passed.
+fn check_stamps<'a>(entries: impl Iterator<Item = &'a mut Entry>, favorites: &Favorites) -> Result<(), String> {
+    let latest = latest_group_time().as_secs();
+    if entries.flat_map(Entry::stamps).any(|stamp| *stamp > latest) || !favorites.valid_timestamps() {
+        return Err("a machine's group timestamp is too far ahead of this machine's clock".to_owned());
+    }
+    Ok(())
+}
+
+/// Advance even on a second edit in the same second. The roster is checked before it can be saved.
 fn stamp(held: u64) -> u64 {
     since_epoch(SystemTime::now()).max(held.saturating_add(1))
 }
@@ -167,6 +180,27 @@ pub(super) struct Shared {
 }
 
 impl Roster {
+    /// Older daemons could have stored an impossible stamp. Preserve the value it labeled, including removals.
+    pub fn repair_stamps(&mut self) {
+        let latest = latest_group_time().as_secs();
+        for member in &mut self.members {
+            let entry = &mut member.entry;
+            if entry.removed && entry.joining > latest {
+                entry.joining = RECOVERED_REMOVAL.as_secs();
+            }
+            for stamp in entry.stamps() {
+                if *stamp > latest {
+                    *stamp = 1;
+                }
+            }
+        }
+        self.favorites.repair_timestamps();
+    }
+
+    pub fn check_stamps(&mut self) -> Result<(), String> {
+        check_stamps(self.members.iter_mut().map(|member| &mut member.entry), &self.favorites)
+    }
+
     pub fn shared(&self) -> Shared {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
         Shared { members, favorites: self.favorites.clone() }
@@ -314,7 +348,8 @@ impl Roster {
     }
 
     /// Where this machine's own entry comes to be removed, it lets go of every entry, keeping a group of itself alone.
-    pub fn merge(&mut self, theirs: Shared, own: &PublicKey) -> Removal {
+    pub fn merge(&mut self, mut theirs: Shared, own: &PublicKey) -> Result<Removal, String> {
+        check_stamps(theirs.members.iter_mut(), &theirs.favorites)?;
         for entry in theirs.members {
             let key = entry.key;
             match self.members.iter_mut().find(|kept| kept.entry.key == key) {
@@ -332,10 +367,10 @@ impl Roster {
         }
         if self.of(own).is_some_and(|kept| kept.entry.removed) {
             self.members.clear();
-            return Removal::Here;
+            return Ok(Removal::Here);
         }
         self.favorites.merge(&theirs.favorites);
-        Removal::NotHere
+        Ok(Removal::NotHere)
     }
 
     /// For a machine an earlier Lithium kept. Its joining and where it was found are of stamp 1, below every pairing's.
@@ -372,8 +407,8 @@ mod tests {
     }
 
     fn exchange((caller, caller_key): (&mut Roster, PublicKey), (target, target_key): (&mut Roster, PublicKey)) {
-        target.merge(caller.told_to(&target_key), &target_key);
-        caller.merge(target.told_to(&caller_key), &caller_key);
+        target.merge(caller.told_to(&target_key), &target_key).unwrap();
+        caller.merge(target.told_to(&caller_key), &caller_key).unwrap();
     }
 
     #[test]
