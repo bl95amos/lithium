@@ -41,7 +41,6 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
-    profiles: PathBuf,
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
@@ -312,7 +311,7 @@ impl Store {
         let content = private_directory(directory, "content")?;
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
-        let (accounts, profiles) = (directory.join("accounts.json"), directory.join("accounts"));
+        let accounts = directory.join("accounts.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
@@ -337,7 +336,6 @@ impl Store {
             machines,
             projects,
             accounts,
-            profiles,
             remembered,
             linear,
             defaults,
@@ -368,15 +366,14 @@ impl Store {
     }
 
     /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
-    /// this daemon cannot load, as one of a later version, still keeps what it refers to. Each thread comes with its
-    /// conversation set aside where nothing works in it, so that no more than one is held whole at a time. Blocks on
-    /// the disk.
+    /// this daemon cannot load, as one of a later version, still keeps what it refers to, and one it cannot read keeps
+    /// all content. Each thread comes with its conversation set aside where nothing works in it, so that no more than
+    /// one is held whole at a time. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
         for id in thread_ids(&self.0.threads)? {
             let path = self.thread_path(id);
             let read = self.read(&path);
-            let referred = read.as_ref().map(|bytes| content::mentions(bytes)).unwrap_or_default();
-            self.0.content.note(id, referred);
+            self.0.content.note(id, read.as_deref().ok().map(content::mentions));
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
@@ -402,10 +399,6 @@ impl Store {
 
     pub(crate) fn accounts(&self) -> &Path {
         &self.0.accounts
-    }
-
-    pub(crate) fn profiles(&self) -> &Path {
-        &self.0.profiles
     }
 
     pub(crate) fn remembered(&self) -> &Path {
@@ -1427,6 +1420,43 @@ pub(crate) mod tests {
         assert_eq!(loaded, [false], "a thread file was loaded");
         assert!(!orphan.exists(), "content no thread refers to was kept");
         assert!(kept.exists(), "content a thread file of a later version refers to was removed");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_thread_keeps_its_image_through_startup_and_deletion_of_another_thread() {
+        let directory = TestDirectory::new();
+        let (thread, kept) = {
+            let store = Store::open(&directory.0).unwrap();
+            let (thread, _journal, kept) = showing(&directory, &store, &[1; 1000]);
+            store.close();
+            (thread, kept)
+        };
+        // Reading a folder fails whoever reads it, root included.
+        let file = directory.thread_file(thread.0);
+        let saved = directory.beside("saved");
+        std::fs::rename(&file, &saved).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let store = Store::open(&directory.0).unwrap();
+        let mut loaded = Vec::new();
+        store.load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
+
+        assert_eq!(loaded, [false], "a thread file was loaded");
+        assert!(kept.exists(), "startup removed the image");
+
+        let (other, journal, _) = showing(&directory, &store, &[1; 1000]);
+        store.delete(other, &journal).unwrap();
+        assert!(kept.exists(), "deleting another thread removed the shared image");
+        store.close();
+        drop(store);
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(saved, file).unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        let mut restored = None;
+        store.load_threads(|loaded| restored = Some(store.resume(loaded.unwrap()))).unwrap();
+        store.delete(thread, &restored.unwrap().journal).unwrap();
+        assert!(!kept.exists(), "cleanup did not resume after the file became readable");
     }
 
     #[tokio::test]

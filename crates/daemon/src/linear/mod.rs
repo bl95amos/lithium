@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const ENDPOINT: &str = "https://api.linear.app/graphql";
 
@@ -31,6 +32,8 @@ const LEGACY: u64 = 1;
 const CONFLICT: u64 = 2;
 
 const LONGEST_KEY: usize = 4_096;
+
+const ANSWERED_WITHIN: Duration = Duration::from_secs(60);
 
 pub(crate) struct Linear {
     file: PathBuf,
@@ -151,7 +154,11 @@ impl Linear {
     pub(crate) fn new(file: PathBuf, endpoint: String) -> Self {
         // A refusal is read for what Linear says in it, which a status taken for an error would hide. A redirect is
         // not followed, since it could name another host, and so is answered as the status it is, a failed call.
-        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).build();
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(ANSWERED_WITHIN))
+            .build();
         Self { file, endpoint, agent: ureq::Agent::new_with_config(config), writing: Mutex::new(()) }
     }
 

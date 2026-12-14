@@ -2,7 +2,10 @@
 //! app may name is decided in one place; the daemons' requests, messages, events, framing, and version are not among
 //! it, nor what only finds the daemon on this machine.
 
-pub use lithium_protocol::machines::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+pub use lithium_protocol::machines::{
+    Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
+    UnusedCode,
+};
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::request::CarriedProject;
 pub use lithium_protocol::{
@@ -16,9 +19,9 @@ pub use lithium_protocol::{
     PullRequestActOutcome, PullRequestAddress, PullRequestBadge, PullRequestCheck, PullRequestDetail, PullRequestLink,
     PullRequestSnapshot, PullRequestStanding, PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree,
     Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId,
-    SignIn, Since, Skill, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
-    Thread, ThreadId, ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts,
-    Upload, Verdict, Writer, checks_standing, folded,
+    Since, Skill, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
+    ThreadId, ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload,
+    Verdict, Writer, checks_standing, folded,
 };
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the

@@ -3,7 +3,7 @@
 //! serves the socket reads every message. Errors are in words for the user.
 
 use crate::machine::Machine;
-use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
+use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
     ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 /// The daemon says hello as soon as it accepts.
@@ -148,6 +148,19 @@ pub struct Links {
 struct LinkTask {
     outbox: Outbox,
     task: AbortHandle,
+    /// Wakes this link without replacing a healthy connection or starting a second attempt.
+    refresh: watch::Sender<()>,
+}
+
+impl LinkTask {
+    fn start(link: Option<Link>, path: PathBuf, on: Option<String>, told: Told) -> Self {
+        let (connection, queue) = mpsc::unbounded_channel();
+        let outbox = Outbox::new(connection);
+        let (refresh, requested) = watch::channel(());
+        let task =
+            tokio::spawn(keep(link.map(|up| (up, queue)), path, on, outbox.clone(), told, requested)).abort_handle();
+        Self { outbox, task, refresh }
+    }
 }
 
 impl Links {
@@ -190,14 +203,47 @@ impl Transport for Links {
     }
 
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        if matches!(asked, MachinesRequest::Refresh) {
+            for (machine, link) in &self.carried {
+                if *machine != Machine::HERE {
+                    link.refresh.send_replace(());
+                }
+            }
+        }
         let (path, listener) = (self.path.clone(), self.listener.clone());
         self.runtime.spawn(async move {
-            let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
-            let answer = answering.await.map_err(|error| error.to_string());
+            let answer = ask_machine(&path, &asked).await.map_err(|error| error.to_string());
             let told = Told { machine: Machine::HERE, listener };
             told.tell(Heard::Machines(MachinesReply { request, answer })).await;
         });
     }
+}
+
+/// Losing the service connection is expected during a restart. Only a fresh daemon
+/// reporting the selected version confirms it. Never repeat the install request.
+async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
+    let answer = Link::connect_for_machines(path).await?.ask(asked).await;
+    let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, .. } } = asked else {
+        return answer;
+    };
+    if matches!(answer, Ok(MachinesAnswer::Refused { .. })) {
+        return answer;
+    }
+    let query = MachinesRequest::Release { machine: machine.clone(), action: ReleaseAction::Status };
+    let verify = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(mut link) = Link::connect_for_machines(path).await
+                && let Ok(MachinesAnswer::Release { status }) = link.ask(&query).await
+                && status.running == *target
+            {
+                return MachinesAnswer::Release { status };
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), verify)
+        .await
+        .map_err(|_| io::Error::other(format!("Could not confirm Lithium {target}. Refresh to check.")))
 }
 
 /// Always the connection the app was last told of. A message is never carried over to the next connection, which
@@ -288,7 +334,8 @@ impl Link {
 
     async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
-        let mut link = Self::meet(path, user, hello_within, &opening).await?;
+        // A restart can change the thread protocol. Machine requests only need MachinesHello.
+        let (mut link, _) = Self::meet(path, user, hello_within, &opening).await?;
         let line = next_line(&mut link.lines).await.map_err(ConnectFailure::Unanswered)?;
         link.received += 1;
         let hello: MachinesHello =
@@ -343,7 +390,11 @@ impl Link {
     }
 
     async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        Self::meet(path, user, hello_within, &encode(&Hello::current())).await
+        let (link, hello) = Self::meet(path, user, hello_within, &encode(&Hello::current())).await?;
+        if !hello.is_compatible() {
+            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
+        }
+        Ok(link)
     }
 
     async fn meet(
@@ -351,7 +402,7 @@ impl Link {
         user: LocalUser,
         hello_within: Duration,
         opening: &[u8],
-    ) -> Result<Self, ConnectFailure> {
+    ) -> Result<(Self, Hello), ConnectFailure> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
                 error.kind(),
@@ -418,12 +469,9 @@ impl Link {
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
-        if !hello.is_compatible() {
-            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
-        }
         let lines = reader.lines();
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
-        Ok(Self { lines, received: 1, writer, on: None, held, sending, numbering })
+        Ok((Self { lines, received: 1, writer, on: None, held, sending, numbering }, hello))
     }
 
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
@@ -562,22 +610,16 @@ impl Link {
             // Only an app that has ended refuses it, and then nothing is to be told.
             told.listener.hear(machine, Heard::Said(Box::new(held)));
         }
-        let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
         let on = self.on.clone();
-        let task = tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told)).abort_handle();
-        LinkTask { outbox, task }
+        LinkTask::start(Some(self), path, on, told)
     }
 
     /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
     fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
         let told = Told { machine, listener };
-        let (connection, _) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
         let reason = format!("lithium has yet to reach {on}");
         told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true, untried: true }));
-        let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
-        LinkTask { outbox, task }
+        LinkTask::start(None, path, Some(on), told)
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
@@ -629,18 +671,26 @@ async fn keep(
     on: Option<String>,
     outbox: Outbox,
     told: Told,
+    mut refresh: watch::Receiver<()>,
 ) {
     let mut waits = Backoff::new();
     loop {
         if let Some((up, queue)) = link.take() {
             let since = Instant::now();
             let Some(reason) = up.serve(queue, &told).await else { return };
+            refresh.mark_unchanged();
             waits.dropped_after(since.elapsed());
             if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
                 return;
             }
         }
-        tokio::time::sleep(waits.take()).await;
+        tokio::select! {
+            () = tokio::time::sleep(waits.take()) => {},
+            changed = refresh.changed(), if on.is_some() => {
+                if changed.is_err() { return; }
+                waits = Backoff::new();
+            }
+        }
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(ConnectFailure::Unanswered(error)) => {
@@ -652,8 +702,14 @@ async fn keep(
             }
             Err(ConnectFailure::Refused(error)) => {
                 let reason = error.to_string();
-                told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await;
-                return;
+                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await
+                    || on.is_none()
+                    || refresh.changed().await.is_err()
+                {
+                    return;
+                }
+                waits = Backoff::new();
+                continue;
             }
         };
         let (connection, queue) = mpsc::unbounded_channel();
@@ -860,7 +916,11 @@ mod tests {
         let told = Told { machine: Machine::HERE, listener: Arc::new(Taking) };
 
         let kept = runtime.block_on(async {
-            tokio::time::timeout(LONGEST_WAIT * 2, keep(Some((link, queue)), path.clone(), None, outbox, told)).await
+            tokio::time::timeout(
+                LONGEST_WAIT * 2,
+                keep(Some((link, queue)), path.clone(), None, outbox, told, watch::channel(()).1),
+            )
+            .await
         });
 
         assert!(kept.is_ok(), "the link went on trying after the daemon was refused");

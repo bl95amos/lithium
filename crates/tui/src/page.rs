@@ -3,7 +3,7 @@
 //! that they are on screen.
 
 use crate::chooser;
-use crate::click::{Clicks, PointerAction, RowClick};
+use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model};
@@ -265,7 +265,7 @@ impl PageFacts {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Effort, Command::Mode];
+const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Mode, Command::Settings];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -789,8 +789,8 @@ impl Page {
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(project_key);
-        self.asks_keys.show(vec![keys_line::Line::keyed(chooses.into_iter().collect())]);
+        let chooses = chooses.zip(project_key.map(Click::Key));
+        self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
         self.say_composer(app, model, facts, primary, usize::from(self.lane.width().saturating_sub(BLOCK_SIDES)));
@@ -965,17 +965,17 @@ impl Page {
 
     fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: PrimaryAction, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).and_then(|key| keys::key_named(&key));
-        let label = |text: &str, color, lead, key, gives_way| {
+        let key = |command| facts.key(command).and_then(|key| keys::key_named(&key)).map(Click::Key);
+        let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
-            (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, key, gives_way })
+            (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
         };
         let theme = app.theme();
         let new = self.new_shown(model.unsent());
         let mut left = Vec::new();
         if let Some(RunSettings { model, options, mode }) = &runs_on {
             left.extend(label(model, theme.foreground, "", key(Command::Model), 0));
-            let effort = key(Command::Effort).or_else(|| key(Command::Model));
+            let effort = Some(Click::Command(Command::Effort));
             left.extend(label(&options.join(" · "), theme.muted, " · ", effort, 2));
             if new.is_none() {
                 left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
@@ -984,7 +984,9 @@ impl Page {
         let pressed = match primary {
             PrimaryAction::Halt(command) => key(command),
             PrimaryAction::Idle => None,
-            PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Send => keys::key_named("enter"),
+            PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Send => {
+                keys::key_named("enter").map(Click::Key)
+            }
         };
         let fill = if matches!(primary, PrimaryAction::Halt(_)) { theme.error } else { theme.accent };
         // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
@@ -995,14 +997,14 @@ impl Page {
         };
         let style = Style::new().fg(shown(ink)).bg(shown(fill));
         let text = format!(" {} ", primary_word(primary));
-        let button = Label { text, style, lead: "", key: pressed, gives_way: 0 };
+        let button = Label { text, style, lead: "", click: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
-        let shows_machine = model.on() != Machine::HERE || model.run_on().len() > 1;
+        let shows_machine = model.on() != Machine::HERE || model.can_change_host();
         let (mut left, mut right) = (Vec::new(), Vec::new());
         if shows_machine {
-            left.extend(label(&model.machine_name(model.on()), theme.muted, "", host, 0));
+            left.extend(label(&model.machine_name(model.on()), theme.muted, "", host.clone(), 0));
         }
         let offers_worktree = model.offers_worktree();
         if offers_worktree {
@@ -1026,6 +1028,15 @@ impl Page {
         let link = match &facts.down {
             Some(disconnected) => Some(down_said(app, disconnected)),
             None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
+            None if model.agent().is_none()
+                && !model.avoided().contains(&model.on())
+                && model
+                    .offered(model.on())
+                    .is_some_and(|offer| !offer.accounts.is_empty() && offer.agent_names.is_empty()) =>
+            {
+                let key = facts.key(Command::Settings).map(|key| format!(" ({key})")).unwrap_or_default();
+                Some(format!("Enable a provider in Settings{key} > Providers to start a conversation."))
+            }
             None => None,
         };
         let not_listed = facts.not_listed.iter().cloned();
@@ -1143,6 +1154,8 @@ impl Page {
         let Some(new) = self.new_shown(model.unsent()) else { return (Vec::new(), None) };
         let project = facts.project.as_deref().map(|project| one_line(app, project));
         let asks = match project {
+            _ if self.shown.starting() && new.worktree => "Setting up worktree…",
+            _ if self.shown.starting() => "Thinking",
             _ if model.alone() => "What should we work on?",
             _ if new.folder.is_empty() && facts.awaiting_projects => "",
             _ if new.folder.is_empty() => {
@@ -1284,6 +1297,10 @@ impl Page {
         }
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => conversation.clone(),
+            PageContents::New(new) if !new.starting() && key.matches("escape") => {
+                cx.queue(Ask::ConfirmDiscardDraft);
+                return feature::Keyed::Took;
+            }
             PageContents::New(_) if self.wants_worktree(cx.model().unsent()) && key.matches("tab") => {
                 self.choice.switch(&self.message_box.message);
                 return feature::Keyed::Took;

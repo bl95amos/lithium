@@ -1,3 +1,5 @@
+mod updates;
+
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -15,7 +17,7 @@ use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -25,10 +27,12 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use updates::{Manage, Updates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    Updates,
     Keybindings,
     Providers,
     Threads,
@@ -40,7 +44,7 @@ pub enum Section {
 }
 
 const GROUPS: [(Option<&str>, &[Section]); 5] = [
-    (None, &[Section::General, Section::Keybindings]),
+    (None, &[Section::General, Section::Updates, Section::Keybindings]),
     (Some("Agents"), &[Section::Providers, Section::Threads, Section::ScheduledTasks]),
     (Some("Code"), &[Section::Projects, Section::SourceControl]),
     (Some("Connections"), &[Section::Environments]),
@@ -64,6 +68,7 @@ impl Section {
     pub fn name(self) -> &'static str {
         match self {
             Section::General => "General",
+            Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
             Section::Threads => "Threads",
@@ -78,13 +83,14 @@ impl Section {
     fn holds(self) -> &'static str {
         match self {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
+            Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
-            Section::Providers => "Accounts, and who writes titles and messages",
+            Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Each project's defaults, setup, and checkouts",
             Section::SourceControl => "Linear",
-            Section::Environments => "Machines linked with this one",
+            Section::Environments => "Machines in your group and their availability",
             Section::Archive => "Archived threads",
         }
     }
@@ -113,12 +119,13 @@ impl Section {
                 "empty",
                 "sidebar",
             ],
+            Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
+                "enable",
+                "disable",
                 "accounts",
-                "sign in",
-                "api key",
-                "variables",
+                "launch options",
                 "writer",
                 "titles",
                 "commit messages",
@@ -131,7 +138,19 @@ impl Section {
                 &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
             }
             Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
-            Section::Environments => &["machines", "connections", "pair", "link", "allow", "tailscale"],
+            Section::Environments => &[
+                "machines",
+                "start at login",
+                "startup",
+                "service",
+                "availability",
+                "online",
+                "connections",
+                "pair",
+                "link",
+                "allow",
+                "tailscale",
+            ],
             Section::Archive => &["archived", "unarchive"],
         }
     }
@@ -143,12 +162,12 @@ impl Section {
             Section::SourceControl => Some(SeparatePage::Linear),
             Section::Environments => Some(SeparatePage::Machines),
             Section::Archive => Some(SeparatePage::Archived),
-            Section::General | Section::Providers | Section::Threads | Section::Projects => None,
+            Section::General | Section::Updates | Section::Providers | Section::Threads | Section::Projects => None,
         }
     }
 
     fn of_the_machine(self) -> bool {
-        matches!(self, Section::Providers | Section::Threads | Section::ScheduledTasks | Section::SourceControl)
+        matches!(self, Section::Threads | Section::ScheduledTasks | Section::SourceControl)
     }
 }
 
@@ -158,8 +177,10 @@ pub enum Act {
     Notify(notify::Mode),
     Visibility(Visibility),
     LoadedSkills(bool),
+    Manage(Manage),
     Readable(bool),
     EveryProject(bool),
+    Provider(Machine, usize),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -184,10 +205,12 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::Manage(_)
             | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
+            Act::Provider(..) => "toggle",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
             Act::MakeHome { .. } => "choose",
@@ -214,12 +237,19 @@ pub struct SettingsValues {
     pub loaded_skills: bool,
     pub readable: bool,
     pub every_project: bool,
-    pub accounts: Vec<Account>,
+    pub providers: Vec<ProviderHost>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
     pub projects: Vec<ProjectHeld>,
     /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
     pub unreached: bool,
+}
+
+pub struct ProviderHost {
+    pub machine: Machine,
+    pub name: String,
+    pub controller: bool,
+    pub accounts: Option<Vec<Account>>,
 }
 
 /// A project as its settings show it: once, by its home, with its checkouts beside it.
@@ -283,6 +313,7 @@ pub struct Settings {
     notice: Text,
     keys: Text,
     pub named: KeysLine,
+    pub updates: Updates,
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
@@ -300,6 +331,7 @@ pub struct Settings {
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
+    toggles: Vec<(Ticket, Act)>,
     moves: Moves,
 }
 
@@ -320,6 +352,7 @@ impl Settings {
             notice,
             keys,
             named,
+            updates: Updates::default(),
             page: None,
             at: Section::General,
             cursor: None,
@@ -332,6 +365,7 @@ impl Settings {
             room: room.clone(),
             from_list: false,
             removals: Vec::new(),
+            toggles: Vec::new(),
             moves: Moves::default(),
         }
     }
@@ -350,7 +384,8 @@ impl Settings {
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
-        None
+        (section == Section::Updates && self.updates.refresh_on_entry())
+            .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -416,7 +451,10 @@ impl Settings {
                         self.window.to_first();
                         None
                     }
-                    Mark::Act(act @ (Act::Remove(_) | Act::MakeHome { .. })) => {
+                    Mark::Act(
+                        act
+                        @ (Act::Remove(_) | Act::MakeHome { .. } | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                    ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
@@ -460,6 +498,7 @@ impl Settings {
         let inside = usize::from(width).saturating_sub(2);
         let asking = self.asking.as_ref().map(|asking| asking.act);
         let asked = asking.and_then(|act| match act {
+            Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) => list.removal_asked(app, project, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
             _ => None,
@@ -483,7 +522,7 @@ impl Settings {
         if homing.is_none_or(|held| held.homes.is_empty()) {
             self.homing = None;
         }
-        let lines = self.lines(app, held);
+        let lines = self.lines(app, held, inside);
         self.refused = held
             .projects
             .iter()
@@ -511,6 +550,7 @@ impl Settings {
         }
         if self.mark().is_none_or(|mark| !self.marks.contains(&mark)) {
             let chosen = lines.iter().find_map(|line| match line {
+                Line::Choice { mark: mark @ Mark::Act(Act::Provider(..)), .. } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -538,6 +578,11 @@ impl Settings {
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         self.keys.set_text(match (asked, asking) {
+            (Some(_), Some(Act::Manage(_))) => self.named.asked(
+                app,
+                &[Hint::own("ctrl+y", "confirm"), Hint::own("any other key", "cancel")],
+                usize::from(width),
+            ),
             (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
@@ -556,7 +601,7 @@ impl Settings {
         draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
     }
 
-    fn lines(&self, app: &App, held: &SettingsValues) -> Vec<Line> {
+    fn lines(&self, app: &App, held: &SettingsValues, inside: usize) -> Vec<Line> {
         let choice = |act: Act, name: &str, said: String, chosen: bool| Line::Choice {
             mark: Mark::Act(act),
             name: name.to_owned(),
@@ -608,7 +653,7 @@ impl Settings {
                 }));
                 lines.push(Line::Heading("Skills in thread details".to_owned()));
                 lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
-                let skills = [(false, "Hide loaded skills", "The default"), (true, "Show loaded skills", "")];
+                let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
                 lines.extend(skills.map(|(show, name, said)| {
                     choice(Act::LoadedSkills(show), name, said.to_owned(), held.loaded_skills == show)
                 }));
@@ -624,11 +669,39 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
+            Some(Section::Updates) => self.updates.lines(app, &mut lines, inside),
             Some(Section::Providers) => {
-                let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();
-                let accounts = if accounts.is_empty() { "None yet".to_owned() } else { accounts.join(", ") };
-                lines.push(choice(Act::Accounts, "Accounts", accounts, false));
-                lines.push(choice(Act::Writer, "Text generation model", writes(app, held), false));
+                for host in &held.providers {
+                    lines.push(Line::Heading(host.name.clone()));
+                    if host.controller {
+                        lines.push(Line::Said("Controllers run no agents.".to_owned()));
+                        continue;
+                    }
+                    let Some(accounts) = &host.accounts else {
+                        lines.push(Line::Said("Machine unavailable".to_owned()));
+                        continue;
+                    };
+                    for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
+                        let act = Act::Provider(host.machine, index);
+                        let name = provider_name(&account.provider);
+                        let said = if self.toggles.iter().any(|(_, pending)| *pending == act) {
+                            "Saving…".to_owned()
+                        } else {
+                            let state = if account.enabled { "On" } else { "Off" };
+                            match account.missing_programs.is_empty() {
+                                true => format!("{state} · Detected"),
+                                false => {
+                                    format!("{state} · Missing {}", one_line(app, &account.missing_programs.join(", ")))
+                                }
+                            }
+                        };
+                        lines.push(choice(act, name, said, account.enabled));
+                    }
+                    if host.machine == held.on {
+                        lines.push(choice(Act::Accounts, "Launch options", "Names and arguments".to_owned(), false));
+                        lines.push(choice(Act::Writer, "Text generation model", writes(app, held, accounts), false));
+                    }
+                }
             }
             Some(Section::Threads) => {
                 lines.push(Line::Heading("Permissions".to_owned()));
@@ -689,9 +762,12 @@ impl Settings {
     }
 }
 
-fn writes(app: &App, held: &SettingsValues) -> String {
+fn writes(app: &App, held: &SettingsValues, accounts: &[Account]) -> String {
     let Some(writer) = &held.writer else { return "Asking the daemon".to_owned() };
-    let account = held.accounts.iter().find(|account| account.id == writer.agent);
+    let account = accounts.iter().find(|account| account.id == writer.agent);
+    if account.is_some_and(|account| !account.active()) {
+        return "Choose an enabled provider".to_owned();
+    }
     let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| one_line(app, &account.name));
     match &writer.model {
         Some(model) => format!("{name} · {}", one_line(app, &held.models.name(held.on, &writer.agent, model))),
@@ -726,6 +802,12 @@ impl Dialog for Settings {
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
+            Some(SettingsChoice::Act(Act::Provider(machine, index))) => {
+                if key.kind != KeyEventKind::Repeat {
+                    self.toggle(machine, index, around);
+                }
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Remove(project))) => {
                 let named = around.list().named(app, project);
                 self.remove(project, named, around);
@@ -751,6 +833,28 @@ impl Dialog for Settings {
 }
 
 impl Settings {
+    fn toggle(&mut self, machine: Machine, index: usize, cx: &mut dyn DialogSurroundings) {
+        let act = Act::Provider(machine, index);
+        if self.toggles.iter().any(|(_, pending)| *pending == act) {
+            return;
+        }
+        let account = cx
+            .model()
+            .offered(machine)
+            .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
+        let Some(account) = account.filter(|_| cx.up(machine)) else {
+            return self.tell("Cannot reach this machine.");
+        };
+        let change = AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
+        match cx.daemons().change_account(machine, change) {
+            Ok(ticket) => {
+                cx.hear(ticket);
+                self.toggles.push((ticket, act));
+            }
+            Err(_) => self.tell("Cannot reach this machine."),
+        }
+    }
+
     fn remove(&mut self, project: ProjectAt, named: String, cx: &mut dyn Context) {
         match cx.remove_project(project) {
             Some(ticket) => self.removals.push((ticket, named)),
@@ -826,7 +930,24 @@ impl Feature for Settings {
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if let Some(at) = self.toggles.iter().position(|(asked, _)| *asked == ticket) {
+            self.toggles.remove(at);
+            let name = one_line(app, &cx.model().machine_name(machine));
+            match answer {
+                Answer::Response(Response::Refused(reason)) => {
+                    self.tell(&format!("Cannot change providers on {name}. {}", shown_reason(app, &reason)));
+                }
+                Answer::Dropped => {
+                    self.tell(&format!("Connection lost. Check the provider setting when {name} reconnects."))
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.updates.heard(ticket, &answer, cx) {
+            return;
+        }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {
             let machines = cx.daemons().machines();
             let ended = self.moves.heard(app, ticket, answer, &|machine| machines.name(machine), cx);

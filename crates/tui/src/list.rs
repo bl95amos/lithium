@@ -332,7 +332,7 @@ const ADD_FROM: &str = "~/";
 enum Row<'a> {
     Draft(DraftId),
     Project(Group<'a>),
-    Thread { machine: Machine, thread: &'a ThreadSummary, among: bool, project: Option<&'a str> },
+    Thread { machine: Machine, thread: &'a ThreadSummary, project: Option<&'a str> },
     Settled { count: usize, open: bool },
 }
 
@@ -976,7 +976,7 @@ impl List {
     }
 
     /// Each project once, by its home, with the checkouts of its repository beside it, in the list's order. Where
-    /// machines that are sat at each keep the repository as a project, each is one, and the checkouts go with the
+    /// several hosts each keep the repository as a project, each is one, and the checkouts go with the
     /// first. Checkouts with no project to be seen come under their folder's name. `up` says whether a machine is
     /// reachable.
     pub fn in_settings(&self, app: &App, up: &dyn Fn(Machine) -> bool) -> Vec<ProjectHeld> {
@@ -1009,7 +1009,7 @@ impl List {
     }
 
     /// Where the home of the group's project `of` could be, or, with none, of its checkouts: each machine that keeps
-    /// the repository as a project, and each that is sat at and has a checkout of it. Empty where that leaves nothing
+    /// the repository as a project, and each eligible host with a checkout. Empty where that leaves nothing
     /// to choose.
     fn homes_offered(
         &self,
@@ -1021,8 +1021,12 @@ impl List {
         if group.key == GroupKey::NoProject {
             return Vec::new();
         }
-        let sat_at = group.checkouts().iter().filter(|(at, _)| !self.machines.is_worker(at.machine));
-        let places: Vec<&(ProjectAt, &Project)> = group.homes().iter().chain(sat_at).collect();
+        let places: Vec<_> = group
+            .homes()
+            .iter()
+            .chain(group.checkouts())
+            .filter(|(at, _)| self.machines.hosts_projects(at.machine))
+            .collect();
         if places.len() < 2 && of.is_some() {
             return Vec::new();
         }
@@ -1061,8 +1065,7 @@ impl List {
         inside: usize,
         unreached: bool,
     ) -> Option<Vec<String>> {
-        let alone = self.machines.is_controller(to.machine);
-        let said = self.home_plan(of, to)?.asked(&|machine| self.machines.name(machine), unreached, alone);
+        let said = self.home_plan(of, to)?.asked(&|machine| self.machines.name(machine), unreached);
         Some(said.iter().flat_map(|said| wrapped(app, &one_line(app, said), inside)).collect())
     }
 
@@ -1700,6 +1703,11 @@ impl List {
         None
     }
 
+    pub fn ask_delete_current_draft(&mut self, app: &App, cx: &mut dyn Context) {
+        self.cursor = Some(Spot::Draft(self.current));
+        self.ask_delete(app, Target::Draft(self.current), cx);
+    }
+
     fn ask_delete(&mut self, app: &App, target: Target, cx: &mut dyn Context) {
         let list = self.copy.read();
         let offer = match target {
@@ -1736,14 +1744,14 @@ impl List {
         }
     }
 
-    /// With none up, this one alone, so that what is typed is refused as unsent.
     fn can_add_on(&self) -> Vec<Machine> {
-        let mut up: Vec<Machine> =
-            self.machines.all().into_iter().filter(|machine| !self.down.contains_key(machine)).collect();
+        let mut up: Vec<Machine> = self
+            .machines
+            .all()
+            .into_iter()
+            .filter(|machine| !self.down.contains_key(machine) && !self.machines.is_controller(*machine))
+            .collect();
         up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
-        if up.is_empty() {
-            up.push(Machine::HERE);
-        }
         up
     }
 
@@ -1755,6 +1763,11 @@ impl List {
 
     fn choose_machine(&mut self, key: &KeyEvent, at: Machine) -> Option<ListChoice> {
         let (machines, place) = self.machine_choices(at);
+        if machines.is_empty() {
+            self.asking = None;
+            self.say("No machine is available to add a folder.".into());
+            return None;
+        }
         let by = match () {
             () if key.matches("enter") => {
                 self.ask_folder(machines[place], ADD_FROM);
@@ -2248,7 +2261,7 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread { machine, thread, among, project } => {
+                Row::Thread { machine, thread, project } => {
                     let stands = self.row_stands(&list, &family, *machine, thread);
                     let (word, color) = stands.word(&theme);
                     let (state, state_columns) = match narrow {
@@ -2265,13 +2278,6 @@ impl List {
                         room -= 2 + columns(app, &running);
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
-                    // Among another machine's threads in one group only the name tells them apart, so there the title
-                    // gives way to it.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, &name));
-                    let apart = machine_name.as_ref().filter(|_| *among);
-                    let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
-                    let apart = apart.filter(|name| !name.is_empty());
-                    room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
                     let mut shows = |name: &str| {
                         let wants = 2 + columns(app, name);
@@ -2296,7 +2302,6 @@ impl List {
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
                     let shows_agent = !narrow && shows_branch && shows(&agent_name);
-                    let machine_name = apart.or_else(|| machine_name.filter(|name| shows_agent && shows(name)));
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
@@ -2329,9 +2334,6 @@ impl List {
                     if shows_agent {
                         let name = format!("  {agent_name}");
                         view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if let Some(name) = machine_name {
-                        view.add(&Text::new(app, format!("  {name}")).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
             }
@@ -2752,8 +2754,8 @@ fn rows<'a>(
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
     for group in group::groups(projects, grouping) {
-        let (among, title) = (group.spans_machines(), group.title());
-        let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
+        let title = group.title();
+        let in_folder = |(machine, thread)| Row::Thread { machine, thread, project: None };
         let own = group.members().filter_map(|(at, _)| under.remove(&at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
@@ -2768,7 +2770,7 @@ fn rows<'a>(
         }
         let mut active = Vec::new();
         for (machine, thread) in threads {
-            let apart = (machine, thread, among, title);
+            let apart = (machine, thread, title);
             match thread.place {
                 place if place.settled.is_some() => settled.push(apart),
                 place if place.pinned.is_some() => pinned.push(apart),
@@ -2801,10 +2803,9 @@ fn rows<'a>(
         });
         folders.extend(active.into_iter().map(in_folder));
     }
-    let apart = |(machine, thread, among, title): (Machine, &'a ThreadSummary, bool, &'a str)| Row::Thread {
+    let apart = |(machine, thread, title): (Machine, &'a ThreadSummary, &'a str)| Row::Thread {
         machine,
         thread,
-        among,
         project: Some(title),
     };
     pinned.sort_unstable_by_key(|(machine, thread, ..)| {
@@ -2983,11 +2984,6 @@ impl List {
         }
     }
 
-    /// The folder the interface was started in was added as a project as it started.
-    pub fn added(&mut self, project: ProjectAt) {
-        self.added = Some(project);
-    }
-
     /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
     fn not_added(&mut self, app: &App, machine: Machine, folder: &str, reason: &str, cx: &mut dyn Context) {
         self.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
@@ -3111,7 +3107,8 @@ impl Feature for List {
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
             (Command::AddProject, _) => match self.can_add_on()[..] {
                 [only] => self.ask_folder(only, ADD_FROM),
-                _ => self.asking = Some(ListPrompt::Machine(Machine::HERE)),
+                [] => self.say("No machine is available to add a folder.".into()),
+                [first, ..] => self.asking = Some(ListPrompt::Machine(first)),
             },
             (Command::Rename, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
@@ -3478,6 +3475,22 @@ mod tests {
     }
 
     #[test]
+    fn confirming_escape_discards_the_open_draft_even_when_another_thread_needs_an_answer() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("alt+n");
+        app.type_text("Unsent idea");
+        app.press("escape");
+        settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("alt+l");
+        let listed = settled(&app);
+
+        assert!(deletes(&sent).is_empty());
+        assert!(!listed.contains("Unsent idea"), "{listed}");
+    }
+
+    #[test]
     fn a_thread_is_deleted_only_by_ctrl_y_once_its_confirmation_has_shown_for_half_a_second() {
         let (app, sent) = confirming(80, 24);
         let asked = settled(&app);
@@ -3721,7 +3734,7 @@ mod tests {
     }
 
     /// A second project of a repository that already has a home would show the project twice, each with settings of
-    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts,
+    /// its own, and with nothing said where that home has yet to be reached,
     /// or where the folder is held as a project for a third machine that is off while its first thread is sent.
     /// And a project a machine had already must stay one when its folder is added again: made a checkout, its name and
     /// settings would go out of use with nothing said.

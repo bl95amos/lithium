@@ -26,6 +26,9 @@
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   Each transport message then carries up to [`LINK_PAYLOAD`] bytes of the linked connection, or none to keep it
 //!   alive.
+//! - [`LINK_WITH_REPORTS`]: the same handshake and keepalive. A nonempty message begins with zero for connection
+//!   bytes or one for a JSON snapshot of live links. Two carries the same snapshot and asks the caller to fetch a
+//!   changed roster. Earlier daemons close this handshake and are dialed with [`LINK`].
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
@@ -33,6 +36,40 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseAction {
+    Status,
+    Choose(Channel),
+    Check,
+    Install { target: String, offer: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOffer {
+    pub target: String,
+    pub offer: u64,
+    pub turns: usize,
+    pub terminals: usize,
+    pub threads: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseStatus {
+    pub running: String,
+    pub channel: Channel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateOffer>,
+}
 
 /// Raised by any change a peer of the previous version would misread.
 pub const MACHINES_VERSION: u32 = 10;
@@ -64,6 +101,10 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// Read with None or set the named machine's startup at login. No running daemon is stopped.
+    Startup { machine: Option<String>, enabled: Option<bool> },
+    /// A machine manages its own release. None names this machine.
+    Release { machine: Option<String>, action: ReleaseAction },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
     /// where a member has that name.
     Allow { name: String },
@@ -93,11 +134,7 @@ pub enum MachinesRequest {
     /// Kept across restarts, and in force at once where this machine listens. Answered with
     /// [`MachinesAnswer::Reachability`] once kept, or with [`MachinesAnswer::Refused`], changing nothing.
     SetReachability { by: ReachableBy },
-    /// `None` is this machine. Kept by `machine` across restarts, which a member is asked once to set, and which starts
-    /// or stops its listening at once. Answered with [`MachinesAnswer::Kind`] as it then stands; with
-    /// [`MachinesAnswer::Refused`] where `machine` names no member, or one that is not asked: switched off here, an
-    /// earlier Lithium, or one nothing can dial, as a controller, whose kind is set on itself alone; or with
-    /// [`MachinesAnswer::Unreachable`] where it did not answer.
+    /// Ask this machine (None) or a reachable member to keep its new work role.
     SetKind { machine: Option<String>, kind: MachineKind },
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
@@ -111,6 +148,15 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Startup {
+        enabled: bool,
+        uses_linger: bool,
+        /// Whether a service restart would replace the current daemon. Independent of the next login.
+        managed: bool,
+    },
+    Release {
+        status: ReleaseStatus,
+    },
     /// `id` is the number [`MachinesRequest::Revoke`] takes; `listening` is where the daemon listens now.
     Code {
         id: u64,
@@ -140,7 +186,7 @@ pub enum MachinesAnswer {
         address: SocketAddr,
     },
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
-    /// then listens nowhere, though it is no controller. For a controller it is what holds once it is one no longer.
+    /// then listens nowhere.
     Reachability {
         #[serde(default)]
         needs_kind: bool,
@@ -158,7 +204,7 @@ pub enum MachinesAnswer {
     Refused {
         reason: String,
     },
-    /// The other machine did not answer, which may change. `reason` is in words for the user.
+    /// A retry may succeed, including while a member learns of a first pairing. `reason` is in words for the user.
     Unreachable {
         reason: String,
     },
@@ -169,11 +215,9 @@ pub enum MachinesAnswer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
-    /// Sat at, and sends work. Its daemon listens nowhere, a link another machine held to it ends, and a new thread
-    /// starts on it only where the user picks it.
+    /// Sends work and hosts no projects.
     Controller,
-    /// Takes work, and sends none. Its daemon listens as that of [`Self::Both`] does, a new thread starts on it only
-    /// where the user picks it, and it is not offered where a client lists the machines a thread could run on.
+    /// Takes delegated work and hosts no projects.
     Worker,
     /// What a machine is until it is set otherwise.
     #[default]
@@ -212,7 +256,7 @@ pub enum ReachableBy {
 pub struct Member {
     /// No other member has it here.
     pub name: String,
-    /// Empty where it cannot be dialed, as a controller cannot.
+    /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
     /// As the group last heard it from the machine.
     #[serde(default, skip_serializing_if = "MachineKind::is_both")]
@@ -220,14 +264,35 @@ pub struct Member {
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether a link stands now, either way.
+    /// Whether a direct link to this machine stands now, in either direction.
     pub connected: bool,
+    /// Known peers of this member other than this machine, by their names here. With no direct link,
+    /// an empty list means offline and an absent list means unknown. Earlier daemons omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_links: Option<Vec<String>>,
     /// Seconds since the Unix epoch. Kept on this machine alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Online,
+    Offline,
+    Unknown,
+}
+
 impl Member {
+    /// A link anywhere in the group establishes availability, regardless of the local switch.
+    pub fn availability(&self) -> Availability {
+        match self.other_links.as_deref() {
+            _ if self.connected => Availability::Online,
+            Some([]) => Availability::Offline,
+            Some(_) => Availability::Online,
+            None => Availability::Unknown,
+        }
+    }
+
     pub fn can_be_dialed(&self) -> bool {
         !self.addresses.is_empty()
     }
@@ -250,7 +315,7 @@ pub struct TailnetDevice {
     /// IPv4 only.
     pub addresses: Vec<IpAddr>,
     pub online: bool,
-    /// The member the group dials at one of `addresses`.
+    /// The paired machine recognized on this device, even without a listener.
     pub member: Option<String>,
 }
 
@@ -276,6 +341,8 @@ pub const PROLOGUE: &str = "lithium link";
 pub const PAIRING: u8 = 0x11;
 
 pub const LINK: u8 = 0x12;
+
+pub const LINK_WITH_REPORTS: u8 = 0x22;
 
 pub const TAILNET_PAIRING: u8 = 0x13;
 
