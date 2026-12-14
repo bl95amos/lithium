@@ -1,3 +1,4 @@
+use crate::machines::{RECOVERED_REMOVAL, latest_group_time};
 use crate::{Selection, model_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -96,6 +97,20 @@ struct Star {
 }
 
 impl Favorites {
+    pub fn valid_timestamps(&self) -> bool {
+        let latest = latest_group_time().as_millis();
+        self.0.values().flat_map(|models| models.values()).all(|star| u128::from(star.changed_ms) <= latest)
+    }
+
+    pub fn repair_timestamps(&mut self) {
+        let latest = latest_group_time().as_millis();
+        for star in self.0.values_mut().flat_map(|models| models.values_mut()) {
+            if u128::from(star.changed_ms) > latest {
+                star.changed_ms = if star.starred { 1 } else { RECOVERED_REMOVAL.as_millis() as u64 };
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -111,13 +126,16 @@ impl Favorites {
     /// Only the change, later than any change to this model the user has seen.
     pub fn toggle(&self, provider: String, model: String, now_ms: u64) -> Self {
         let last = self.last(&provider, &model);
-        let changed_ms = last.map_or(now_ms, |star| now_ms.max(star.changed_ms + 1));
+        let changed_ms = last.map_or(now_ms, |star| now_ms.max(star.changed_ms.saturating_add(1)));
         let star = Star { changed_ms, starred: !last.is_some_and(|star| star.starred) };
         Self(BTreeMap::from([(provider, BTreeMap::from([(model, star)]))]))
     }
 
     /// At the same millisecond a removal wins, whichever machine hears it first.
     pub fn merge(&mut self, other: &Self) -> bool {
+        if !other.valid_timestamps() {
+            return false;
+        }
         let mut changed = false;
         for (provider, models) in &other.0 {
             for (model, &star) in models {
