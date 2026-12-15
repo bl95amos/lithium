@@ -50,6 +50,7 @@ use std::time::Duration;
 pub enum ListChoice {
     Draft(DraftId),
     Open(ThreadAt),
+    Resume(GroupKey),
     LeftArchive,
     /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
     Run(Command),
@@ -312,6 +313,8 @@ const REMOVES: &[&str] =
 const REMOVES_CHECKOUT: &[&str] =
     &["This removes only the checkout's entry, not the files on disk or the project.", "This action cannot be undone."];
 
+pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
+
 pub const NO_START_IN_CHECKOUT: &str =
     "No thread starts in a checkout, which only takes the work agents delegate to its machine. Choose a project.";
 
@@ -481,6 +484,25 @@ pub struct OnMachine<'a> {
 }
 
 impl OnMachine<'_> {
+    pub fn at(&self, id: ThreadId) -> ThreadAt {
+        ThreadAt::new(self.machine, id)
+    }
+
+    pub fn on(&self, machine: Machine) -> OnMachine<'_> {
+        self.list.on(machine)
+    }
+
+    pub fn name(&self) -> String {
+        self.list.machines.name(self.machine)
+    }
+
+    pub fn elsewhere(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary)> {
+        self.list
+            .row_threads(&self.copy)
+            .filter(|(at, ..)| at.machine != self.machine)
+            .map(|(at, thread, _)| (at, thread))
+    }
+
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.copy.threads.get(&ThreadAt::new(self.machine, id))
     }
@@ -902,7 +924,7 @@ impl List {
         self.cursor = self.key_of(id).map(Spot::Project);
     }
 
-    fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
+    pub fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
         self.copy.read().projects.get(&id).map(|project| self.grouping.key_of(id, &project.folder))
     }
 
@@ -1112,17 +1134,77 @@ impl List {
         own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)
     }
 
-    /// The open thread of its group active last, as T3 Code opens a project from its palette.
-    pub fn newest_open_among(&self, id: ProjectAt) -> Option<ThreadAt> {
+    fn in_project<'a>(
+        &self,
+        list: &'a ThreadList,
+        key: GroupKey,
+    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
+        let group = self.group(list, key);
+        list.threads.iter().filter_map(move |(at, thread)| {
+            let member =
+                group.as_ref()?.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
+            member.then_some((*at, thread))
+        })
+    }
+
+    pub fn project_starts(&self, at: ThreadAt) -> Option<Vec<SendId>> {
         let list = self.copy.read();
-        let group = self.group(&list, self.key_of(id)?)?;
+        let thread = list.threads.get(&at)?;
+        let project = ProjectAt::new(at.machine, thread.project);
+        if thread.place.archived.is_some() || thread.place.settled.is_some() || self.family().parent(at).is_some() {
+            return None;
+        }
+        let starts =
+            self.in_project(&list, self.key_of(project)?).filter_map(|(_, t)| t.started_by).collect::<Vec<_>>();
+        (!starts.is_empty()).then_some(starts)
+    }
+
+    pub fn project_threads(&self, key: GroupKey) -> Vec<(ThreadAt, Option<SendId>)> {
+        let list = self.copy.read();
         let family = self.family();
-        let open = list.threads.iter().filter(|(at, thread)| {
-            let member = group.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
-            member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
-        });
-        let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
-        last.map(|(at, _)| *at)
+        let mut threads: Vec<_> = self
+            .in_project(&list, key)
+            .filter(|(at, thread)| {
+                family.parent(*at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
+            })
+            .collect();
+        threads.sort_unstable_by_key(|(at, t)| std::cmp::Reverse((t.active, at.machine, at.id.0)));
+        threads.into_iter().map(|(at, t)| (at, t.started_by)).collect()
+    }
+
+    pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {
+        let avoided = self.machines.avoided();
+        let projects: Vec<_> = self
+            .rows(&self.copy.read())
+            .into_iter()
+            .filter_map(|row| {
+                let Row::Project(group) = row else { return None };
+                let key = group.key;
+                // An isolated checkout can still resume an existing thread, but cannot host a new one.
+                (Some(key) == current
+                    || group.starts_on(self.page.machine, &avoided).is_some()
+                    || !self.project_threads(key).is_empty())
+                .then_some(key)
+            })
+            .collect();
+        let index = projects.iter().position(|key| Some(*key) == current);
+        Some(projects[cycle(projects.len(), index, previous)?])
+    }
+
+    pub fn start_in_group(
+        &self,
+        key: GroupKey,
+        on: Machine,
+        avoided: &[Machine],
+    ) -> Result<(Machine, String), &'static str> {
+        let list = self.copy.read();
+        let group = self.group(&list, key).ok_or("Project unavailable.")?;
+        let (at, project) = group.starts_on(on, avoided).ok_or(if group.homes().is_empty() {
+            NO_START_IN_CHECKOUT
+        } else {
+            NO_START_ON_MACHINE
+        })?;
+        Ok((at.machine, project.folder.clone()))
     }
 
     fn row_stands(
@@ -1549,7 +1631,7 @@ impl List {
             return match self.chosen(app) {
                 Some(Spot::Draft(id)) => Some(ListChoice::Draft(id)),
                 Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
-                Some(Spot::Project(_)) => Some(ListChoice::Run(Command::NewThread)),
+                Some(Spot::Project(key)) => Some(ListChoice::Resume(key)),
                 Some(Spot::Settled) => {
                     self.settled_open = !self.settled_open;
                     None
@@ -2546,7 +2628,7 @@ impl List {
         let listed = !self.copy.read().projects.is_empty();
         let enter = match self.cursor {
             _ if self.archive || !listed => None,
-            Some(Spot::Project(_)) => Some("new thread"),
+            Some(Spot::Project(_)) => Some("open project"),
             Some(Spot::Settled) if self.settled_open => Some("hide settled"),
             Some(Spot::Settled) => Some("show settled"),
             _ => Some("open"),
@@ -2685,6 +2767,16 @@ fn named(app: &App, title: &str) -> String {
     match one_line(app, title).as_str() {
         "" => "the new thread".to_owned(),
         title => format!("“{title}”"),
+    }
+}
+
+pub fn cycle(len: usize, current: Option<usize>, previous: bool) -> Option<usize> {
+    match (len, current, previous) {
+        (0, _, _) | (1, Some(_), _) => None,
+        (_, None, true) => Some(len - 1),
+        (_, None, false) => Some(0),
+        (_, Some(i), true) => Some((i + len - 1) % len),
+        (_, Some(i), false) => Some((i + 1) % len),
     }
 }
 
@@ -3002,7 +3094,7 @@ impl List {
     /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
     /// in the page's folder. A project several machines have is not taken on a machine of `avoided`. The page takes
     /// one asked for in a checkout to its project's home.
-    fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
+    fn starts_in(&mut self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
         match chosen {
             Some(Spot::Draft(id)) if id != self.current => {
                 let draft = self.draft(id)?;
@@ -3015,13 +3107,13 @@ impl List {
                 let project = list.projects.get(&ProjectAt::new(id.machine, thread.project));
                 Some((id.machine, project.map_or(&thread.folder, |project| &project.folder).clone()))
             }
-            Some(Spot::Project(key)) => {
-                let list = self.copy.read();
-                let group = self.group(&list, key)?;
-                // Checkouts with no project to be seen have nowhere to start one, which whoever asked then says.
-                let (id, project) = group.starts_on(on, avoided).or_else(|| group.checkouts().first().copied())?;
-                Some((id.machine, project.folder.clone()))
-            }
+            Some(Spot::Project(key)) => match self.start_in_group(key, on, avoided) {
+                Ok(home) => Some(home),
+                Err(reason) => {
+                    self.tell(reason.to_owned());
+                    None
+                }
+            },
             Some(Spot::Settled) => None,
             None => Some((self.page.machine, self.page.folder.clone())),
         }
