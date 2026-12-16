@@ -1,16 +1,23 @@
 use lithium_protocol::LocalUser;
-use std::fs::DirBuilder;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+#[cfg(unix)]
+use {
+    std::fs::DirBuilder,
+    std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+    tokio::net::{UnixListener, UnixStream},
+};
 
 /// The socket file is removed when this is dropped.
+#[cfg(unix)]
 pub struct LocalSocket {
     listener: UnixListener,
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl LocalSocket {
     /// A socket file left by a daemon that died is replaced; one a running daemon still answers on, or any other kind
     /// of file at `path`, is an `AddrInUse` error. Must be called inside a Tokio runtime.
@@ -51,6 +58,7 @@ impl LocalSocket {
     }
 }
 
+#[cfg(unix)]
 impl Drop for LocalSocket {
     fn drop(&mut self) {
         // Already gone is fine, and there is no one to tell of any other failure.
@@ -58,6 +66,7 @@ impl Drop for LocalSocket {
     }
 }
 
+#[cfg(unix)]
 fn is_abandoned_socket(path: &Path) -> bool {
     let is_socket = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket());
     is_socket
@@ -65,7 +74,69 @@ fn is_abandoned_socket(path: &Path) -> bool {
             .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+pub struct LocalSocket {
+    next: tokio::sync::Mutex<NamedPipeServer>,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl LocalSocket {
+    /// A pipe another daemon still serves at `path` is an `AddrInUse` error. Must be called inside a Tokio runtime.
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let first = pipe(path, true).map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => io::Error::new(io::ErrorKind::AddrInUse, "in use by another daemon"),
+            _ => error,
+        })?;
+        Ok(Self { next: tokio::sync::Mutex::new(first), path: path.to_owned() })
+    }
+
+    /// No other account may open the pipe, so whoever connects is accepted.
+    pub async fn accept(&self) -> io::Result<NamedPipeServer> {
+        let mut next = self.next.lock().await;
+        next.connect().await?;
+        Ok(std::mem::replace(&mut *next, pipe(&self.path, false)?))
+    }
+}
+
+/// Owned by this account, which alone may open it, even where the daemon runs elevated.
+#[cfg(windows)]
+fn pipe(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let user = LocalUser::current().0;
+    let sddl: Vec<u16> = format!("O:{user}D:P(A;;GA;;;{user})").encode_utf16().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the string ends in a zero, and the descriptor is written only on success.
+    let made = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if made == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options.first_pipe_instance(first).reject_remote_clients(true);
+    // SAFETY: the attributes and their descriptor outlive the call, which copies them into the pipe.
+    let created = unsafe { options.create_with_security_attributes_raw(path, (&raw mut attributes).cast()) };
+    // SAFETY: the descriptor came from the conversion above and is freed once.
+    unsafe { LocalFree(descriptor) };
+    created
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;
