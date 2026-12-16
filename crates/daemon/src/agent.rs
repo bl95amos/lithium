@@ -3,6 +3,7 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::subagents::Subagents;
 use crate::thread::TurnRecord;
+use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Goal, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
@@ -336,6 +337,19 @@ impl Drop for Background {
     }
 }
 
+/// What the thread's agent used, which its provider may say after the turn, as of a subagent that outlives it.
+pub struct Meter {
+    record: TurnRecord,
+    provider: &'static str,
+}
+
+impl Meter {
+    /// Added to what was counted before, so nothing may be counted twice.
+    pub fn count(&self, counts: Vec<Count>) {
+        self.record.used(self.provider, counts);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromUser {
     Interrupt,
@@ -512,6 +526,11 @@ impl Turn {
     /// Usable during this turn and after it.
     pub fn background(&self) -> Background {
         Background { record: self.record.clone() }
+    }
+
+    /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.
+    pub fn meter(&self, provider: &'static str) -> Meter {
+        Meter { record: self.record.clone(), provider }
     }
 
     pub fn thread(&self) -> ThreadId {
