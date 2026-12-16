@@ -108,10 +108,40 @@ impl Harness {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionPlan {
+    pub included: bool,
+    pub source: Option<String>,
+    pub destination: String,
+    pub change: InstructionChange,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeConflict {
+    pub backup: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionChange {
+    Link,
+    Linked,
+    Switch(String),
+    Remove,
+    Existing(String),
+    Conflict(NativeConflict),
+    Unchanged,
+    Blocked(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeSkills {
-    Review { harness: Harness, selection: SkillSelection },
+    Review { harness: Harness, selection: SkillSelection, instructions: Option<bool> },
     Apply(SkillPlan),
+    Overwrite(SkillPlan),
     Stop(Harness),
 }
 
@@ -120,6 +150,7 @@ pub struct SkillPlan {
     pub problem: Option<String>,
     pub harness: Harness,
     pub selection: SkillSelection,
+    pub instructions: InstructionPlan,
     pub library: String,
     pub destination: String,
     pub changes: std::collections::BTreeMap<String, SkillChange>,
@@ -131,6 +162,7 @@ pub enum SkillChange {
     Link,
     Linked,
     Existing(String),
+    Conflict(NativeConflict),
     Remove,
     Blocked(String),
 }
