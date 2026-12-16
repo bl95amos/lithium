@@ -130,17 +130,19 @@ impl Manager {
                 ))
             }
             Self::TaskScheduler => {
-                let (log, home) = (utf8(&self.log_file(home, name))?, utf8(home)?);
-                let given = settings.iter().map(|(_, value)| value);
-                if let Some(held) =
-                    [&program, &log, &home].into_iter().chain(given).find(|text| text.contains(['%', '"']))
-                {
-                    return Err(format!("cmd cannot pass on {held:?}, which holds a quote or a percent sign"));
+                let launcher = escaped(&Path::new(&program).with_file_name("lithiumdw.exe").display().to_string());
+                let given = settings.iter().map(|(variable, value)| format!("{variable}={value}"));
+                let words: Vec<String> =
+                    [program, utf8(&self.log_file(home, name))?].into_iter().chain(given).collect();
+                if let Some(held) = words.iter().find(|word| word.contains('"')) {
+                    return Err(format!("a task cannot pass on {held:?}, which holds a quote"));
                 }
-                let set: String =
-                    settings.iter().map(|(variable, value)| format!("set \"{variable}={value}\" && ")).collect();
-                let line = escaped(&format!("\"{set}\"{program}\" {LOGIN} >> \"{log}\" 2>&1\""));
-                let (user, home) = (escaped(&user()), escaped(&home));
+                // Backslashes are doubled only where a quote follows them.
+                let words: Vec<String> = words
+                    .iter()
+                    .map(|word| format!("\"{word}{}\"", &word[word.trim_end_matches('\\').len()..]))
+                    .collect();
+                let (arguments, user, home) = (escaped(&words.join(" ")), escaped(&user()), escaped(&utf8(home)?));
                 Ok(format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
                      <!-- {WRITTEN_BY} -->\n\
@@ -169,8 +171,8 @@ impl Manager {
                      \x20 </Settings>\n\
                      \x20 <Actions Context=\"Author\">\n\
                      \x20   <Exec>\n\
-                     \x20     <Command>cmd.exe</Command>\n\
-                     \x20     <Arguments>/d /v:off /c {line}</Arguments>\n\
+                     \x20     <Command>\"{launcher}\"</Command>\n\
+                     \x20     <Arguments>{arguments}</Arguments>\n\
                      \x20     <WorkingDirectory>{home}</WorkingDirectory>\n\
                      \x20   </Exec>\n\
                      \x20 </Actions>\n\
@@ -373,15 +375,10 @@ impl Manager {
                 _ = quietly(Command::new("launchctl").args(["bootout", &target(name)]));
                 Ok(())
             }
-            // Deleting a task leaves its daemon running, and ending it first may end this command, so the task is made
-            // to delete itself, and run: one request, which stops the daemon.
+            // Deleting a task leaves its daemon running, and ending it first may end this command. So the task is run
+            // without its file, which has it end the daemon and delete itself.
             Self::TaskScheduler => {
                 removed()?;
-                let deleting = format!("schtasks.exe /Delete /TN {name} /F");
-                ran(
-                    "have the task delete itself",
-                    Command::new("schtasks").args(["/Change", "/TN", name, "/TR", &deleting]),
-                )?;
                 self.restart(name, file)
             }
         }
