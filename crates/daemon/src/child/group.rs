@@ -3,6 +3,8 @@
 //! its id. A program's pipes are never waited on to close: a process that left the group, or outlived being killed, may
 //! hold them open for ever.
 
+#[cfg(windows)]
+use job::Child;
 use lithium_protocol::ThreadId;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -13,7 +15,9 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(unix)]
+use tokio::process::Child;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
@@ -249,6 +253,21 @@ impl Groups {
         self.spawned(&mut state, command, Some(thread), named, Ends::Session)
     }
 
+    /// `start` starts the shell on its console, which Tokio cannot.
+    #[cfg(windows)]
+    pub(crate) fn start_terminal(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        start: impl FnOnce() -> io::Result<std::os::windows::io::OwnedHandle>,
+    ) -> io::Result<RunningGroup> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        self.holding(&mut state, Child::Console(start()?), Some(thread), named, Ends::Session)
+    }
+
     fn spawned(
         &self,
         state: &mut State,
@@ -258,6 +277,19 @@ impl Groups {
         ends: Ends,
     ) -> io::Result<RunningGroup> {
         let child = command.kill_on_drop(true).spawn()?;
+        #[cfg(windows)]
+        let child = Child::Tokio(Box::new(child));
+        self.holding(state, child, thread, named, ends)
+    }
+
+    fn holding(
+        &self,
+        state: &mut State,
+        child: Child,
+        thread: Option<ThreadId>,
+        named: &'static str,
+        ends: Ends,
+    ) -> io::Result<RunningGroup> {
         #[cfg(windows)]
         job::adopt(&child)?;
         let leader = Pid::of(&child).expect("a process just started is unreaped");
@@ -459,6 +491,8 @@ impl RunningGroup {
     /// Each that was piped, given once.
     pub(crate) fn pipes(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
         let child = self.child.as_mut().expect("a program is held until it is reaped");
+        #[cfg(windows)]
+        let Child::Tokio(child) = child else { return (None, None, None) };
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     }
 

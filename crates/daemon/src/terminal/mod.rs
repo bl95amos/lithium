@@ -5,6 +5,7 @@
 //! the history's bounds and the screen's size bound what it is sent however much was written.
 
 mod kept;
+#[cfg_attr(windows, path = "conpty.rs")]
 mod pty;
 mod screen;
 mod shell;
@@ -16,13 +17,11 @@ pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
 use crate::child::group::Groups;
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
-use pty::WakePipe;
+use pty::{Master, WakePipe};
 use screen::Screen;
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -34,6 +33,13 @@ const READ_AT_ONCE: usize = 16 * 1024;
 const TYPED_WAITING: usize = 1 << 20;
 
 const OUTPUT_BACKLOG: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ready {
+    /// Also set when the terminal has closed, which reading says.
+    pub read: bool,
+    pub write: bool,
+}
 
 #[derive(Clone)]
 pub struct Terminals {
@@ -94,14 +100,23 @@ impl Terminals {
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
         let pty = pty::open(size)?;
         let wake = Arc::new(WakePipe::new()?);
-        let mut command = self.shell.command(folder);
-        command
-            .stdin(Stdio::from(pty.terminal.try_clone()?))
-            .stdout(Stdio::from(pty.terminal.try_clone()?))
-            .stderr(Stdio::from(pty.terminal.try_clone()?));
-        let shell = self.groups.start_terminal(thread, "a terminal's shell", &mut command)?;
-        // Only the shell holds the terminal now, and what it starts, so the terminal closes once they have all gone.
-        drop(pty.terminal);
+        #[cfg(unix)]
+        let shell = {
+            use std::process::Stdio;
+            let mut command = self.shell.command(folder);
+            command
+                .stdin(Stdio::from(pty.terminal.try_clone()?))
+                .stdout(Stdio::from(pty.terminal.try_clone()?))
+                .stderr(Stdio::from(pty.terminal.try_clone()?));
+            let shell = self.groups.start_terminal(thread, "a terminal's shell", &mut command)?;
+            // Only the shell holds the terminal now, and what it starts, so the terminal closes once they have all gone.
+            drop(pty.terminal);
+            shell
+        };
+        #[cfg(windows)]
+        let shell = self
+            .groups
+            .start_terminal(thread, "a terminal's shell", || pty.master.spawn(self.shell.command(folder)))?;
         let (ends, asked) = oneshot::channel::<()>();
         let live = Live {
             screen: Screen::new(size),
@@ -380,7 +395,7 @@ impl Shared {
 
 /// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
 /// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
+fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
     told(true);
     take_up(shared, size);
     let mut keeping = HistoryBuffer { unwritten: Vec::new(), in_file: None, due: None };
@@ -527,7 +542,7 @@ enum ReadOutcome {
     Closed,
 }
 
-fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut HistoryBuffer) -> ReadOutcome {
+fn read(shared: &Shared, mut master: &Master, buffer: &mut [u8], keeping: &mut HistoryBuffer) -> ReadOutcome {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
         match master.read(&mut buffer[filled..]) {
@@ -565,7 +580,7 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut His
     }
 }
 
-fn write(typed: &mut Vec<u8>, mut master: &File) {
+fn write(typed: &mut Vec<u8>, mut master: &Master) {
     while !typed.is_empty() {
         match master.write(typed) {
             Ok(count) => drop(typed.drain(..count)),
@@ -577,7 +592,7 @@ fn write(typed: &mut Vec<u8>, mut master: &File) {
     }
 }
 
-fn resize(live: &mut Live, master: &File, size: TerminalSize, keeping: &mut HistoryBuffer) {
+fn resize(live: &mut Live, master: &Master, size: TerminalSize, keeping: &mut HistoryBuffer) {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("lithiumd: a terminal could not be resized: {error}");
         return;

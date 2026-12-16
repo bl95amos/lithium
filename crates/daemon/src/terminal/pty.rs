@@ -2,7 +2,9 @@
 //! terminal than the master's, as a path into another mount of the terminals' filesystem could. macOS lacks it, and
 //! opens the terminal side by the name the master gives.
 
+use super::Ready;
 use lithium_protocol::TerminalSize;
+pub(crate) use std::fs::File as Master;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -103,13 +105,6 @@ impl WakePipe {
         let mut taken = [0; 64];
         while matches!(io::Read::read(&mut &self.reader, &mut taken), Ok(1..)) {}
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Ready {
-    /// Also set when the terminal has closed, which reading says.
-    pub read: bool,
-    pub write: bool,
 }
 
 /// Nothing is ready once `within` has passed; without it, it waits until something is.

@@ -1,5 +1,4 @@
-use std::ffi::{CStr, OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -47,7 +46,7 @@ const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
 ];
 
 fn of_another_terminal(name: &OsStr) -> bool {
-    let name = name.as_bytes();
+    let name = name.as_encoded_bytes();
     let matches = |pattern: &&str| match pattern.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix.as_bytes()),
         None => name == pattern.as_bytes(),
@@ -60,11 +59,15 @@ impl Shell {
         let mut command = match self {
             Shell::Login => {
                 let program = login_shell();
+                #[cfg_attr(windows, expect(unused_mut, reason = "PowerShell reads the user's profile however started"))]
                 let mut command = Command::new(&program);
                 // A name that begins with a dash makes a login shell, by convention.
-                let mut login = OsString::from("-");
-                login.push(program.file_name().unwrap_or(OsStr::new("sh")));
-                command.arg0(login);
+                #[cfg(unix)]
+                {
+                    let mut login = OsString::from("-");
+                    login.push(program.file_name().unwrap_or(OsStr::new("sh")));
+                    command.arg0(login);
+                }
                 command
             }
             Shell::Given(argv) => {
@@ -82,14 +85,32 @@ pub(crate) fn login_shell() -> PathBuf {
     chosen(std::env::var_os("SHELL"), account_shell)
 }
 
+/// Where nothing else names a shell.
+#[cfg(unix)]
+const LAST_RESORT: &str = "/bin/sh";
+#[cfg(windows)]
+const LAST_RESORT: &str = "cmd.exe";
+
 /// A `SHELL` that is not an absolute path is passed over. The account is read only when needed, since reading it may
 /// reach the system's directory of users.
 fn chosen(shell: Option<OsString>, account: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let mut named = shell.map(PathBuf::from).into_iter().chain(std::iter::once_with(account).flatten());
-    named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
+    named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from(LAST_RESORT))
 }
 
+/// Windows names no shell for an account: PowerShell 7 is taken where installed, else the Windows PowerShell every
+/// Windows has, else `COMSPEC`.
+#[cfg(windows)]
 fn account_shell() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let found = |name| std::env::split_paths(&path).find_map(|folder| lithium_protocol::program_in(&folder, name));
+    found("pwsh").or_else(|| found("powershell")).or_else(|| std::env::var_os("COMSPEC").map(PathBuf::from))
+}
+
+#[cfg(unix)]
+fn account_shell() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
     // SAFETY: sysconf takes an integer and touches no memory.
     let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
     let mut room = usize::try_from(suggested).unwrap_or(4096).max(1024);
@@ -203,6 +224,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shell_is_shells_then_the_accounts_then_sh() {
         let account = || Some(PathBuf::from("/usr/bin/zsh"));

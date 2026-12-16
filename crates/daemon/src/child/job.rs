@@ -3,18 +3,55 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::sync::{LazyLock, Mutex};
-use tokio::process::Child;
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
 static JOBS: LazyLock<Mutex<HashMap<u32, OwnedHandle>>> = LazyLock::new(Mutex::default);
+
+/// A terminal's shell is started on its console by a call Tokio does not make, so it is held by its handle.
+pub(crate) enum Child {
+    Tokio(Box<tokio::process::Child>),
+    Console(OwnedHandle),
+}
+
+impl Child {
+    pub(super) fn id(&self) -> Option<u32> {
+        // SAFETY: the handle is open while it is held.
+        self.handle().map(|process| unsafe { GetProcessId(process) }).filter(|&id| id != 0)
+    }
+
+    fn handle(&self) -> Option<RawHandle> {
+        match self {
+            Child::Tokio(child) => child.raw_handle(),
+            Child::Console(process) => Some(process.as_raw_handle()),
+        }
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let process = match self {
+            Child::Tokio(child) => return child.try_wait(),
+            Child::Console(process) => process.as_raw_handle(),
+        };
+        let mut code = 0;
+        // SAFETY: the handle is open while it is held, and the call writes only the code.
+        match unsafe { WaitForSingleObject(process, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(process, &mut code) != 0 }
+        {
+            true => Ok(Some(ExitStatus::from_raw(code))),
+            false => Ok(None),
+        }
+    }
+}
 
 fn jobs() -> std::sync::MutexGuard<'static, HashMap<u32, OwnedHandle>> {
     JOBS.lock().expect("the jobs are only ever inserted and removed")
@@ -22,7 +59,7 @@ fn jobs() -> std::sync::MutexGuard<'static, HashMap<u32, OwnedHandle>> {
 
 /// Closing the job ends whatever is still in it.
 pub(super) fn adopt(child: &Child) -> io::Result<()> {
-    let (Some(id), Some(process)) = (child.id(), child.raw_handle()) else {
+    let (Some(id), Some(process)) = (child.id(), child.handle()) else {
         return Err(io::Error::other("the program was reaped as it started"));
     };
     // SAFETY: no attributes and no name are given, and the handle is owned from here on.

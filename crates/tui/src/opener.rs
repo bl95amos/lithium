@@ -2,7 +2,7 @@
 //! web address, and the user's editor for a file on this machine.
 
 use opentui::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Why an editor the user chose did not run as asked, for the screen to say.
@@ -27,25 +27,19 @@ pub fn browse(address: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// In the user's `VISUAL`, else `EDITOR`, else `vi`, as Git chooses one, given `+line` before the path, as `less` gives
-/// it. The shell reads the setting, so that it may carry words of its own, as Git lets it. The editor has the terminal
-/// until it ends.
+/// In the user's `VISUAL`, else `EDITOR`, else `vi`, or Notepad on Windows, as Git chooses one, given `+line` before the
+/// path, as `less` gives it. The shell reads the setting, so that it may carry words of its own, as Git lets it. The
+/// editor has the terminal until it ends.
 pub fn edit(app: &App, path: PathBuf, line: u32) {
     app.release_terminal(move |cx| {
         let variable = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
-        let editor = variable("VISUAL").or_else(|| variable("EDITOR")).unwrap_or_else(|| "vi".to_owned());
-        let ran = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("{editor} \"$@\""))
-            .arg(&editor)
-            .arg(format!("+{line}"))
-            .arg(&path)
-            .status();
+        let editor = variable("VISUAL").or_else(|| variable("EDITOR")).unwrap_or_else(|| DEFAULT_EDITOR.to_owned());
+        let ran = editing(&editor, line, &path).status();
         let _ = cx.app().proxy().send(EditorExited(path));
         let failed = match ran {
             Ok(status) if status.success() => return,
             Ok(status) => match status.code() {
-                Some(127) => format!("{editor} was not found."),
+                Some(NOT_FOUND) => format!("{editor} was not found."),
                 Some(code) => format!("{editor} ended with exit code {code}."),
                 None => format!("{editor} was stopped by a signal."),
             },
@@ -53,4 +47,32 @@ pub fn edit(app: &App, path: PathBuf, line: u32) {
         };
         let _ = cx.app().proxy().send(EditorFailure(failed));
     });
+}
+
+#[cfg(unix)]
+const DEFAULT_EDITOR: &str = "vi";
+#[cfg(windows)]
+const DEFAULT_EDITOR: &str = "notepad";
+
+/// How the shell exits when it finds no such command.
+#[cfg(unix)]
+const NOT_FOUND: i32 = 127;
+#[cfg(windows)]
+const NOT_FOUND: i32 = 9009;
+
+#[cfg(unix)]
+fn editing(editor: &str, line: u32, path: &Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(format!("{editor} \"$@\"")).arg(editor).arg(format!("+{line}")).arg(path);
+    command
+}
+
+/// Notepad takes no line, and would take one for part of the file's name.
+#[cfg(windows)]
+fn editing(editor: &str, line: u32, path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let line = if editor == DEFAULT_EDITOR { String::new() } else { format!(" +{line}") };
+    let mut command = Command::new("cmd");
+    command.arg("/d").arg("/c").raw_arg(format!("{editor}{line} \"{}\"", path.display()));
+    command
 }
