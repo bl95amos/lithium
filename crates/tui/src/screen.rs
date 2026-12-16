@@ -3,6 +3,7 @@
 //! stays in the box.
 
 mod arrange;
+mod reopen;
 
 use crate::agents::{self, Agent, Lineage};
 use crate::asked::{Instance, PendingRequest};
@@ -32,10 +33,11 @@ use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
-use crate::page::{Around, Asking, Keyed, Page, PageFacts, Part};
+use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::picture;
 use crate::pull_request::{self, PullRequestId};
+use crate::reopen::{Found, Left};
 use crate::search::{self, KeysOrigin};
 use crate::settings::{self, Act, SeparatePage};
 use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThread};
@@ -54,7 +56,7 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
+use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
@@ -113,6 +115,7 @@ pub fn build(
     clipboard: impl Fn(&App, &str) -> bool + 'static,
     transport: Box<dyn Transport>,
     inbox: Inbox,
+    left: Option<Left>,
 ) {
     look.colors(app).apply(app);
     look.follow(app);
@@ -197,6 +200,7 @@ pub fn build(
             this: this.clone(),
             marks,
             side_chat_wanted: None,
+            reopening: Default::default(),
             page,
             homing,
             welcome,
@@ -260,6 +264,9 @@ pub fn build(
     screen.borrow_mut().moved_to_page();
     screen.borrow_mut().restore_panes(app);
     screen.borrow_mut().reveal(app);
+    if let Some(left) = left {
+        screen.borrow_mut().take_up(app, left);
+    }
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -393,6 +400,10 @@ pub fn build(
     app.on_message({
         let screen = screen.clone();
         move |cx, colored: &viewer::FileHighlight| screen.borrow_mut().file_colored(cx.app(), colored)
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, found: &Found| screen.borrow_mut().found(cx.app(), found)
     });
     app.on_message({
         let screen = screen.clone();
@@ -667,6 +678,7 @@ struct Screen {
     marks: Marks,
     /// A side chat asked for while its thread was not shown, which opens beside that thread once it shows.
     side_chat_wanted: Option<ThreadAt>,
+    reopening: reopen::Reopening,
 }
 
 fn column_said(column: Column, shows: bool) -> String {
@@ -1808,6 +1820,7 @@ impl Screen {
                         }
                     }
                 }
+                Ask::Reopen => self.reopen(),
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
@@ -1840,6 +1853,7 @@ impl Screen {
     /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
     fn refresh(&mut self, app: &App) {
         self.finish_handoffs(app);
+        self.reopen_due(app);
         self.daemons.show(self.shown());
         self.views_catch_up(app);
     }
@@ -1901,12 +1915,12 @@ impl Screen {
             let switching = self.daemons.switching(self.on, &folder);
             let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
             if let Some(note) = ended.map(still_switching) {
-                self.page.notes.retain(|shown| *shown != note);
+                self.page.notes.retain(|shown| shown.said != note);
             }
             self.ask_branches_unknown();
         }
         if self.start_waits(app).as_deref() != Some(BRANCHES_LOADING) {
-            self.page.notes.retain(|note| note != BRANCHES_LOADING);
+            self.page.notes.retain(|note| note.said != BRANCHES_LOADING);
         }
         if let Some(id) = self.new_in.filter(|id| !self.list.read().projects.contains_key(id)) {
             self.project_gone(app, id);
@@ -2606,7 +2620,7 @@ impl Screen {
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        self.page.notes.retain(|note| *note != column_said(column, !shows));
+        self.page.notes.retain(|note| note.said != column_said(column, !shows));
         match (self.stack().keys(), said) {
             (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
             (Layer::Column(Column::Threads), None) => self.list.unsay(),
@@ -2936,7 +2950,7 @@ impl Screen {
             }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.run(app, action, around);
+                    dialogs.settings.updates.run(action, around);
                     DialogOutcome::Took
                 });
             }
@@ -4502,7 +4516,8 @@ impl Screen {
         self.show_draft(app, self.page.draft_of(self.on));
     }
 
-    fn note(&mut self, note: String) {
+    fn note(&mut self, note: impl Into<Note>) {
+        let note = note.into();
         if !self.page.notes.contains(&note) {
             self.page.notes.push(note);
         }
@@ -4521,8 +4536,9 @@ impl Screen {
                 let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
-                self.page.notes =
-                    vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
+                self.page.notes = vec![
+                    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.").into(),
+                ];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
@@ -4558,7 +4574,6 @@ impl Screen {
         disconnected: &Disconnected,
         DroppedConnection { unanswered, given_back, start_given_back }: DroppedConnection,
     ) {
-        self.list.set_down(machine, Some(feature::down_word(disconnected)));
         self.list.unlist(machine);
         for thread in given_back {
             self.given_back(app, ThreadAt::new(machine, thread));
@@ -4601,6 +4616,9 @@ impl Screen {
         }
         if machine == Machine::HERE {
             self.dialogs.borrow_mut().machines.daemon_lost();
+            if disconnected.outage == Outage::Newer {
+                self.reopen();
+            }
         }
         // A machine that is down no longer holds up `find_home`, which waits for every machine to list.
         self.find_home(app);
@@ -4609,7 +4627,6 @@ impl Screen {
 
     /// The terminal shown is followed again once its thread is opened again, not here.
     fn reconnect(&mut self, app: &App, machine: Machine) {
-        self.list.set_down(machine, None);
         if self.on == machine {
             self.page.message_box.menu.unasked();
         }
@@ -4913,7 +4930,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn down(&self) -> Option<&'static str> {
-        self.daemons.down(self.on).as_ref().map(feature::down_word)
+        feature::down_word(&self.daemons, self.on).map(|(word, _)| word)
     }
 
     fn now(&self) -> u64 {
@@ -5720,7 +5737,7 @@ mod tests {
         app.proxy().send(Reconnected).unwrap();
         app.proxy().send(thread_given(earlier())).unwrap();
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         let ended = settled(&app);
 
         assert!(boxed(&told).contains("Not kept"), "{told}");
@@ -5797,7 +5814,7 @@ mod tests {
         );
         app.proxy().send(ThreadSaid::Snapshot(Box::new(answered))).unwrap();
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         let ended = settled(&app);
 
         assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
@@ -5812,7 +5829,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
         let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { reason, outage: Outage::Refused }).unwrap();
         let frame = settled(&app);
 
         assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");
@@ -6266,7 +6283,7 @@ mod tests {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.type_text("Hello");
         app.press("enter");
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         settled(&app);
         app.press("alt+l");
         let gone = settled(&app);

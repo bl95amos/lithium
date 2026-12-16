@@ -142,6 +142,10 @@ impl Interface {
         Ok(true)
     }
 
+    pub fn state(&self) -> Option<&Path> {
+        self.state.as_deref()
+    }
+
     /// The user's choice, which holds only where the terminal has room for the column.
     pub fn shows(&self, column: Column) -> bool {
         self.kept.shows(column)
