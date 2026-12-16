@@ -25,19 +25,7 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
-    // Resolve existing parents before creating anything. A link can lead back into disposable application data.
-    let mut ancestor = path.as_path();
-    while !ancestor.try_exists()? {
-        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
-    }
-    let suffix = path.strip_prefix(ancestor).unwrap();
-    if suffix.components().any(|part| part == std::path::Component::ParentDir) {
-        return Err(io::Error::other("Use a direct path for a new folder."));
-    }
-    let mut resolved = ancestor.canonicalize()?;
-    if ancestor != path {
-        resolved.push(suffix);
-    }
+    let resolved = projected(&path)?;
     let home = home.canonicalize()?;
     if resolved.starts_with(&home)
         || home.starts_with(resolved.join("docs"))
@@ -48,14 +36,88 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+pub(super) fn projected(path: &Path) -> io::Result<PathBuf> {
+    // Resolve existing parents before creating anything. A link can lead back into disposable application data.
+    let ancestor = existing_parent(path)?;
+    if ancestor != path && !ancestor.metadata()?.is_dir() {
+        return Err(io::Error::other("A file is in the way of this folder."));
+    }
+    let suffix = path.strip_prefix(ancestor).unwrap();
+    if suffix.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err(io::Error::other("Use a direct path for a new folder."));
+    }
+    let mut resolved = ancestor.canonicalize()?;
+    if ancestor != path {
+        resolved.push(suffix);
+    }
+    Ok(resolved)
+}
+
+fn existing_parent(path: &Path) -> io::Result<&Path> {
+    let mut ancestor = path;
+    while ancestor.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    }
+    Ok(ancestor)
+}
+
+// A registration can be missing at review time. Compare its spelling using the destination
+// volume's rules, but always use the original paths to create or remove entries.
+pub(super) struct NativePaths {
+    insensitive: bool,
+}
+
+impl NativePaths {
+    #[cfg(target_os = "macos")]
+    pub fn at(directory: &Path) -> io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = existing_parent(directory)?;
+        let path = CString::new(parent.as_os_str().as_bytes())?;
+        // SAFETY: path remains a valid NUL-terminated string throughout pathconf.
+        let sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        Ok(Self { insensitive: sensitive != 1 })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at(_directory: &Path) -> io::Result<Self> {
+        Ok(Self { insensitive: false })
+    }
+
+    pub fn key(&self, path: &Path) -> PathBuf {
+        use unicode_normalization::UnicodeNormalization;
+        if self.insensitive
+            && let Some(text) = path.to_str()
+        {
+            return PathBuf::from(text.to_lowercase().nfd().collect::<String>());
+        }
+        path.to_owned()
+    }
+
+    // Follow dangling aliases but stop at the entry being changed, even if it is a working link.
+    pub fn future_key(&self, path: &Path, changing: &Path) -> io::Result<PathBuf> {
+        let mut path = path.to_owned();
+        for _ in 0..40 {
+            let ancestor = existing_parent(&path)?;
+            if !ancestor.is_symlink() {
+                return Ok(self.key(&projected(&path)?));
+            }
+            let parent = ancestor.parent().unwrap();
+            if ancestor == path {
+                let entry = self.key(&projected(parent)?.join(ancestor.file_name().unwrap()));
+                if entry.starts_with(changing) {
+                    return Ok(entry);
+                }
+            }
+            let target = parent.join(fs::read_link(ancestor)?);
+            path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
+        }
+        Err(io::Error::other("Cannot resolve the harness search path."))
+    }
+}
+
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
-    // Chosen folders are saved resolved. Legacy defaults and replicas kept the spelling of LITHIUM_HOME.
-    let expected = match path.strip_prefix(home) {
-        Ok(relative) => home.canonicalize()?.join(relative),
-        Err(_) => path.to_owned(),
-    };
-    let path = path.canonicalize()?;
-    if path != expected {
+    if path.canonicalize()? != path || path.starts_with(home.canonicalize()?) {
         return Err(io::Error::other("The library path now points elsewhere. Choose the folder again."));
     }
     let mut folder = AgentFolder {

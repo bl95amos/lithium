@@ -86,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 10;
+pub const MACHINES_VERSION: u32 = 11;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +170,7 @@ pub enum MachinesAnswer {
         inventory: crate::configuration::PersonalSkills,
     },
     Configuration {
-        status: Configuration,
+        status: Box<Configuration>,
     },
     Startup {
         enabled: bool,
