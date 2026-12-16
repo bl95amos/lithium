@@ -279,15 +279,25 @@ While peer updates are on, Lithium checks local file metadata every three second
 
 Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** or a numbered version to review the entire skill or document.
 
-For a full comparison, choose **Prepare merge**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first competing version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+For a full comparison, choose **Prepare merge**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first surviving version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
 
 On an editable machine set to Both, **Ask an agent** opens a draft in the comparison folder. Choose your provider, check the permissions and edit the request before sending. This is a normal thread under **No project**. The agent works with copies and has the permissions you give that thread. Return to **Peer updates**, open the conflict and choose **Review merge** to check the proposal in `merged/`. You can edit it again or leave the conflict open.
 
-Only **Accept resolution** publishes the choice. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
+Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
 
 When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
 
 **Stop peer updates** keeps the library connected locally. Each managed harness then uses its own selection alone. A harness set to All skills can link previously excluded local skills. **Disconnect** stops managing the folder. Both actions leave your working files and links in place.
+
+### Removal and recovery
+
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
+
+If you move or remove a shared item outside Lithium, **Restore** puts a copy back on this machine. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay here until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
+
+An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result and confirm with Ctrl+Y.
+
+Lithium keeps a private recovery copy of a removed skill for 30 days on each machine that had the package. On an editable machine, choose **Recover skill** under **Peer updates** to restore and share it again. When several copies are available, they appear newest first. The recovery period applies to skill packages only.
 
 ## Skills loaded
 

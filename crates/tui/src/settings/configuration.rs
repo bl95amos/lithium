@@ -14,6 +14,8 @@ use std::path::Path;
 pub enum Action {
     Peers(peers::Edit),
     Conflict(conflict::Page),
+    Delete(Option<usize>),
+    Restore(usize, Option<usize>),
     Preview(preview::Page),
     Native(native::Page),
     Refresh,
@@ -35,6 +37,7 @@ pub(super) struct FolderInput {
 #[derive(Default)]
 pub struct AgentSettings {
     conflict_file: Option<usize>,
+    managing_items: bool,
     pub(super) peer_plan: Option<lithium_client::data::PeerPlan>,
     pub(super) draft: Option<native::Draft>,
     pub(super) preview: Option<preview::Preview>,
@@ -52,6 +55,10 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Delete(_) | Action::Restore(..) => {
+                let Some(request) = self.removal(action) else { return };
+                request
+            }
             Action::Conflict(page) => {
                 let Some(request) = self.resolve(app, page, cx) else { return };
                 Configure::Resolve(Box::new(request))
@@ -203,6 +210,9 @@ impl AgentSettings {
             if let Some(review) = &status.conflict {
                 return conflict::lines(app, lines, width, review, self.conflict_file, can_run);
             }
+            if self.managing_items {
+                return peers::present(app, lines, peers);
+            }
             return peers::lines(app, lines, width, folder, peers, draft);
         }
         lines.push(Line::Heading("Library on this machine".into()));
@@ -225,7 +235,8 @@ impl AgentSettings {
                     .map(Line::Said),
             );
         }
-        if folder.instructions.is_none() && !status.notices.is_empty() {
+        let present = folder.instructions.as_ref().is_some_and(|name| folder.documents.contains(name));
+        if !present && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear selection", "Use skills alone", false));
         }
         if folder.documents.is_empty() {
@@ -240,7 +251,7 @@ impl AgentSettings {
                 chosen,
             ));
         }
-        if folder.instructions.is_some() {
+        if present {
             lines.push(choice(Action::Edit, "Edit global file", "Open in editor", false));
         } else if !folder.documents.is_empty() {
             lines.push(Line::Said("Choose one file to share across harnesses.".into()));

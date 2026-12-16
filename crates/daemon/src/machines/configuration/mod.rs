@@ -140,6 +140,16 @@ impl Configuration {
         let mut import_preview = None;
         let mut refresh = matches!(action, Configure::Status);
         match action {
+            Configure::Delete(key) => {
+                let notice = self.removal(&settings, machines, roster, key, peers::Removal::Delete)?;
+                notices.push(notice.into());
+                resolved = true;
+            }
+            Configure::Restore { key, backup } => {
+                let notice = self.removal(&settings, machines, roster, key, peers::Removal::Restore(backup))?;
+                notices.push(notice.into());
+                resolved = true;
+            }
             Configure::Import(request) => {
                 import_preview = settings.import(&Profiles::current()?, *request, self.home.path(), &mut notices)?;
                 selecting = before.source.is_none() && settings.source.is_some();
@@ -204,7 +214,12 @@ impl Configuration {
                 } else if before.instructions != settings.instructions {
                     return Err(io::Error::other("Select a global file from the library."));
                 } else {
-                    notices.push(format!("{name} is missing. Check the source folder."));
+                    if settings.peers.is_some() {
+                        // Keep the approved filename available for selection changes
+                        // and recovery, even after a group deletion.
+                        folder.instructions = Some(name.clone());
+                    }
+                    notices.push(format!("The selected global file {name} is missing."));
                 }
             }
             source = Some(folder);

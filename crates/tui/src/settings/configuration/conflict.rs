@@ -94,6 +94,14 @@ fn proposal(conflict: &Conflict) -> String {
         text.push_str(" with my copy in `local`");
     }
     text.push('.');
+    for i in &conflict.deletions {
+        text.push_str(&format!(" The empty `version-{}` folder represents a confirmed deletion.", i + 1));
+    }
+    if !conflict.deletions.is_empty() {
+        text.push_str(
+            " Prepare a complete surviving copy for review. I will decide separately whether to keep the deletion.",
+        );
+    }
     if conflict.common {
         text.push_str(" Use `common` as the shared starting point.");
     }
@@ -117,15 +125,28 @@ pub(super) fn lines(
     if let Some(result) = preview {
         lines.push(Line::Heading(format!("Review resolution · {name}")));
         lines.push(row(Page::Refresh, "Back", "Compare versions"));
-        let source = match result.choice {
-            Pick::Local => "the current local copy".to_string(),
-            Pick::Version(i) => format!("the version from {}", conflict.versions[i]),
-            Pick::Merged => "your edited copy".to_string(),
+        let choice = match result.choice {
+            Pick::Delete => "Delete the entire item on participating machines?".to_owned(),
+            Pick::Local => "Share this machine’s current copy with participating machines?".into(),
+            Pick::Version(i) => {
+                format!("Share the complete version from {} with participating machines?", conflict.versions[i])
+            }
+            Pick::Merged => "Share your edited copy with participating machines?".into(),
         };
-        say(lines, &format!("Use {source} for the entire item on participating machines?"));
+        say(lines, &choice);
     } else {
         lines.push(Line::Heading(format!("Conflict · {name}")));
         lines.push(row(Page::Defer, "Decide later", "Keep using current files"));
+        for i in &conflict.deletions {
+            say(
+                lines,
+                &format!(
+                    "Version {} · {} confirmed deletion. Its review folder is empty.",
+                    i + 1,
+                    conflict.versions[*i]
+                ),
+            );
+        }
     }
     lines.push(Line::Heading(format!("File differences · {}", conflict.files.len())));
     if conflict.files.is_empty() {
@@ -154,8 +175,12 @@ pub(super) fn lines(
             }
         }
     }
-    if preview.is_some() {
-        lines.push(row(Page::Accept, "Accept resolution", "Share this version"));
+    if let Some(result) = preview {
+        if result.choice == Pick::Delete {
+            lines.push(choice(Action::Delete(None), "Delete from group", "Confirm deletion", false));
+        } else {
+            lines.push(row(Page::Accept, "Accept resolution", "Share this version"));
+        }
         return;
     }
     if !conflict.editable {
@@ -167,6 +192,9 @@ pub(super) fn lines(
         lines.push(row(Page::Preview(Pick::Local), "Keep local", "Current files"));
     }
     for (i, author) in conflict.versions.iter().enumerate() {
+        if conflict.deletions.contains(&i) {
+            continue;
+        }
         let label = format!("Version {}", i + 1);
         let machine = one_line(app, author);
         if conflict.local_version == Some(i) {
@@ -174,6 +202,9 @@ pub(super) fn lines(
         } else {
             lines.push(row(Page::Preview(Pick::Version(i)), &label, &machine));
         }
+    }
+    if !conflict.deletions.is_empty() {
+        lines.push(row(Page::Preview(Pick::Delete), "Keep deletion", "Review group deletion"));
     }
     if let Some(folder) = &conflict.workspace {
         lines.push(Line::Heading("Merge copies".into()));

@@ -4,14 +4,16 @@
 
 mod files;
 mod record;
+mod removal;
 mod resolve;
+pub(super) use removal::Removal;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
 use files::{INSTRUCTIONS, SKILL};
-use lithium_protocol::configuration::{AgentFolder, LibraryMember, PeerPlan, PeerUpdates};
+use lithium_protocol::configuration::{AgentFolder, LibraryItem, LibraryMember, PeerPlan, PeerUpdates};
 use lithium_protocol::encode;
 use lithium_protocol::machines::MachineKind;
 use record::{Record, Revision, Version};
@@ -162,7 +164,11 @@ impl Settings {
             return Err(io::Error::other("Choose the library folder again."));
         }
         let folder = source::inspect(&path, home)?;
-        if instructions.as_ref().is_some_and(|name| !folder.documents.contains(name)) {
+        if let Some(name) = instructions
+            && !folder.documents.contains(name)
+            && (self.approved_library().is_err()
+                || !path.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
             return Err(io::Error::other("Select a global file from the library."));
         }
         Ok(Approval { library: files::library_id(&path)?, plan })
@@ -174,6 +180,7 @@ struct Round {
     packet: Packet,
     issues: Vec<String>,
     conflicts: Vec<String>,
+    items: Vec<LibraryItem>,
     selected: Option<resolve::Dispute>,
     changed: bool,
     size: usize,
@@ -258,6 +265,7 @@ impl Configuration {
             status: status.to_owned(),
             issues: round.issues,
             conflicts: round.conflicts,
+            items: round.items,
             machines: self.peer_status.members(roster, settings),
         }))
     }
@@ -319,7 +327,9 @@ impl Configuration {
             result.packet.inventory = Some(BTreeMap::new());
             for change in std::mem::take(&mut remote.changes) {
                 if settings.permits(&change.unit) {
-                    change.version.package.check(change.unit.starts_with(SKILL))?;
+                    if !change.version.package.deleted() {
+                        change.version.package.check(change.unit.starts_with(SKILL))?;
+                    }
                     if change.version.revision.digest != change.version.package.digest() {
                         return Err(io::Error::other("The library transfer could not be verified."));
                     }
@@ -375,14 +385,20 @@ impl Configuration {
                     return false;
                 }
                 profile.pending = true;
-                let replaces = record.versions(editor).iter().any(|v| w.hides(&v.package, &paths));
-                let reason = if replaces {
+                let versions = record.versions(editor);
+                // Once a deletion replaces the old version there is no file list
+                // left to match. Keep the protected package paused across refreshes.
+                let deleting = !versions.is_empty() && versions.iter().all(|v| v.package.deleted());
+                let replaces = versions.iter().any(|v| w.hides(&v.package, &paths));
+                let reason = if deleting {
+                    "Deletion paused. This skill contains external links"
+                } else if replaces {
                     "Update paused. A shared file became an external link"
                 } else {
                     "External links excluded"
                 };
                 result.issues.push(format!("{name} · {reason} · {}", w.external.join(", ")));
-                replaces
+                deleting || replaces
             });
             let placeholder = unit == INSTRUCTIONS
                 && settings.blank_instructions
@@ -418,10 +434,10 @@ impl Configuration {
             if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
                 profile.pending = true;
             }
-            // A missing or paused item may still relay accepted history, never an earlier offline draft.
-            let offer_edits = editor && working.is_some() && !held;
+            // Only a confirmed deletion may publish a draft when the working files are gone.
+            let offer_edits = editor && !held && (working.is_some() || record.deleting());
             if let Some(skill) = unit.strip_prefix(SKILL)
-                && !record.versions(offer_edits).is_empty()
+                && record.versions(offer_edits).iter().any(|version| !version.package.deleted())
             {
                 profile.available.push(skill.to_owned());
             }
@@ -437,6 +453,14 @@ impl Configuration {
                     }
                     result.conflicts.push(unit);
                 }
+            } else if eligible
+                && remote.profile.is_none()
+                && let Some(item) = record.item(&unit, root, library, working.as_ref(), editor)
+            {
+                if review == Some(&unit) {
+                    result.selected = Some(resolve::Dispute { record, working, key, editor });
+                }
+                result.items.push(item);
             }
         }
         Ok(result)
