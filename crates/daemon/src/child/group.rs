@@ -50,6 +50,7 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
 /// The most a pipe holds unread of any a program can make without the system's leave, so all an ended group left unread
 /// fits in it.
 const PIPE_HOLDS: usize = 1 << 20;
@@ -891,11 +892,13 @@ fn others_in(leader: Pid, ends: Ends) -> Option<bool> {
     members(leader, ends)?.others()
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Member {
     group: Pid,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 enum GroupMembership {
     In(Member),
@@ -905,12 +908,14 @@ enum GroupMembership {
     Unread,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Default)]
 struct Scan {
     found: Vec<Member>,
     unread: bool,
 }
 
+#[cfg(unix)]
 impl FromIterator<GroupMembership> for Scan {
     fn from_iter<I: IntoIterator<Item = GroupMembership>>(seen: I) -> Self {
         let mut scan = Scan::default();
@@ -925,6 +930,7 @@ impl FromIterator<GroupMembership> for Scan {
     }
 }
 
+#[cfg(unix)]
 impl Scan {
     /// Yes once one is found, whatever could not be read.
     fn others(&self) -> Option<bool> {
@@ -1083,7 +1089,7 @@ fn judged(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn members(_leader: Pid, _ends: Ends) -> Option<Scan> {
     None
 }

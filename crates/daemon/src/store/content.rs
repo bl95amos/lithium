@@ -201,7 +201,11 @@ fn file_name(sha256: &ContentHash, name: &str) -> String {
     }
 }
 
+/// Windows opens no folder to sync, and keeps a folder's entries in its own journal.
 pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
     File::open(directory)?.sync_all()
 }
 

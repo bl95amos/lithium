@@ -101,7 +101,7 @@ impl LocalSocket {
 
 /// Owned by this account, which alone may open it, even where the daemon runs elevated.
 #[cfg(windows)]
-fn pipe(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
+pub(crate) fn pipe(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,

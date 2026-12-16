@@ -5,7 +5,6 @@ use lithium_protocol::{
 };
 use serde::Serialize;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -67,7 +66,7 @@ impl TestFolder {
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = temporary_path_for_sockets(&own, room)
             .unwrap_or_else(|error| panic!("the test's folder has no place: {error}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the test's folder is made");
+        lithium_protocol::private_folder().create(&path).expect("the test's folder is made");
         Self { path, room }
     }
 
@@ -140,7 +139,8 @@ fn remove(folder: &Path) -> io::Result<()> {
 
 /// Not into a folder a link leads to.
 fn writable(folder: &Path) {
-    let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -157,10 +157,12 @@ mod tests {
     fn a_folder_is_made_private_and_goes_once_dropped() {
         let folder = TestFolder::new("lithium-testing-test", 0);
         let path = folder.path().to_owned();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777;
 
         drop(folder);
 
+        #[cfg(unix)]
         assert_eq!(mode, 0o700);
         assert_eq!(std::fs::canonicalize(path.parent().unwrap()).unwrap(), path.parent().unwrap());
         assert!(!path.exists(), "the folder is left");

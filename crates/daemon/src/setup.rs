@@ -8,8 +8,10 @@ use crate::store::Store;
 use crate::terminal::login_shell;
 use crate::thread::Thread;
 use lithium_protocol::{Attachment, ItemId, ProjectAction, RuntimeMode, Selection};
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
@@ -124,14 +126,39 @@ impl SetupRun {
         stop: oneshot::Receiver<()>,
         asked: &mut StopRequest,
     ) -> io::Result<(ExitStatus, OutputTail)> {
-        let (writer, mut reader) = tokio::net::unix::pipe::pipe()?;
-        let writer = writer.into_blocking_fd()?;
+        #[cfg(unix)]
+        let (writer, mut reader) = {
+            let (writer, reader) = tokio::net::unix::pipe::pipe()?;
+            (writer.into_blocking_fd()?, reader)
+        };
+        #[cfg(windows)]
+        let (writer, mut reader) = {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = format!(r"\\.\pipe\lithium-setup-{}-{next}", std::process::id());
+            let reader = crate::socket::pipe(path.as_ref(), true)?;
+            let writer = std::fs::OpenOptions::new().write(true).open(&path)?;
+            reader.connect().await?;
+            (writer, reader)
+        };
         let shell = login_shell();
         let mut command = self.git.own_program(&shell);
-        // A name that begins with a dash makes a login shell, by convention, which reads the user's own start-up files.
-        let mut login = OsString::from("-");
-        login.push(shell.file_name().unwrap_or("sh".as_ref()));
-        command.arg0(login).arg("-c").arg(&self.command).current_dir(folder);
+        #[cfg(unix)]
+        {
+            // A name that begins with a dash makes a login shell, by convention, which reads the user's own start-up
+            // files.
+            let mut login = OsString::from("-");
+            login.push(shell.file_name().unwrap_or("sh".as_ref()));
+            command.arg0(login).arg("-c").arg(&self.command);
+        }
+        // cmd reads its command as written, and every other shell takes it as one argument.
+        #[cfg(windows)]
+        if shell.file_stem().is_some_and(|shell| shell.eq_ignore_ascii_case("cmd")) {
+            command.args(["/d", "/c"]).raw_arg(&self.command);
+        } else {
+            command.arg("-c").arg(&self.command);
+        }
+        command.current_dir(folder);
         command.env(PROJECT_ROOT, &self.root).env(WORKTREE_PATH, folder).envs(PLAIN);
         command.stdin(Stdio::null()).stdout(Stdio::from(writer.try_clone()?)).stderr(Stdio::from(writer));
         let started = self.git.start_own(self.thread.id(), NAMED, &mut command);
@@ -177,7 +204,11 @@ fn failure(status: ExitStatus, asked: &StopRequest) -> Option<String> {
     if let StopRequest::Stopped = asked {
         return Some("was stopped".to_owned());
     }
-    match (status.code(), status.signal()) {
+    #[cfg(unix)]
+    let signal = status.signal();
+    #[cfg(windows)]
+    let signal = None::<i32>;
+    match (status.code(), signal) {
         (Some(0), _) => None,
         (Some(code), _) => Some(format!("exited with {code}")),
         (None, Some(signal)) => Some(format!("was ended by signal {signal}")),

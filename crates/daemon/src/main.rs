@@ -9,7 +9,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+#[cfg(windows)]
+use tokio::signal::windows::{ctrl_c, ctrl_close};
 
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
@@ -55,6 +58,7 @@ fn main() -> ExitCode {
             if login {
                 take_login_environment();
             }
+            #[cfg(unix)]
             raise_open_files_limit();
             daemon()
         }
@@ -96,8 +100,11 @@ async fn daemon() -> ExitCode {
     };
     eprintln!("lithiumd: listening at {}", path.display());
     clear_restart_pending(&home.userdata().join(RESTART_PENDING));
-    let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-    else {
+    #[cfg(unix)]
+    let signals = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()));
+    #[cfg(windows)]
+    let signals = (ctrl_c(), ctrl_close());
+    let (Ok(mut interrupt), Ok(mut terminate)) = signals else {
         eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
     };
@@ -147,6 +154,7 @@ async fn daemon() -> ExitCode {
 
 /// To the hard limit, at most 2^20, as Node does, so that the agents and their builds inherit that room rather than a
 /// login's default, which is 256 on macOS.
+#[cfg(unix)]
 fn raise_open_files_limit() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: getrlimit only writes this process's own limit into `limit`, and setrlimit only changes it, refusing a
