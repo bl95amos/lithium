@@ -6,16 +6,41 @@
 use lithium_protocol::ThreadId;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as Pipe;
 use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::time::Instant;
+
+#[cfg(windows)]
+use super::job;
+
+#[cfg(unix)]
+pub(crate) type RawPid = libc::pid_t;
+#[cfg(windows)]
+pub(crate) type RawPid = u32;
+
+#[cfg(unix)]
+const KILL: libc::c_int = libc::SIGKILL;
+/// Windows has no signals, and ends a group only by killing it.
+#[cfg(windows)]
+const KILL: libc::c_int = 9;
+
+/// Its pipes are read by threads that let none of what is waiting be taken without them.
+#[cfg(windows)]
+trait Pipe {}
+#[cfg(windows)]
+impl<T> Pipe for T {}
+
+#[cfg(windows)]
+const DRAINED_WITHIN: Duration = Duration::from_millis(100);
 
 pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 
@@ -99,6 +124,13 @@ enum Ends {
 }
 
 impl Ends {
+    /// Windows has nothing to ask by, so a group is given its time to end, then killed.
+    #[cfg(windows)]
+    fn asking(self) -> &'static [libc::c_int] {
+        &[]
+    }
+
+    #[cfg(unix)]
     fn asking(self) -> &'static [libc::c_int] {
         match self {
             Ends::Group => &[libc::SIGTERM],
@@ -148,7 +180,7 @@ impl Groups {
                     .map(|(&entry, _)| entry)
                     .collect();
                 if left.is_empty() {
-                    return self.spawned(&mut state, command.process_group(0), Some(thread), named, Ends::Group);
+                    return self.spawned(&mut state, grouped(command), Some(thread), named, Ends::Group);
                 }
                 left
             };
@@ -163,7 +195,7 @@ impl Groups {
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
         }
-        self.spawned(&mut state, command.process_group(0), None, named, Ends::Group)
+        self.spawned(&mut state, grouped(command), None, named, Ends::Group)
     }
 
     pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<RunningGroup> {
@@ -182,6 +214,7 @@ impl Groups {
             return Err(io::Error::other("the daemon is stopping"));
         }
         // SAFETY: the closure runs in the forked child, and setsid is safe to call there.
+        #[cfg(unix)]
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
@@ -189,6 +222,7 @@ impl Groups {
     }
 
     /// `command`'s standard input must be a terminal, which becomes the controlling terminal of its session.
+    #[cfg(unix)]
     pub(crate) fn start_terminal(
         &self,
         thread: ThreadId,
@@ -224,6 +258,8 @@ impl Groups {
         ends: Ends,
     ) -> io::Result<RunningGroup> {
         let child = command.kill_on_drop(true).spawn()?;
+        #[cfg(windows)]
+        job::adopt(&child)?;
         let leader = Pid::of(&child).expect("a process just started is unreaped");
         let entry = state.insert(Group { leader, thread, named, stage: Stage::Running, ends });
         Ok(RunningGroup { groups: self.clone(), entry, leader, child: Some(child) })
@@ -232,6 +268,7 @@ impl Groups {
     /// Says whether the group was in the table. The session is scanned with the table let go, so that a slow scan holds
     /// up no other start or end.
     fn signal(&self, entry: Entry, signal: libc::c_int) -> bool {
+        #[cfg_attr(windows, expect(unused_variables, reason = "Windows has no sessions to scan"))]
         let (leader, ends) = {
             let state = self.lock();
             let Some(group) = state.groups.get(&entry) else { return false };
@@ -239,6 +276,7 @@ impl Groups {
             group.leader.signal_group(signal);
             (group.leader, group.ends)
         };
+        #[cfg(unix)]
         if ends == Ends::Session
             && let Some(scan) = members(leader, ends)
         {
@@ -343,7 +381,7 @@ impl Groups {
         let Some((leader, ends)) = ending else { return };
         let killing = std::time::Instant::now() + KILLED_WITHIN;
         let emptied = loop {
-            if !self.signal(entry, libc::SIGKILL) {
+            if !self.signal(entry, KILL) {
                 return;
             }
             if Self::emptied(leader, ends) {
@@ -367,7 +405,10 @@ impl Groups {
             // the runtime to reap.
             let status =
                 child.try_wait().and_then(|status| status.ok_or_else(|| io::Error::other("it outlived being killed")));
-            (status, state.groups.remove(&entry))
+            let removed = state.groups.remove(&entry);
+            #[cfg(windows)]
+            removed.iter().for_each(|group| job::forget(group.leader.0));
+            (status, removed)
         };
         self.0.ended.notify_waiters();
         (status, matches!(removed, Some(Group { stage: Stage::Over { emptied: true }, .. })))
@@ -376,7 +417,7 @@ impl Groups {
     pub(crate) fn kill_all(&self) {
         let entries: Vec<_> = self.lock().groups.keys().copied().collect();
         for entry in entries {
-            self.signal(entry, libc::SIGKILL);
+            self.signal(entry, KILL);
         }
     }
 
@@ -411,7 +452,7 @@ pub(crate) struct RunningGroup {
 }
 
 impl RunningGroup {
-    pub(crate) fn pid(&self) -> libc::pid_t {
+    pub(crate) fn pid(&self) -> RawPid {
         self.leader.0
     }
 
@@ -435,12 +476,8 @@ impl RunningGroup {
         let leader = self.leader;
         let exits = async {
             // Without the signal, only asking ends the group.
-            let Ok(mut exits) = signal(SignalKind::child()) else { return std::future::pending().await };
-            while !exited(leader.0) {
-                if exits.recv().await.is_none() {
-                    return std::future::pending().await;
-                }
-            }
+            let Ok(mut exits) = Exits::new() else { return std::future::pending().await };
+            exits.of(leader.0).await;
         };
         tokio::select! {
             _ = asked => {}
@@ -509,7 +546,7 @@ impl GroupEndGuard {
         }
         let killing = Instant::now() + KILLED_WITHIN;
         let (emptied, others) = loop {
-            if !groups.signal(entry, libc::SIGKILL) {
+            if !groups.signal(entry, KILL) {
                 return;
             }
             // A process forking as the signal comes can leave a child the signal missed.
@@ -597,8 +634,8 @@ impl Stream {
 /// further once it holds more than is kept, and `full` is told.
 async fn written_until<T>(
     ending: impl Future<Output = T>,
-    (stdout, out): (&mut (impl AsyncRead + AsRawFd + Unpin), &mut Stream),
-    (stderr, err): (&mut (impl AsyncRead + AsRawFd + Unpin), &mut Stream),
+    (stdout, out): (&mut (impl AsyncRead + Pipe + Unpin), &mut Stream),
+    (stderr, err): (&mut (impl AsyncRead + Pipe + Unpin), &mut Stream),
     full: &Notify,
 ) -> (T, io::Result<()>) {
     let mut ending = pin!(ending);
@@ -624,7 +661,18 @@ async fn written_until<T>(
         Some(ended) => ended,
         None => ending.await,
     };
+    #[cfg(unix)]
     let read = read.and_then(|()| take_waiting(stdout, out)).and_then(|()| take_waiting(stderr, err));
+    // With the group killed, its pipes close, unless something outlived it.
+    #[cfg(windows)]
+    let read = match read {
+        Ok(()) => tokio::time::timeout(DRAINED_WITHIN, async {
+            tokio::try_join!(read_into(stdout, out), read_into(stderr, err)).map(drop)
+        })
+        .await
+        .unwrap_or(Ok(())),
+        failed => failed,
+    };
     (ended, read)
 }
 
@@ -642,7 +690,8 @@ async fn read_into(pipe: &mut (impl AsyncRead + Unpin), into: &mut Stream) -> io
 }
 
 /// Without waiting for more: the runtime's own reading may not yet have heard that the pipe holds more.
-fn take_waiting(pipe: &impl AsRawFd, into: &mut Stream) -> io::Result<()> {
+#[cfg(unix)]
+fn take_waiting(pipe: &impl Pipe, into: &mut Stream) -> io::Result<()> {
     let mut chunk = vec![0_u8; CHUNK];
     let mut taken = 0;
     while taken < PIPE_HOLDS && !into.cut {
@@ -673,7 +722,7 @@ fn last_signal() -> libc::c_int {
 }
 
 /// macOS numbers its signals from 1 to 31.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn last_signal() -> libc::c_int {
     libc::SIGUSR2
 }
@@ -681,6 +730,7 @@ fn last_signal() -> libc::c_int {
 /// A daemon started by `nohup`, in the background, or by a service manager may have signals ignored or blocked, which
 /// `exec` passes on and a shell keeps ignored, so a terminal's hangup would never reach its jobs. `SIGKILL`, `SIGSTOP`,
 /// and on Linux the C library's own signals cannot be changed and are left. Calls only what is safe in a forked child.
+#[cfg(unix)]
 fn default_signals(last: libc::c_int) {
     // SAFETY: sigaction is given an action wholly set and no place for the old one, and sigprocmask an empty set
     // and no place for the old one; both are safe to call in a forked child.
@@ -697,7 +747,53 @@ fn default_signals(last: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
+fn grouped(command: &mut Command) -> &mut Command {
+    command.process_group(0)
+}
+
+/// Windows puts the program in its group once it has started.
+#[cfg(windows)]
+fn grouped(command: &mut Command) -> &mut Command {
+    command
+}
+
+/// Hears a child exit, leaving it unreaped. Made before the child starts, so that no exit goes unheard.
+#[cfg(unix)]
+pub(crate) struct Exits(tokio::signal::unix::Signal);
+/// Windows tells of no exit, so it is looked for.
+#[cfg(windows)]
+pub(crate) struct Exits;
+
+impl Exits {
+    #[cfg(unix)]
+    pub(crate) fn new() -> io::Result<Self> {
+        signal(SignalKind::child()).map(Self)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    /// Never returns once exits can no longer be heard.
+    pub(crate) async fn of(&mut self, pid: RawPid) {
+        while !exited(pid) {
+            #[cfg(unix)]
+            if self.0.recv().await.is_none() {
+                return std::future::pending().await;
+            }
+            #[cfg(windows)]
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use job::exited;
+
 /// `pid` must be the daemon's child. Leaves it to be reaped.
+#[cfg(unix)]
 pub(crate) fn exited(pid: libc::pid_t) -> bool {
     loop {
         // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
@@ -715,6 +811,7 @@ pub(crate) fn exited(pid: libc::pid_t) -> bool {
 }
 
 /// macOS reports a stopped process even when only exits are asked for.
+#[cfg(unix)]
 fn reports_an_exit(info: &libc::siginfo_t) -> bool {
     matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
@@ -722,17 +819,23 @@ fn reports_an_exit(info: &libc::siginfo_t) -> bool {
 /// Only of an id greater than 1, so that no signal sent through it reaches the first process, the daemon's own group,
 /// or every process, as `kill` takes 1, 0, and -1 and their negations to mean.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Pid(libc::pid_t);
+pub(crate) struct Pid(RawPid);
 
 impl Pid {
-    fn read(id: libc::pid_t) -> Option<Self> {
+    fn read(id: RawPid) -> Option<Self> {
         (id > 1).then_some(Self(id))
     }
 
     fn of(child: &Child) -> Option<Self> {
-        Self::read(libc::pid_t::try_from(child.id()?).ok()?)
+        Self::read(RawPid::try_from(child.id()?).ok()?)
     }
 
+    #[cfg(windows)]
+    fn signal_group(self, _: libc::c_int) {
+        job::end(self.0);
+    }
+
+    #[cfg(unix)]
     fn signal_group(self, signal: libc::c_int) {
         // SAFETY: kill takes integers and touches no memory. The id is greater than 1, so its negation names one
         // group, never the caller's own or every process.
@@ -746,6 +849,11 @@ fn others_in(leader: Pid, ends: Ends) -> Option<bool> {
     if tests::UNTOLD.lock().unwrap().contains(&leader) {
         return None;
     }
+    #[cfg(windows)]
+    let _ = ends;
+    #[cfg(windows)]
+    return job::others(leader.0);
+    #[cfg(unix)]
     members(leader, ends)?.others()
 }
 
