@@ -1,11 +1,13 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
+mod configuration;
 mod exchange;
 mod files;
 mod kind;
 mod link;
 mod noise;
+mod personal_skills;
 mod presence;
 mod reachable;
 mod release;
@@ -52,6 +54,7 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
+    configuration: Arc<configuration::Configuration>,
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     // Keep the launch link before an upgrade moves it away from the running binary.
@@ -77,6 +80,7 @@ pub(crate) struct Machines {
     exchanges: Exchanges,
     dialed: link::Failures,
     answered: link::Failures,
+    pairing_checks: tailnet::PairingChecks,
 }
 
 pub(crate) enum MachinesReply {
@@ -130,6 +134,7 @@ struct Code {
 impl Machines {
     pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
         let machines = Self {
+            configuration: Arc::new(configuration::Configuration::new(store.home())),
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
@@ -149,6 +154,7 @@ impl Machines {
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
+            pairing_checks: tailnet::PairingChecks::default(),
         };
         if let Err(error) = machines.rewrite(|roster| {
             roster.repair_stamps();
@@ -183,6 +189,18 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::PersonalSkills { machine: None } => {
+                personal_skills::preview().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
+            }
+            MachinesRequest::PersonalSkills { machine: Some(name) } => {
+                self.remote_configuration(&name, &exchange::Request::PersonalSkills).await
+            }
+            MachinesRequest::Configure { machine: None, action } => {
+                self.configure(action).await.map(|status| MachinesAnswer::Configuration { status })
+            }
+            MachinesRequest::Configure { machine: Some(name), action } => {
+                self.remote_configuration(&name, &exchange::Request::Configure { action }).await
+            }
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
@@ -354,7 +372,7 @@ impl Machines {
         let (key, told_at) = self.change(|roster| {
             let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
             let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.dialed_at() });
-            roster.remove(key);
+            roster.remove(key)?;
             Ok((key, told_at))
         })?;
         self.tell_removed(key, told_at);
@@ -394,6 +412,7 @@ impl Machines {
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
+            roster.mark_removals()?;
             self.say_own(&mut roster)?;
             let changed = roster != before;
             if changed {
@@ -410,6 +429,9 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            if let Err(e) = self.configuration.forget_peer(key) {
+                eprintln!("lithiumd: could not forget library choices: {e}");
+            }
             self.cut_links(key);
             self.end_links(key);
         }

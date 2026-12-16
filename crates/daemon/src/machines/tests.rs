@@ -1,3 +1,4 @@
+mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
@@ -30,7 +31,10 @@ impl Daemon {
     }
 
     async fn listen(&mut self) -> SocketAddr {
-        let (serve, _) = mpsc::unbounded_channel();
+        self.listen_for_links(mpsc::unbounded_channel().0).await
+    }
+
+    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<DuplexStream>) -> SocketAddr {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
@@ -201,4 +205,105 @@ async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers
     assert_eq!(kept, serde_json::json!({"panes":{"kept":1},"update_channel":"dev"}));
     let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(caller.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_link_does_not_record_a_visit() {
+    let (mut target, caller) = (Daemon::new(), Daemon::new());
+    let (serve, mut links) = mpsc::unbounded_channel();
+    let address = target.listen_for_links(serve).await;
+    let code = target.allow("Laptop").await;
+    assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
+    let (mut stream, mut transport) =
+        link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
+            .await
+            .map_err(|_| "handshake failed")
+            .unwrap();
+
+    // The original link permits the server to greet the caller before the caller proves it received the reply.
+    let mut server = links.recv().await.unwrap();
+    server.write_all(b"hello").await.unwrap();
+    assert_eq!(noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.unwrap(), b"hello");
+    let member = &target.list().await[0];
+    assert!(!member.connected && member.last_connected.is_none());
+}
+
+#[tokio::test]
+async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_files() {
+    use lithium_protocol::configuration::Configure;
+    use std::fs;
+    let daemon = Daemon::new();
+    let home = &daemon.directory.0;
+    fs::write(home.join("CLAUDE.md"), "my guidance").unwrap();
+    fs::create_dir_all(home.join("skills/review")).unwrap();
+    fs::write(home.join("skills/review/SKILL.md"), "my skill").unwrap();
+    fs::write(home.join("userdata/AGENTS.md"), "private").unwrap();
+    let action = Configure::CreateAt(home.display().to_string());
+    let MachinesAnswer::Configuration { status } =
+        daemon.ask(MachinesRequest::Configure { machine: None, action }).await
+    else {
+        panic!("Cannot set up in an existing Lithium home");
+    };
+    let folder = status.source.unwrap();
+    assert_eq!(folder.instructions.as_deref(), Some("CLAUDE.md"));
+    assert_eq!(folder.skills, ["review"]);
+    assert_eq!(folder.documents, ["CLAUDE.md"]);
+    assert_eq!(fs::read_to_string(home.join("CLAUDE.md")).unwrap(), "my guidance");
+    assert_eq!(fs::read_to_string(home.join("skills/review/SKILL.md")).unwrap(), "my skill");
+    assert_eq!(fs::read_to_string(home.join("userdata/AGENTS.md")).unwrap(), "private");
+}
+
+#[tokio::test]
+async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
+    use lithium_protocol::configuration::Configure;
+    let daemon = Daemon::new();
+    let alias = daemon.directory.beside("documents");
+    std::os::unix::fs::symlink(&daemon.directory.0, &alias).unwrap();
+    let action = Configure::Use(alias.display().to_string());
+    assert!(matches!(
+        daemon.ask(MachinesRequest::Configure { machine: None, action }).await,
+        MachinesAnswer::Refused { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_redirected_library_cannot_expose_private_instructions() {
+    use lithium_protocol::configuration::Configure;
+    use std::fs;
+    let daemon = Daemon::new();
+    let parent = daemon.directory.beside("documents");
+    let library = parent.join("library");
+    let set = async |action| match daemon.ask(MachinesRequest::Configure { machine: None, action }).await {
+        MachinesAnswer::Configuration { status } => status.source.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    set(Configure::CreateAt(library.display().to_string())).await;
+    let private = daemon.directory.0.join("library");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("AGENTS.md"), "private").unwrap();
+    fs::rename(&parent, daemon.directory.beside("moved")).unwrap();
+    std::os::unix::fs::symlink(&daemon.directory.0, &parent).unwrap();
+    let status = set(Configure::Status).await;
+    assert!(status.unavailable && status.documents.is_empty());
+}
+
+#[tokio::test]
+async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
+    use lithium_protocol::configuration::Configure;
+    let daemon = Daemon::new();
+    let folder = daemon.directory.beside("instructions");
+    let moved = daemon.directory.beside("moved");
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["AGENTS.md", "personal.md"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let configure = async |action| match daemon.ask(MachinesRequest::Configure { machine: None, action }).await {
+        MachinesAnswer::Configuration { status } => status.source.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    configure(Configure::Use(folder.display().to_string())).await;
+    configure(Configure::Instructions(Some("personal.md".into()))).await;
+    std::fs::rename(folder, &moved).unwrap();
+    let now = configure(Configure::Use(moved.display().to_string())).await;
+    assert_eq!(now.instructions.as_deref(), Some("personal.md"));
 }

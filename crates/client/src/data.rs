@@ -2,6 +2,13 @@
 //! app may name is decided in one place; the daemons' requests, messages, events, framing, and version are not among
 //! it, nor what only finds the daemon on this machine.
 
+pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
+pub use lithium_protocol::configuration::{
+    AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, Harness, Import, ImportChange,
+    ImportChoice, ImportLibrary, ImportPlan, InstructionChange, InstructionPlan, LibraryItem, LibraryItemState,
+    NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice, Resolve,
+    SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
+};
 pub use lithium_protocol::machines::{
     Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
     UnusedCode,
@@ -10,19 +17,21 @@ pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class,
 pub use lithium_protocol::request::CarriedProject;
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
-    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
+    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cost, Cut,
     DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
     GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField, Input, IssueLink,
     IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk,
-    LinearStatus, MarkedSpan, MergeMethod, Model, ModelList, ModelOption, Models, NewSchedule, NotLoadedReason,
-    OptionValue, Options, OrganizeAction, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct,
-    PullRequestActOutcome, PullRequestAddress, PullRequestBadge, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestStanding, PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree,
-    Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId,
-    Since, Skill, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
-    ThreadId, ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload,
-    Verdict, Writer, checks_standing, folded,
+    LinearStatus, MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
+    NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction,
+    ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
+    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
+    Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
+    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Task, TaskStatus, TeamIssues,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
+    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, Writer,
+    checks_standing, folded,
 };
+pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the
 /// list above, since a schedule's [`RunStatus`] has the same name.

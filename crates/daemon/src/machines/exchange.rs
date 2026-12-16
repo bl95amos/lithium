@@ -2,11 +2,13 @@
 //! Each is one attempt, at the member's addresses in order until one answers; one that fails is left to the next time.
 //! Which roster each member was given is known in memory alone, so a daemon started again exchanges with every member.
 
+use super::configuration::peers::Packet;
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
-use super::{Machines, NOT_A_MEMBER, lock};
+use super::{Machines, NOT_A_MEMBER, lock, personal_skills};
 use crate::linear;
+use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
@@ -20,10 +22,19 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// One JSON object to a transport message.
+const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// One JSON object per request. Large messages span multiple authenticated frames.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    PersonalSkills,
+    Configure {
+        action: Configure,
+    },
+    Library {
+        packet: Box<Packet>,
+    },
     Startup {
         enabled: Option<bool>,
     },
@@ -43,6 +54,15 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    PersonalSkills {
+        result: Result<PersonalSkills, String>,
+    },
+    Configuration {
+        result: Result<Box<Configuration>, String>,
+    },
+    Library {
+        packet: Box<Packet>,
+    },
     Startup {
         result: Result<bool, String>,
         uses_linger: bool,
@@ -118,10 +138,13 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             let mut running = JoinSet::new();
+            let watching = machines.clone().watch_library();
+            tokio::pin!(watching);
             loop {
                 tokio::select! {
+                    _=&mut watching => return,
                     due = asked.recv() => match due {
-                        Some(due) => drop(running.spawn(machines.clone().exchange(due))),
+                        Some(due) => drop(running.spawn(machines.clone().exchange(due.key,due.addresses))),
                         None => return,
                     },
                     Some(_) = running.join_next() => {}
@@ -132,11 +155,11 @@ impl Machines {
 
     /// Every member where `all`, or else each that has yet to be given the present roster.
     pub(crate) fn exchange_with_all(&self, all: bool) {
-        self.ask_exchanges(|_| true, all);
+        self.ask_exchanges(|_| all);
     }
 
     pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
-        self.ask_exchanges(|member| member == key, force);
+        self.ask_exchanges(|member| force && member == key);
     }
 
     pub(crate) fn linear_changed(&self) {
@@ -170,12 +193,12 @@ impl Machines {
         }
     }
 
-    fn ask_exchanges(&self, which: impl Fn(&PublicKey) -> bool, all: bool) {
+    fn ask_exchanges(&self, force: impl Fn(&PublicKey) -> bool) {
         let Ok(roster) = self.roster() else { return };
         let present = self.exchanges.present();
         let given = lock(&self.exchanges.given).clone();
         for (entry, local) in roster.members() {
-            let due = which(&entry.key) && (all || given.get(&entry.key) != Some(&present));
+            let due = force(&entry.key) || given.get(&entry.key) != Some(&present);
             let addresses = entry.dialed_at();
             if due && !local.off && !addresses.is_empty() {
                 let _ = self.exchanges.asks.send(Due { key: entry.key, addresses });
@@ -183,18 +206,26 @@ impl Machines {
         }
     }
 
-    async fn exchange(self: Arc<Self>, Due { key, addresses }: Due) {
+    pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
                 let given = self.give_roster(&key, &mut connection).await;
-                if given.is_ok() {
+                if let Ok(library) = given {
                     self.identify_link(key, &connection.stream);
+                    if !library && !self.configuration.participating() {
+                        self.configuration.peer_status.disabled(key);
+                    } else if self.share_library(key, &mut connection).await.is_err() {
+                        self.configuration.peer_status.offline(key);
+                    }
                 }
                 connection.close().await;
-                given
+                given.map(|_| ())
             }
             Err(unasked) => Err(unasked),
         };
+        if given.is_err() {
+            self.configuration.peer_status.offline(key);
+        }
         if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
         }
@@ -224,7 +255,7 @@ impl Machines {
         let mut connection = self.connect(key, addresses).await?;
         let given = match self.exchanges.has_present(key) {
             true => Ok(()),
-            false => self.give_roster(key, &mut connection).await,
+            false => self.give_roster(key, &mut connection).await.map(|_| ()),
         };
         let answered = match given {
             Ok(()) => connection.ask(request).await,
@@ -247,10 +278,11 @@ impl Machines {
         Err(ExchangeFailure::Unanswered)
     }
 
-    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), ExchangeFailure> {
+    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
         if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await? {
+            let remote = members.library;
             self.take(*key, members).map_err(failed)?;
             // Removed machines can still exchange removal notices. Only send credentials once
             // both sides have exchanged membership, including any removal of this machine.
@@ -259,23 +291,40 @@ impl Machines {
             {
                 self.linear_for(key, Some(other)).map_err(failed)?;
             }
+            return Ok(remote);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    async fn share_library(
+        self: &Arc<Self>,
+        key: PublicKey,
+        connection: &mut Connection,
+    ) -> Result<(), ExchangeFailure> {
+        let mut incoming = None;
+        loop {
+            let packet = self.library_packet(key, incoming).await.map_err(|_| ExchangeFailure::Unanswered)?;
+            let request = Request::Library { packet: Box::new(packet) };
+            let Answer::Library { packet: reply } = connection.ask(&request).await? else {
+                return Err(ExchangeFailure::Unanswered);
+            };
+            let Request::Library { packet } = request else { unreachable!() };
+            if packet.complete(&reply) {
+                self.library_packet(key, Some(*reply)).await.map_err(|_| ExchangeFailure::Unanswered)?;
+                return Ok(());
+            }
+            incoming = Some(*reply);
+        }
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
-    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<(), String> {
+    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Roster, String> {
         let own = self.key()?.public();
-        let taken = self.rewrite(|roster| {
-            if roster.is_member(&key) {
-                roster.merge(members.clone(), &own)?;
-            }
-            Ok(())
-        })?;
+        let taken = self.rewrite(|roster| roster.merge(members.clone(), &own, key))?;
         if taken.roster.holds_exactly(&members) {
             self.exchanges.give(key, taken.present);
         }
-        Ok(())
+        Ok(taken.roster)
     }
 
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
@@ -290,14 +339,23 @@ impl Machines {
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
+        let mut within = ANSWERED_WITHIN;
         loop {
-            let request =
-                match tokio::time::timeout(ANSWERED_WITHIN, receive::<Request>(&mut stream, &mut transport)).await {
-                    Ok(Ok(Some(request))) => Some(request),
-                    Ok(Ok(None)) => None,
-                    Ok(Err(_)) | Err(_) => return,
-                };
-            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. } | Request::SetKind { .. })) {
+            let request = match tokio::time::timeout(within, receive::<Request>(&mut stream, &mut transport)).await {
+                Ok(Ok(Some(request))) => Some(request),
+                Ok(Ok(None)) => None,
+                Ok(Err(_)) | Err(_) => return,
+            };
+            if matches!(
+                request,
+                Some(
+                    Request::Release { .. }
+                        | Request::Startup { .. }
+                        | Request::SetKind { .. }
+                        | Request::Configure { .. }
+                        | Request::PersonalSkills
+                )
+            ) {
                 let allowed = self.roster().is_ok_and(|roster| {
                     roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
                 });
@@ -306,6 +364,16 @@ impl Machines {
                 }
             }
             let answered = match request {
+                Some(Request::PersonalSkills) => {
+                    Ok(Answer::PersonalSkills { result: personal_skills::preview().await })
+                }
+                Some(Request::Configure { action }) => {
+                    Ok(Answer::Configuration { result: self.configure(action).await })
+                }
+                Some(Request::Library { packet }) => self
+                    .library_packet(caller, Some(*packet))
+                    .await
+                    .map(|packet| Answer::Library { packet: Box::new(packet) }),
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
@@ -330,7 +398,8 @@ impl Machines {
                     return;
                 }
             };
-            if send(&mut stream, &mut transport, &answer).await.is_err() {
+            within = if matches!(answer, Answer::Library { .. }) { LIBRARY_WITHIN } else { ANSWERED_WITHIN };
+            if !matches!(tokio::time::timeout(within, send(&mut stream, &mut transport, &answer)).await, Ok(Ok(()))) {
                 return;
             }
         }
@@ -338,17 +407,12 @@ impl Machines {
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
-        let own = self.key()?.public();
-        let taken = self.rewrite(|roster| {
-            if roster.is_member(&caller) {
-                roster.merge(members, &own)?;
-            }
-            Ok(())
-        })?;
-        if taken.roster.is_member(&caller) {
-            self.exchanges.give(caller, taken.present);
+        let roster = self.take(caller, members)?;
+        let mut answer = roster.told_to(&caller);
+        if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
+            answer.library = self.configuration.participating();
         }
-        Ok(taken.roster.told_to(&caller))
+        Ok(answer)
     }
 }
 
@@ -365,6 +429,7 @@ impl Connection {
         };
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
+            Request::Library { .. } | Request::Configure { .. } | Request::PersonalSkills => LIBRARY_WITHIN,
             Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
             Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
             _ => ANSWERED_WITHIN,
@@ -392,7 +457,18 @@ async fn send(
     transport: &mut snow::TransportState,
     message: &impl Serialize,
 ) -> io::Result<()> {
-    noise::write_transport(stream, transport, &encode(message)).await
+    let bytes = encode(message);
+    // JSON contains no raw zero. Prefix only nonfinal chunks so short messages keep their wire format.
+    let mut rest = bytes.as_slice();
+    while rest.len() > 65519 {
+        let (chunk, tail) = rest.split_at(60000);
+        let mut frame = Vec::with_capacity(chunk.len() + 1);
+        frame.push(0);
+        frame.extend_from_slice(chunk);
+        noise::write_transport(stream, transport, &frame).await?;
+        rest = tail;
+    }
+    noise::write_transport(stream, transport, rest).await
 }
 
 /// `None` where it is not a `T`, as a request of a later Lithium.
@@ -400,7 +476,19 @@ async fn receive<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,
 ) -> io::Result<Option<T>> {
-    let plain = noise::open(transport, &read_frame(stream, usize::from(u16::MAX)).await?)?;
+    let mut plain = Vec::new();
+    loop {
+        let next = noise::open(transport, &read_frame(stream, usize::from(u16::MAX)).await?)?;
+        if plain.len() + next.len() > 32 * 1024 * 1024 {
+            return Err(io::Error::other("Group message too large."));
+        }
+        if let Some(part) = next.strip_prefix(&[0]) {
+            plain.extend_from_slice(part);
+        } else {
+            plain.extend(next);
+            break;
+        }
+    }
     let text = std::str::from_utf8(&plain).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8 text"))?;
     Ok(decode(text).ok())
 }

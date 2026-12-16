@@ -7,6 +7,7 @@
 //! does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
+use crate::amounts::{dollars, tokens};
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
@@ -16,7 +17,7 @@ use crate::list::{ThreadStanding, standing_word};
 use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
 use crate::viewer::FileId;
-use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
+use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, ModelUsage, Thread, ThreadState, Todo};
 use lithium_client::machine::ThreadAt;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -27,6 +28,7 @@ use std::rc::Rc;
 pub struct DetailsContent<'a> {
     /// None for a thread yet to start.
     pub thread: Option<&'a Thread>,
+    pub current: bool,
     /// Each in the message box's words.
     pub runs_on: Option<(String, String)>,
     pub agents: Lineage,
@@ -44,7 +46,7 @@ pub struct DetailsContent<'a> {
 }
 
 pub struct PaneEntry {
-    pub name: &'static str,
+    pub name: String,
     pub command: Command,
     /// `None` where no key is bound to it.
     pub key: Option<String>,
@@ -92,6 +94,11 @@ const MODEL_ROWS: usize = 2;
 const PULL_REQUESTS_MOST: usize = 3;
 
 const COMMANDS_MOST: usize = 4;
+
+const MODELS_MOST: usize = 4;
+
+/// The list of prices that comes with the daemon has none for the model.
+const UNPRICED: &str = "no price";
 
 /// The mark and the gap after it.
 const MARK_COLUMNS: usize = 2;
@@ -214,6 +221,10 @@ impl Details {
 
 fn stands(agent: &Agent) -> ThreadStanding {
     match agent.state {
+        "unknown" => ThreadStanding::Unconfirmed,
+        "waiting" => ThreadStanding::In(ThreadState::Waiting),
+        "terminal blocked" => ThreadStanding::TerminalBlocked,
+        "background" | "terminal running" => ThreadStanding::Running,
         "asking" => ThreadStanding::In(ThreadState::Asking),
         "running" | "starting" => ThreadStanding::In(ThreadState::Working),
         "failed" => ThreadStanding::In(ThreadState::Failed),
@@ -293,17 +304,20 @@ impl Pen<'_> {
         let before = [
             Some(self.title(thread)),
             self.panes(&said.panes),
+            thread.filter(|_| said.current).and_then(|thread| self.commands(thread)),
+            thread.filter(|_| said.current).and_then(|thread| self.terminals(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
             thread.map(|thread| self.context(thread.context)),
             match thread {
                 Some(thread) => self.limits(&thread.limits, said.now),
                 None => self.accounts_limits(&said.accounts, said.now),
             },
+            thread.and_then(|thread| self.usage(thread)),
             thread.and_then(|thread| self.pull_requests(thread)),
             thread.zip(said.skills).and_then(|(thread, skills)| self.skills(&thread.folder, skills)),
         ];
         let agents = self.agents(&said.agents, said.previous_open, said.turn);
-        let after = thread.map(|thread| [self.todos(thread), self.commands(thread)]).into_iter().flatten().flatten();
+        let after = thread.and_then(|thread| self.todos(thread));
         before.into_iter().flatten().chain(agents).chain(after).collect()
     }
 
@@ -339,7 +353,7 @@ impl Pen<'_> {
     fn panes(&self, panes: &[PaneEntry]) -> Option<Section> {
         let theme = self.theme;
         let entry = |pane: &PaneEntry| {
-            let name = pane.name.fg(if pane.open { theme.accent } else { theme.foreground });
+            let name = pane.name.clone().fg(if pane.open { theme.accent } else { theme.foreground });
             vec![self.spread(name, pane.key.clone().map(|key| key.fg(theme.muted)))]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
@@ -383,6 +397,34 @@ impl Pen<'_> {
             }
         };
         Some(Section::whole(head, true))
+    }
+
+    /// Each model has a row of its own only where there are more than one.
+    fn usage(&self, thread: &Thread) -> Option<Section> {
+        let muted = self.theme.muted;
+        let usage = &thread.usage;
+        let cost = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
+        let total: u64 = usage.iter().map(|used| used.tokens.total()).sum();
+        let priced = match cost {
+            None => UNPRICED,
+            Some(_) if usage.iter().any(|used| used.cost.is_none()) => "part has no price",
+            Some(_) => "API estimate",
+        };
+        let mut head = vec![
+            self.heading("Usage", cost.map(|cost| dollars(cost).fg(muted))),
+            self.muted(&format!("{} tokens · {priced}", tokens(total))),
+        ];
+        // Antigravity does not say what the subagents it runs by itself use.
+        if thread.agent == "antigravity" && thread.tasks.iter().any(|task| task.is_native()) {
+            head.push(self.muted("subagents not included"));
+        }
+        let entry = |used: &ModelUsage| {
+            let cost = used.cost.map_or(UNPRICED.to_owned(), dollars);
+            let right = format!("{} · {cost}", tokens(used.tokens.total()));
+            vec![self.spread(one_line(self.app, &used.model).fg(muted), Some(right.fg(muted)))]
+        };
+        let entries = if usage.len() > 1 { usage.iter().map(entry).collect() } else { Vec::new() };
+        (!usage.is_empty()).then(|| Section::listed(head, entries, MODELS_MOST))
     }
 
     fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
@@ -465,7 +507,12 @@ impl Pen<'_> {
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
             // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = related.then_some(agent.state);
+            let word = (related
+                || matches!(
+                    agent.state,
+                    "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
+                ))
+            .then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
             let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
@@ -523,12 +570,36 @@ impl Pen<'_> {
         Some(Section { indent: MARK_COLUMNS, ..listed })
     }
 
+    fn terminals(&self, thread: &Thread) -> Option<Section> {
+        let entries: Vec<_> = thread
+            .terminal_hints()
+            .map(|hint| {
+                let color = if hint.blocked() { self.theme.warning } else { self.theme.foreground };
+                let title = format!("{} · {}", hint.number.0, crate::terminal::status(hint));
+                let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(color)]];
+                if let Some(text) = crate::terminal::detail(self.app, thread, hint) {
+                    lines.push(self.muted(&text));
+                }
+                lines
+            })
+            .collect();
+        let head = vec![self.heading("Terminals", None)];
+        (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
+    }
+
     fn commands(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
         let entry = |command: &BackgroundCommand| {
-            vec![vec![cut_end(self.app, &one_line(self.app, &command.text), self.inside).fg(theme.foreground)]]
+            let label = if command.awaited { "waiting on " } else { "background " };
+            let room = self.inside.saturating_sub(label.len());
+            vec![vec![
+                label.fg(theme.muted),
+                cut_end(self.app, &one_line(self.app, &command.text), room).fg(theme.foreground),
+            ]]
         };
-        let entries: Vec<Vec<Line>> = thread.commands.iter().map(entry).collect();
+        let mut commands = thread.commands.iter().collect::<Vec<_>>();
+        commands.sort_by_key(|command| !command.awaited);
+        let entries: Vec<Vec<Line>> = commands.into_iter().map(entry).collect();
         let running = format!("{} running", entries.len()).fg(theme.muted);
         let head = vec![self.heading("Commands", Some(running))];
         (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))

@@ -3,6 +3,7 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::subagents::Subagents;
 use crate::thread::TurnRecord;
+use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Goal, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
@@ -336,6 +337,19 @@ impl Drop for Background {
     }
 }
 
+/// What the thread's agent used, which its provider may say after the turn, as of a subagent that outlives it.
+pub struct Meter {
+    record: TurnRecord,
+    provider: &'static str,
+}
+
+impl Meter {
+    /// Added to what was counted before, so nothing may be counted twice.
+    pub fn count(&self, counts: Vec<Count>) {
+        self.record.used(self.provider, counts);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromUser {
     Interrupt,
@@ -400,11 +414,11 @@ impl Turn {
         account: Account,
         opening: &TurnOpener,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
-        let (chose, attached) = match opening {
-            TurnOpener::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
-            TurnOpener::Woke(_) => (None, Vec::new()),
+        let attached = match opening {
+            TurnOpener::Message(message) => attached(&store, &message.attachments),
+            TurnOpener::Woke(_) => Vec::new(),
         };
-        let (opening, from_user, interrupted) = record.begin(opening)?;
+        let (opening, from_user, interrupted, chose) = record.begin(opening)?;
         let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
         Some((turn, interrupted))
     }
@@ -486,6 +500,10 @@ impl Turn {
         attached(&self.store, attachments)
     }
 
+    pub(crate) fn has_selection(&self) -> bool {
+        self.chose.is_some()
+    }
+
     pub fn selection(&self) -> Selection {
         self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
     }
@@ -508,6 +526,11 @@ impl Turn {
     /// Usable during this turn and after it.
     pub fn background(&self) -> Background {
         Background { record: self.record.clone() }
+    }
+
+    /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.
+    pub fn meter(&self, provider: &'static str) -> Meter {
+        Meter { record: self.record.clone(), provider }
     }
 
     pub fn thread(&self) -> ThreadId {

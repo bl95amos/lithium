@@ -122,11 +122,13 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
         ListChange::Project(project) => WorkspaceUpdate::ProjectListed { project },
         ListChange::ProjectGone(project) => WorkspaceUpdate::ProjectUnlisted { project },
         ListChange::Remembered(agent, remembered) => WorkspaceUpdate::Remembered { agent, remembered },
+        ListChange::Models(agent, models) => WorkspaceUpdate::Models { agent, models },
         ListChange::Accounts => WorkspaceUpdate::Accounts {
             agents: daemon.agents().offered(),
             choosing: daemon.agents().choosing(),
             accounts: daemon.accounts().listed(daemon.agents()),
         },
+        ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
         ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,

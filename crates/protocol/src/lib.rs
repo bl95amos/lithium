@@ -20,10 +20,12 @@
 //! never by what it held.
 
 mod account;
+pub mod activity;
 mod allows;
 mod attachment;
 mod browse;
 mod choice;
+pub mod configuration;
 mod diff;
 mod frame;
 mod git;
@@ -45,6 +47,7 @@ mod send_id;
 mod stream;
 mod terminal;
 pub mod tools;
+mod usage;
 
 pub use account::{Account, AccountChange};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
@@ -77,7 +80,11 @@ pub use schedule::{
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
 pub use stream::{At, End, Ended, Point, Source, Sourced, StreamLine, StreamNumbers, Streamed, Streamer, Subscription};
-pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
+pub use terminal::{
+    Bytes, Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalEvent, TerminalHint,
+    TerminalId, TerminalNumber, TerminalSize,
+};
+pub use usage::{Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -86,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 109;
+pub const PROTOCOL_VERSION: u32 = 113;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +232,7 @@ requests! {
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
+        RefreshProviders => Vec<String>,
         Schedule => (),
     }
     replied {
@@ -237,6 +245,7 @@ requests! {
         Head => GitStanding,
         Branches => BranchList,
         Search => Found,
+        Usage => UsageReport,
         Diff => Diff,
         PullRequestDiff => DiffPage,
         Content => Bytes,
@@ -408,6 +417,12 @@ pub struct Workspace {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkspaceUpdate {
+    ConfigurationChanged,
+    /// Replaces the list held by every connected interface after a manual refresh.
+    Models {
+        agent: String,
+        models: ModelList,
+    },
     LinearChanged,
     Favorites {
         favorites: Favorites,
@@ -669,6 +684,8 @@ pub struct ThreadSummary {
     /// How many of [`Thread::commands`] run.
     #[serde(default)]
     pub commands_running: u32,
+    #[serde(default, skip_serializing_if = "activity::ThreadActivity::is_empty")]
+    pub activity: Box<activity::ThreadActivity>,
     /// As [`Thread::remote_children`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChild>,
@@ -888,10 +905,12 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
-    /// Whether the thread's terminal of that number runs.
+    /// The terminal and its current reports. A result may outlive the shell.
     Terminal {
         number: TerminalNumber,
         running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<TerminalActivity>,
     },
     SettingsChanged {
         settings: Settings,
@@ -903,6 +922,10 @@ pub enum ThreadEvent {
     /// The daemon does not keep it.
     ContextChanged {
         context: ContextUsage,
+    },
+    /// In place of what was said before. The daemon keeps each count it is made of, and not this.
+    UsageChanged {
+        usage: Vec<ModelUsage>,
     },
     /// In place of the goal said before; `None` where the thread has none.
     GoalChanged {
@@ -1276,6 +1299,8 @@ pub struct Thread {
     /// The numbers of the terminals that run, in order. No daemon that stops leaves a terminal running, so a thread the
     /// daemon has just come back with has none.
     pub terminals: Vec<TerminalNumber>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_activity: Vec<(TerminalNumber, TerminalActivity)>,
     /// As the provider last said. Kept, so after a restart it holds what the agent last ran on until the provider says
     /// otherwise.
     pub settings: Settings,
@@ -1284,6 +1309,9 @@ pub struct Thread {
     /// As the provider last said during a turn. Not kept: unknown after a restart until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// The dearest model first. What was used stays used, whatever the conversation is taken back to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<ModelUsage>,
     /// As the agent last said it, and none from where its conversation last started afresh until it says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<Goal>,
@@ -2154,9 +2182,11 @@ impl Thread {
             head: None,
             worktree: false,
             terminals: Vec::new(),
+            terminal_activity: Vec::new(),
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
+            usage: Vec::new(),
             goal: None,
             starting: None,
             commands: Vec::new(),
@@ -2284,14 +2314,21 @@ impl Thread {
                 }
             }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
-            ThreadEvent::Terminal { number, running } => match (self.terminals.binary_search(number), running) {
-                (Err(at), true) => self.terminals.insert(at, *number),
-                (Ok(at), false) => drop(self.terminals.remove(at)),
-                _ => {}
-            },
+            ThreadEvent::Terminal { number, running, activity } => {
+                match (self.terminals.binary_search(number), running) {
+                    (Err(at), true) => self.terminals.insert(at, *number),
+                    (Ok(at), false) => drop(self.terminals.remove(at)),
+                    _ => {}
+                }
+                self.terminal_activity.retain(|(n, _)| n != number);
+                if let Some(activity) = activity {
+                    self.terminal_activity.push((*number, activity.clone()));
+                }
+            }
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
+            ThreadEvent::UsageChanged { usage } => self.usage.clone_from(usage),
             ThreadEvent::GoalChanged { goal } => self.goal.clone_from(goal),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
@@ -2643,6 +2680,7 @@ impl Thread {
             pull_request: self.pull_request_badge(),
             tasks_running: self.tasks_running(),
             commands_running: self.commands_running(),
+            activity: Box::new(self.activity()),
             remote_children: self
                 .remote_children()
                 .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })
@@ -2723,7 +2761,7 @@ mod tests {
 
     #[test]
     fn a_thread_has_each_terminal_from_when_it_starts_until_its_shell_exits() {
-        let told = |number, running| ThreadEvent::Terminal { number: TerminalNumber(number), running };
+        let told = |number, running| ThreadEvent::Terminal { number: TerminalNumber(number), running, activity: None };
 
         assert_eq!(thread(&[]).terminals, []);
         assert_eq!(thread(&[told(2, true), told(1, true)]).terminals, [TerminalNumber(1), TerminalNumber(2)]);

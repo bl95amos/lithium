@@ -207,7 +207,11 @@ pub struct Look {
     pub thread: ThreadId,
 }
 
-/// The provider is asked once; later asks are answered at once.
+/// Recheck programs, models and usage on this machine. The reply names any unavailable readings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshProviders {}
+
+/// Providers can reuse their list until a launch change or an explicit refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Models {
     pub agent: String,
@@ -256,6 +260,14 @@ pub struct Switch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Search {
     pub query: String,
+}
+
+/// What the daemon's threads used in each of some periods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// When each period begins, in milliseconds since the Unix epoch, the earliest first. Each lasts until the next,
+    /// and the last until now. The daemon counts by the hour, so an hour belongs to the period it begins in.
+    pub starts: Vec<u64>,
 }
 
 /// Against the commit the folder was at when the thread started, or its current one for a thread with no record of

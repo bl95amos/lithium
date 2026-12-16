@@ -8,7 +8,7 @@ use crate::waker::AppWaker;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
-use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Transport};
+use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Outage, Transport};
 use lithium_client::machine::{Linked, Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
@@ -155,6 +155,7 @@ pub(crate) fn earlier() -> Thread {
         turn_ends: Default::default(),
         issues: Vec::new(),
         context: None,
+        usage: Vec::new(),
         goal: None,
         starting: None,
         setup_printed: Vec::new(),
@@ -201,6 +202,7 @@ pub(crate) fn earlier() -> Thread {
         head: None,
         worktree: false,
         terminals: Vec::new(),
+        terminal_activity: Default::default(),
         settings: Default::default(),
         limits: lithium_protocol::Limits::NotYetKnown,
         selection: None,
@@ -337,6 +339,7 @@ fn built(
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     FOLLOWINGS.with_borrow_mut(Vec::clear);
+    MACHINE_REQUESTS.with_borrow_mut(Vec::clear);
     LINES.with_borrow_mut(Vec::clear);
     UNANSWERED.with_borrow_mut(Vec::clear);
     let shown = match &start {
@@ -368,6 +371,7 @@ fn built(
         },
         Box::new(Sent(Box::new(sent))),
         inbox,
+        None,
     );
     if let Some((thread, stream)) = shown {
         ThreadStreams::last_built().opened_on(on, thread, stream);
@@ -612,7 +616,13 @@ impl Transport for Sent {
 
     fn reconnected(&mut self, _: Machine) {}
 
-    fn ask_machines(&mut self, _: u64, _: MachinesRequest) {}
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        MACHINE_REQUESTS.with_borrow_mut(|all| all.push((request, asked)));
+    }
+}
+
+pub(crate) fn machine_requests() -> Vec<(u64, MachinesRequest)> {
+    MACHINE_REQUESTS.with_borrow(Clone::clone)
 }
 
 /// The next item of the stream the request sent under `stream` opened, numbered one more than the last a test sent of
@@ -653,6 +663,7 @@ thread_local! {
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
+    static MACHINE_REQUESTS: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
     /// Of each stream a test sent items of, the number of the last. Kept as another app is built, as no two apps have a
     /// stream in common.
@@ -746,7 +757,7 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
 }
 
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, untried: false }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), outage: Outage::Retrying }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> ThreadSaid {
@@ -954,6 +965,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         pull_request: None,
         tasks_running: 0,
         commands_running: 0,
+        activity: Default::default(),
         remote_children: Vec::new(),
         active: None,
         allowed: listed_allows(state, unseen),

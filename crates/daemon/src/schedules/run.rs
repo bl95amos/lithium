@@ -130,6 +130,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         thread.send(SentMessage {
             text: task.prompt.clone(),
             send_id: sent,
+            // Like a follow-up from the user, it inherits the thread's choice when its turn starts.
             selection: None,
             steer: None,
             attachments: Vec::new(),

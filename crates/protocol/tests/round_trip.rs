@@ -2,18 +2,19 @@ use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, AccountChange, Action, Answer, At, Attachment, BackgroundCommand, Bytes, Change,
     ChangedFile, CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    ContextUsage, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
+    ContextUsage, Cost, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
     Discussion, Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage,
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
     IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
-    MarkedSpan, MergeMethod, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction,
-    Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck,
-    PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
-    Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection,
-    SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus,
-    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState,
-    ThreadSummary, ThreadUpdate, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage,
-    WatchWake, Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
+    MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
+    OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
+    PullRequestWatch, Question, Questions, Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request,
+    RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed,
+    Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
+    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, Tokens, TurnEnd,
+    UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace,
+    WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -256,9 +257,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
         terminals: vec![TerminalNumber(1), TerminalNumber(4)],
+        terminal_activity: Default::default(),
         settings: settings.clone(),
         limits: limits.clone(),
         context: Some(ContextUsage { used: 45_000, size: Some(200_000) }),
+        usage: usage(),
         goal: Some(Goal { objective: text.clone(), status: GoalStatus::UsageLimited }),
         starting: Some(text.clone()),
         commands: vec![
@@ -398,6 +401,17 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
     reply_round_trip(FileMatches { entries, truncated: true });
     round_trip(&ClientMessage::Search(request::Search { query: text.clone() }));
+    round_trip(&ClientMessage::Usage(request::Usage { starts: vec![1, u64::MAX] }));
+    let cost = Cost { input: 1, cache_read: 2, cache_write: 3, output: 4, unsplit: 5, saved: u64::MAX };
+    let used = [Some(cost), None].map(|cost| PeriodUsage {
+        period: 1,
+        provider: text.clone(),
+        model: text.clone(),
+        tokens: Tokens::NONE,
+        cost,
+    });
+    let threads = vec![PeriodThreads { period: 1, provider: text.clone(), threads: 2 }];
+    reply_round_trip(UsageReport { used: used.to_vec(), threads });
     let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
@@ -890,8 +904,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
-        ThreadEvent::Terminal { number: TerminalNumber(1), running: true },
-        ThreadEvent::Terminal { number: TerminalNumber(3), running: false },
+        ThreadEvent::Terminal { number: TerminalNumber(1), running: true, activity: None },
+        ThreadEvent::Terminal { number: TerminalNumber(3), running: false, activity: None },
         ThreadEvent::SettingsChanged { settings },
         ThreadEvent::SettingsChanged { settings: Settings::default() },
         ThreadEvent::LimitsChanged { limits },
@@ -899,6 +913,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
         ThreadEvent::ContextChanged { context: ContextUsage { used: 999, size: None } },
+        ThreadEvent::UsageChanged { usage: usage() },
         ThreadEvent::GoalChanged { goal: Some(Goal { objective: text.clone(), status: GoalStatus::Paused }) },
         ThreadEvent::GoalChanged { goal: None },
         ThreadEvent::Starting { starting: Some(text.clone()) },
@@ -1241,6 +1256,13 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
 }
 
 /// Each `next` matches every variant, so that a variant added to the protocol cannot be left out of the round trip.
+fn usage() -> Vec<ModelUsage> {
+    let tokens = Tokens { input: 1, cache_read: 2, cache_write: 3, output: 4, thinking: Some(2) };
+    let priced = ModelUsage { model: "model one".to_owned(), tokens, cost: Some(5) };
+    let tokens = Tokens { thinking: None, ..tokens };
+    vec![priced, ModelUsage { model: "model two".to_owned(), tokens, cost: None }]
+}
+
 fn every<T>(first: T, next: impl Fn(&T) -> Option<T>) -> Vec<T> {
     let mut all = vec![first];
     while let Some(after) = next(all.last().expect("never empty")) {

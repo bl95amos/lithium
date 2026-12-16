@@ -6,6 +6,7 @@ use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
 use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
+use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
     ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage, since_cleared,
@@ -40,7 +41,7 @@ struct LiveTurn {
     pending: Option<ItemId>,
 }
 
-pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>);
+pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>, Option<Selection>);
 
 impl TurnState {
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
@@ -70,20 +71,26 @@ impl TurnState {
 
     /// A turn the agent started opens in the conversation at once; a message's, once the agent takes the message up.
     fn begin(&mut self, log: &mut Log, opening: &TurnOpener) -> Option<Begun> {
-        let (item, pending) = match opening {
+        let (item, pending, chosen) = match opening {
             TurnOpener::Message(_) if log.closed() => return None,
-            TurnOpener::Message(message) => (message.id, Some(message.id)),
+            TurnOpener::Message(message) => {
+                // A launch or delegation can choose the first turn's settings. Older daemons also queued
+                // a temporary limit with later scheduled prompts, which must never select a mode for the thread.
+                let chosen =
+                    if message.unattended && !log.thread().turns.is_empty() { None } else { message.selection.clone() };
+                (message.id, Some(message.id), chosen)
+            }
             TurnOpener::Woke(text) => {
                 let item = log.next_id();
                 if !log.publish(ThreadEvent::Woke { item, text: text.clone(), at: None }) {
                     return None;
                 }
-                (item, None)
+                (item, None, None)
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending });
-        Some((item, from_user, interrupted))
+        Some((item, from_user, interrupted, chosen))
     }
 
     /// Whether the message the turn answers was taken up now.
@@ -503,6 +510,14 @@ impl TurnRecord {
         let mut state = self.0.peek();
         if state.log.thread().context != Some(context) {
             state.log.show(Shown::Context(context));
+        }
+    }
+
+    /// Those of no tokens say nothing, and are not kept.
+    pub(crate) fn used(&self, provider: &str, mut counts: Vec<Count>) {
+        counts.retain(|count| count.tokens.total() > 0);
+        if !counts.is_empty() {
+            self.0.peek().log.used(provider, counts);
         }
     }
 

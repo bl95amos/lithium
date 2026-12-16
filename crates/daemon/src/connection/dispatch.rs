@@ -295,6 +295,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let request::Organize { thread, change } = asked;
                 Replying::Now(reply.reply(done_at(daemon.organize(thread, change).map_err(Failure::refused))))
             }
+            ClientMessage::RefreshProviders(asked) => {
+                let daemon = daemon.clone();
+                Replying::run(asked.replier(request), async move {
+                    listed(daemon.accounts().refresh_providers(&daemon).await)
+                })
+            }
             ClientMessage::ChangeAccount(asked) => {
                 let reply = asked.replier(request);
                 let changed = daemon.accounts().change(daemon.agents(), daemon.remembered(), asked.change);
@@ -370,6 +376,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         None => Err(Failure::overtaken("a newer search was asked for")),
                     }
                 })
+            }
+            ClientMessage::Usage(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::read(reply, async move { daemon.usage(asked.starts).await.map_err(Failure::failed) })
             }
             ClientMessage::PullRequest(asked) => {
                 let reply = asked.replier(request);

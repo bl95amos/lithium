@@ -1,4 +1,6 @@
+mod configuration;
 mod updates;
+use configuration::{Action as ConfigAction, AgentSettings};
 
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
@@ -17,15 +19,19 @@ use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::data::{
+    Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
+};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
+use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use updates::{Manage, Updates};
 
@@ -35,6 +41,7 @@ pub enum Section {
     Updates,
     Keybindings,
     Providers,
+    Configuration,
     Threads,
     ScheduledTasks,
     Projects,
@@ -45,7 +52,7 @@ pub enum Section {
 
 const GROUPS: [(Option<&str>, &[Section]); 5] = [
     (None, &[Section::General, Section::Updates, Section::Keybindings]),
-    (Some("Agents"), &[Section::Providers, Section::Threads, Section::ScheduledTasks]),
+    (Some("Agents"), &[Section::Providers, Section::Configuration, Section::Threads, Section::ScheduledTasks]),
     (Some("Code"), &[Section::Projects, Section::SourceControl]),
     (Some("Connections"), &[Section::Environments]),
     (None, &[Section::Archive]),
@@ -71,6 +78,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
+            Section::Configuration => "Agent configuration",
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
@@ -85,6 +93,7 @@ impl Section {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
+            Section::Configuration => "Shared instructions and skills",
             Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
@@ -121,7 +130,10 @@ impl Section {
             ],
             Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
+            Section::Configuration => &["import", "instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
             Section::Providers => &[
+                "refresh providers",
+                "usage",
                 "enable",
                 "disable",
                 "accounts",
@@ -162,7 +174,12 @@ impl Section {
             Section::SourceControl => Some(SeparatePage::Linear),
             Section::Environments => Some(SeparatePage::Machines),
             Section::Archive => Some(SeparatePage::Archived),
-            Section::General | Section::Updates | Section::Providers | Section::Threads | Section::Projects => None,
+            Section::General
+            | Section::Configuration
+            | Section::Updates
+            | Section::Providers
+            | Section::Threads
+            | Section::Projects => None,
         }
     }
 
@@ -178,9 +195,11 @@ pub enum Act {
     Visibility(Visibility),
     LoadedSkills(bool),
     Manage(Manage),
+    Configure(ConfigAction),
     Readable(bool),
     EveryProject(bool),
     Provider(Machine, usize),
+    RefreshProviders(Machine),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -205,12 +224,14 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::Configure(_)
             | Act::Manage(_)
             | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
             Act::Provider(..) => "toggle",
+            Act::RefreshProviders(_) => "refresh",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
             Act::MakeHome { .. } => "choose",
@@ -243,6 +264,16 @@ pub struct SettingsValues {
     pub projects: Vec<ProjectHeld>,
     /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
     pub unreached: bool,
+}
+
+fn availability(member: &Member) -> Result<Availability, &'static str> {
+    if member.off {
+        Err("Switched off here")
+    } else if !member.can_be_dialed() {
+        Err("No address. Check “Can be reached by” there.")
+    } else {
+        Ok(member.availability())
+    }
 }
 
 pub struct ProviderHost {
@@ -300,7 +331,7 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
-/// A question that only ctrl+y answers: [`Act::Remove`], or [`Act::MakeHome`].
+/// A question that only ctrl+y answers.
 struct Asking {
     act: Act,
     armed: Rc<Cell<bool>>,
@@ -314,6 +345,7 @@ pub struct Settings {
     keys: Text,
     pub named: KeysLine,
     pub updates: Updates,
+    pub configuration: AgentSettings,
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
@@ -331,7 +363,8 @@ pub struct Settings {
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
-    toggles: Vec<(Ticket, Act)>,
+    provider_requests: Vec<(Ticket, Act)>,
+    refreshed: HashMap<Machine, Result<(), String>>,
     moves: Moves,
 }
 
@@ -353,6 +386,7 @@ impl Settings {
             keys,
             named,
             updates: Updates::default(),
+            configuration: AgentSettings::default(),
             page: None,
             at: Section::General,
             cursor: None,
@@ -365,13 +399,16 @@ impl Settings {
             room: room.clone(),
             from_list: false,
             removals: Vec::new(),
-            toggles: Vec::new(),
+            provider_requests: Vec::new(),
+            refreshed: Default::default(),
             moves: Moves::default(),
         }
     }
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
+        self.refreshed.clear();
+        self.configuration = AgentSettings::default();
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
         self.window.to_first();
@@ -384,6 +421,9 @@ impl Settings {
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
+        if section == Section::Configuration {
+            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
+        }
         (section == Section::Updates && self.updates.refresh_on_entry())
             .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
     }
@@ -407,16 +447,54 @@ impl Settings {
         }
     }
 
+    /// Whether the updates are on screen, with nothing half done in them.
+    pub fn shows_updates(&self) -> bool {
+        self.page == Some(Section::Updates) && self.asking.is_none()
+    }
+
     pub fn tell(&mut self, said: &str) {
         self.said = Some(said.to_owned());
     }
 
     /// Only ctrl+y, which is never text, answers a question, and any other key leaves things as they are.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
-        if key.kind == KeyEventKind::Release || (self.asking.is_some() && key.kind == KeyEventKind::Repeat) {
+        if key.kind == KeyEventKind::Release
+            || key.kind == KeyEventKind::Repeat
+                && (self.asking.is_some() || self.page == Some(Section::Configuration) && key.matches("enter"))
+        {
             return None;
         }
         self.said = None;
+        if self.configuration.input.is_some() {
+            return self.configuration.typed(key, back);
+        }
+        if self.asking.is_none()
+            && (back || key.matches("escape"))
+            && let Some(action) = self
+                .configuration
+                .preview_back()
+                .or_else(|| self.configuration.native_back())
+                .or_else(|| self.configuration.conflict_back())
+                .or_else(|| self.configuration.peer_back())
+        {
+            self.cursor = Some(Act::Configure(action));
+            return None;
+        }
+        if self.page == Some(Section::Configuration)
+            && self.asking.is_none()
+            && (back || key.matches("escape"))
+            && self.configuration.selected()
+        {
+            self.cursor = Some(Act::Configure(ConfigAction::Select(self.configuration.machine())));
+            self.window.to_first();
+            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
+        }
+        if self.configuration.reading_preview() {
+            if key.matches("up") || key.matches("down") {
+                self.window.scroll(if key.matches("up") { -1 } else { 1 });
+            }
+            return None;
+        }
         if let Some(asking) = self.asking.take() {
             if key.matches("ctrl+y") && !asking.armed.get() {
                 self.tell(match asking.act {
@@ -452,17 +530,37 @@ impl Settings {
                         None
                     }
                     Mark::Act(
-                        act
-                        @ (Act::Remove(_) | Act::MakeHome { .. } | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                        act @ (Act::Remove(_)
+                        | Act::Configure(ConfigAction::Delete(_))
+                        | Act::MakeHome { .. }
+                        | Act::Manage(Manage::Install(_))),
                     ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
-                            None => self.asking = Some(Asking { act, armed: dialog::armed_after(app) }),
+                            None => {
+                                if let Act::Manage(Manage::Install(only)) = act {
+                                    self.updates.select(only);
+                                }
+                                self.asking = Some(Asking { act, armed: dialog::armed_after(app) });
+                            }
                         }
                         None
                     }
-                    Mark::Act(act) => Some(SettingsChoice::Act(act)),
+                    Mark::Act(act) => {
+                        if matches!(
+                            act,
+                            Act::Configure(
+                                ConfigAction::Select(_)
+                                    | ConfigAction::Preview(_)
+                                    | ConfigAction::Native(_)
+                                    | ConfigAction::Conflict(_)
+                            )
+                        ) {
+                            self.window.to_first();
+                        }
+                        Some(SettingsChoice::Act(act))
+                    }
                 };
             }
             () if key.matches("up") => -1,
@@ -500,6 +598,7 @@ impl Settings {
         let asked = asking.and_then(|act| match act {
             Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) => list.removal_asked(app, project, inside),
+            Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
             _ => None,
         });
@@ -508,9 +607,13 @@ impl Settings {
         if asking.is_some() && asked.is_none() {
             self.asking = None;
         }
+        let warning = match self.page {
+            Some(Section::Configuration) => self.said.as_ref().or(self.configuration.error.as_ref()),
+            _ => self.said.as_ref(),
+        };
         let notice = match &asked {
             Some(asked) => Some((asked.clone(), theme.foreground)),
-            None => self.said.as_ref().map(|said| (wrapped(app, said, inside), theme.warning)),
+            None => warning.map(|said| (wrapped(app, said, inside), theme.warning)),
         };
         let notice_rows = notice.as_ref().map_or(0, |(rows, _)| rows.len());
         match notice {
@@ -563,13 +666,14 @@ impl Settings {
         let title = match self.page {
             None => "Settings".to_owned(),
             Some(_) if homing.is_some() => format!("Home of {}", homing.map_or("", |held| &held.name)),
+            Some(Section::Configuration) => self.configuration.title(app),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
                 _ => section.name().to_owned(),
             },
         };
         self.title.set_text(cut_end(app, &title, inside));
-        let mark = self.mark();
+        let mark = self.mark().filter(|_| !self.marks.is_empty());
         let enter = match mark {
             Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
             Some(Mark::Section(_)) => Some(Hint::own("enter", "open")),
@@ -585,6 +689,11 @@ impl Settings {
             ),
             (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
+            (None, _) if self.configuration.input.is_some() => self.named.row(
+                app,
+                vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
+                usize::from(width),
+            ),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
         });
         let drawn: Vec<ChooserLine> = lines
@@ -669,7 +778,17 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
-            Some(Section::Updates) => self.updates.lines(app, &mut lines, inside),
+            Some(Section::Configuration) => {
+                let can_run = held.providers.iter().any(|host| {
+                    host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
+                });
+                self.configuration.lines(app, &mut lines, inside, can_run);
+            }
+            Some(Section::Updates) => {
+                let confirming_all =
+                    matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
+                self.updates.lines(app, &mut lines, inside, confirming_all);
+            }
             Some(Section::Providers) => {
                 for host in &held.providers {
                     lines.push(Line::Heading(host.name.clone()));
@@ -684,7 +803,7 @@ impl Settings {
                     for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
                         let act = Act::Provider(host.machine, index);
                         let name = provider_name(&account.provider);
-                        let said = if self.toggles.iter().any(|(_, pending)| *pending == act) {
+                        let said = if self.provider_pending(act) {
                             "Saving…".to_owned()
                         } else {
                             let state = if account.enabled { "On" } else { "Off" };
@@ -696,6 +815,18 @@ impl Settings {
                             }
                         };
                         lines.push(choice(act, name, said, account.enabled));
+                    }
+                    let refresh = Act::RefreshProviders(host.machine);
+                    let result = self.refreshed.get(&host.machine);
+                    let status = match result {
+                        Some(Ok(())) => "Refreshed",
+                        Some(Err(_)) => "Incomplete",
+                        None if self.provider_pending(refresh) => "Refreshing…",
+                        None => "Detection, models and usage",
+                    };
+                    lines.push(choice(refresh, "Refresh providers", status.to_owned(), false));
+                    if let Some(Err(reason)) = result {
+                        lines.extend(wrapped(app, reason, inside).into_iter().map(Line::Said));
                     }
                     if host.machine == held.on {
                         lines.push(choice(Act::Accounts, "Launch options", "Names and arguments".to_owned(), false));
@@ -802,9 +933,9 @@ impl Dialog for Settings {
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
-            Some(SettingsChoice::Act(Act::Provider(machine, index))) => {
-                if key.kind != KeyEventKind::Repeat {
-                    self.toggle(machine, index, around);
+            Some(SettingsChoice::Act(act @ (Act::Provider(machine, _) | Act::RefreshProviders(machine)))) => {
+                if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
+                    self.provider_action(machine, act, around);
                 }
                 DialogOutcome::Took
             }
@@ -821,6 +952,13 @@ impl Dialog for Settings {
         }
     }
 
+    fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
+        if let Some(input) = &mut self.configuration.input {
+            input.path.extend(text.chars().filter(|c| !c.is_control()));
+        }
+        DialogOutcome::Took
+    }
+
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
         self.put(mark);
@@ -833,23 +971,32 @@ impl Dialog for Settings {
 }
 
 impl Settings {
-    fn toggle(&mut self, machine: Machine, index: usize, cx: &mut dyn DialogSurroundings) {
-        let act = Act::Provider(machine, index);
-        if self.toggles.iter().any(|(_, pending)| *pending == act) {
-            return;
-        }
-        let account = cx
-            .model()
-            .offered(machine)
-            .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
-        let Some(account) = account.filter(|_| cx.up(machine)) else {
-            return self.tell("Cannot reach this machine.");
+    fn provider_pending(&self, act: Act) -> bool {
+        self.provider_requests.iter().any(|(_, pending)| *pending == act)
+    }
+
+    fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
+        let sent = match act {
+            Act::Provider(_, index) => {
+                let account = cx
+                    .model()
+                    .offered(machine)
+                    .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
+                let Some(account) = account.filter(|_| cx.up(machine)) else {
+                    return self.tell("Cannot reach this machine.");
+                };
+                let change =
+                    AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
+                cx.daemons().change_account(machine, change)
+            }
+            Act::RefreshProviders(_) => cx.daemons().refresh_providers(machine),
+            _ => return,
         };
-        let change = AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
-        match cx.daemons().change_account(machine, change) {
+        self.refreshed.remove(&machine);
+        match sent {
             Ok(ticket) => {
                 cx.hear(ticket);
-                self.toggles.push((ticket, act));
+                self.provider_requests.push((ticket, act));
             }
             Err(_) => self.tell("Cannot reach this machine."),
         }
@@ -898,6 +1045,11 @@ impl Feature for Settings {
         if !cx.model().has_keys() {
             return false;
         }
+        if self.page == Some(Section::Updates) {
+            self.updates.follow_group(cx);
+        } else if self.page == Some(Section::Configuration) {
+            self.configuration.follow_group(cx);
+        }
         let on = cx.model().on();
         let writer = cx.model().offered(on).and_then(|offered| Some(offered.writer?.writer.agent));
         let list = cx.daemons().thread_list().read();
@@ -926,13 +1078,35 @@ impl Feature for Settings {
                 self.open(Section::General, listed.is_some());
                 cx.cover(DialogKind::Settings);
             }
+            (Command::Updates, _) => {
+                self.open(Section::Updates, listed.is_some());
+                self.enter(Section::Updates);
+                cx.cover(DialogKind::Settings);
+                self.updates.look(cx);
+            }
             _ => {}
         }
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        if let Some(at) = self.toggles.iter().position(|(asked, _)| *asked == ticket) {
-            self.toggles.remove(at);
+        if let Some(at) = self.provider_requests.iter().position(|(asked, _)| *asked == ticket) {
+            let (_, act) = self.provider_requests.remove(at);
+            if let Act::RefreshProviders(_) = act {
+                let status = match answer {
+                    Answer::Response(Response::Agent(AgentResponse::ProvidersRefreshed { unavailable })) => {
+                        if unavailable.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(format!("Unavailable · {}", one_line(app, &unavailable.join(", "))))
+                        }
+                    }
+                    Answer::Response(Response::Refused(reason)) => Err(shown_reason(app, &reason)),
+                    Answer::Dropped => Err("Connection lost. Try again.".to_owned()),
+                    _ => return,
+                };
+                self.refreshed.insert(machine, status);
+                return;
+            }
             let name = one_line(app, &cx.model().machine_name(machine));
             match answer {
                 Answer::Response(Response::Refused(reason)) => {
@@ -945,7 +1119,7 @@ impl Feature for Settings {
             }
             return;
         }
-        if self.updates.heard(ticket, &answer, cx) {
+        if self.configuration.heard(app, ticket, &answer) || self.updates.heard(ticket, &answer, cx) {
             return;
         }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {

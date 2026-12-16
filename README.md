@@ -2,23 +2,42 @@
 
 **One home for all your coding agents, across all your machines.**
 
-Work with Claude Code, Codex, and Antigravity through one interface. Whichever agent you choose, you use the same tools to review changes, run commands, and manage pull requests.
+Work with Claude Code, Codex, and Antigravity in one terminal interface. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
+
+[![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
+
+Agents can delegate work across providers, even on a single machine. Tell Codex, "Ask Claude Code to review your changes before you open a pull request." Claude Code reports back to Codex, and you can follow both conversations side by side.
 
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
+
+A mobile app and native desktop apps are planned.
 
 [Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md)
 
 ## Put your machines to work together
 
-Say your installer breaks on macOS. You have the repository on a Linux desktop and a Mac mini. Ask Codex on the desktop to fix the installer, push a branch, and have Claude Code on the Mac check out that branch and test it.
+Your installer fails on macOS. You have a copy of the repository on your Linux desktop and another on your Mac mini.
 
-From your laptop, you can follow both agents, comment on the diff, and merge the pull request. Your laptop doesn't even need Git.
+- **Linux desktop.** Codex pushes a fix to a branch and asks Claude Code to test it on the Mac.
+- **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
+- **Laptop.** You can follow both agents, comment on the diff, and merge the pull request. Your laptop doesn't even need Git.
+
+## Check your agent's work
+
+[![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
+
+- **Diff view.** Press `Alt+C` to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
+- **Line comments.** Mark lines in the diff and ask, "What if two samples have the same distance?" Your next message to the agent includes both the question and the code.
+- **GitHub pull request viewer.** Press `Alt+P` to see a linked pull request's diff and CI results. Reply to reviewers, rerun failed checks, or merge without leaving the thread.
+- **Files and images.** Open a file at the line your agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), or enlarge a screenshot in the conversation.
+- **Built-in terminals.** Run tests beside the diff in the same checkout your agent uses, even on another machine.
 
 ## On one machine or several
 
+- **Agent configuration.** Choose a linked machine in Settings to manage its library or import personal skills. Manage your own files or let Lithium link [one global file and your skills](docs/TECHNICAL.md#agent-configuration) into Codex, Claude and Antigravity. The same links work in standalone sessions. Exchange selected updates with other machines, work offline and keep competing edits for review.
 - **Work in parallel.** Give each conversation its own Git worktree so two agents can edit the same repository independently. Lithium can run your setup command in each new worktree.
-- **Get a second opinion.** Ask one agent to bring in another, even from a different provider. Open the reviewer's conversation beside the original to see what it checked.
-- **Review in context.** Comment on a line of a diff. Your next message carries the code and your feedback together. Follow GitHub checks, reply to reviewers, and merge from the same thread.
+- **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
+- **Watch pull requests.** Ask your agent to watch for failed checks and new reviews while you work on something else.
 
 A background service on each machine keeps work running when you close Lithium's terminal interface. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
 
@@ -71,6 +90,8 @@ Run `lithium`. On macOS, set your terminal to send Option as Alt.
 2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 
+After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
+
 If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/TECHNICAL.md#choosing-providers).
 
 ## Your first project
@@ -80,9 +101,11 @@ If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
 
-Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux), `Ctrl+Alt+X` to stop the agent, and `Alt+C` to see changes.
+Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux) and `Ctrl+Alt+X` to stop the agent.
 
-`Alt+K` shows available commands. `Alt+/` or `F1` shows [all keys](docs/TECHNICAL.md#keys).
+Use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` to switch between projects shown in the sidebar and `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
+
+`Alt+K` searches thread titles across machines and shows available commands. `Alt+/` or `F1` shows [all keys](docs/TECHNICAL.md#keys).
 
 `Ctrl+C` closes the interface. Your agents keep working, but unsent drafts are discarded. Run `lithium` again and press `Alt+L` to return to a conversation.
 
@@ -102,8 +125,9 @@ On the laptop, press `Alt+L` and open the desktop's project.
 
 - Start without a project and turn the conversation's folder into one later.
 - Fork from a reply or open a side chat while your agent works.
-- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, and usage limits.
-- Open files at the lines an agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), view images, and run multiple terminals per thread.
+- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost), by thread or across all your machines.
+- Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
+- Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
 - Schedule agents to run recurring tasks.

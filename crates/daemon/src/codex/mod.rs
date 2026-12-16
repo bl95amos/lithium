@@ -2,15 +2,16 @@
 
 mod ask;
 mod commands;
+mod meter;
 mod options;
 mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{LaunchSetup, Setup};
+use crate::accounts::{LaunchSetup, ProviderGeneration, Setup};
 use crate::agent::item;
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
     RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments::{self, Attached};
@@ -21,12 +22,13 @@ use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, ToolToken};
-use ask::{Question, RequestKind, SessionAllowance, UserPrompt};
+use ask::{Question, RequestKind, UserPrompt};
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
     Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
     ThreadId,
 };
+use meter::Totals;
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
@@ -271,7 +273,6 @@ impl Codex {
             forking,
             history,
             server: None,
-            allowed: SessionAllowance::default(),
             thread: None,
             turns: Vec::new(),
             subagents: None,
@@ -290,7 +291,6 @@ pub struct CodexAgent {
     history: Option<String>,
     /// Kept only while it is known to be well.
     server: Option<Server>,
-    allowed: SessionAllowance,
     thread: Option<ThreadId>,
     /// Each by the item that opened it, oldest first, with Codex's id for the first turn of its own it started, if
     /// Codex took the message up.
@@ -300,6 +300,7 @@ pub struct CodexAgent {
 
 struct Server {
     adapter: Adapter,
+    provider: ProviderGeneration,
     conversation: String,
     /// From Codex's user agent.
     version: Option<String>,
@@ -312,6 +313,9 @@ struct Server {
     natives: Natives,
     /// They run no more once the app-server is dropped.
     commands: Commands,
+    totals: Totals,
+    /// None until the app-server's first turn.
+    meter: Option<Meter>,
 }
 
 /// Codex leaves a background command's item open past its turn, and completes it only once the command ends, between
@@ -444,8 +448,16 @@ impl Server {
         result
     }
 
+    /// Of every notification, once, as it is read.
+    fn measure(&mut self, kind: NotificationMethod, message: &Unread) {
+        if let (Some(used), Some(meter)) = (self.totals.hear(kind, message, &self.natives), &self.meter) {
+            meter.count(vec![used]);
+        }
+    }
+
     // Commands and subagents can finish between turns, even while Codex is answering config/read.
     fn between(&mut self, kind: NotificationMethod, message: &Unread) {
+        self.measure(kind, message);
         if message.about.conversation.as_ref().is_some_and(|of| *of != self.conversation) {
             match kind.read(message) {
                 Ok(notification) => drop(self.hear_of_subagent(&message.about, notification)),
@@ -625,6 +637,7 @@ impl Codex {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
         let config = config(bridged.as_ref());
+        let provider = self.launching.generation();
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
@@ -665,6 +678,7 @@ impl Codex {
         if !account.signed_in() {
             return Err(NOBODY_SIGNED_IN.to_owned());
         }
+        let resumed = matches!(opening, ConversationStart::Resume(_));
         let (request, doing) = match opening {
             ConversationStart::Resume(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
@@ -695,8 +709,22 @@ impl Codex {
         let model = loaded.model.clone();
         let tools = bridged.is_some();
         let natives = Natives::new(subagents);
+        let totals = Totals::new(&loaded, resumed);
         let (conversation, commands) = (loaded.thread.id, Commands::default());
-        let server = Server { adapter, conversation, version, model, tools, next: 3, goal: None, natives, commands };
+        let server = Server {
+            adapter,
+            provider,
+            conversation,
+            version,
+            model,
+            tools,
+            next: 3,
+            goal: None,
+            natives,
+            commands,
+            totals,
+            meter: None,
+        };
         Ok((server, settings))
     }
 }
@@ -861,6 +889,7 @@ impl CodexAgent {
             return Ok(());
         };
         server.commands.told.get_or_insert_with(|| turn.background());
+        server.meter.get_or_insert_with(|| turn.meter("codex"));
         let following = Following {
             server,
             turn,
@@ -875,7 +904,6 @@ impl CodexAgent {
             named: None,
             items: item::Open::default(),
             asked: HashMap::new(),
-            allowed: &mut self.allowed,
             interrupted: false,
             interrupt: None,
             steering: Vec::new(),
@@ -921,6 +949,9 @@ impl CodexAgent {
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
         let reverted =
             call::<IgnoredAny>(&mut server.adapter, id, ClientRequest::ThreadRevert(params), REVERTING).await;
+        if reverted.is_ok() {
+            server.totals.reverted();
+        }
         let version = server.version.clone();
         if !matches!(reverted, Err(CallFailure::Stopped(_))) {
             self.server = Some(server);
@@ -1035,7 +1066,6 @@ struct Following<'t> {
     named: Option<String>,
     items: item::Open<String>,
     asked: HashMap<RequestId, (OpenItem, RequestKind)>,
-    allowed: &'t mut SessionAllowance,
     interrupted: bool,
     interrupt: Option<RequestId>,
     steering: Vec<RequestId>,
@@ -1102,7 +1132,12 @@ impl Following<'_> {
             }
         };
         match Incoming::read(&line) {
-            Ok(incoming) => Ok(Some(incoming)),
+            Ok(incoming) => {
+                if let Incoming::Notification { kind, message } = &incoming {
+                    self.server.measure(*kind, message);
+                }
+                Ok(Some(incoming))
+            }
             Err(error) => {
                 eprintln!("lithiumd: skipped a line from Codex, which is {error}");
                 Ok(None)
@@ -1278,7 +1313,9 @@ impl Following<'_> {
 
     fn hear(&mut self, kind: NotificationMethod, message: &Unread) {
         match kind.read(message) {
-            Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
+            Ok(Notification::RateLimitsUpdated(updated)) if self.server.provider.current() => {
+                self.turn.limits(translate::limits(updated.rate_limits));
+            }
             Ok(_) => {}
             Err(error) => eprintln!("lithiumd: skipped what Codex said of its account, which is {error}"),
         }
@@ -1376,9 +1413,6 @@ impl Following<'_> {
             }
             FromUser::Answer { request, answer } => {
                 if let Some((id, asked)) = self.take_asked(request) {
-                    if answer == Answer::AllowForSession {
-                        self.allowed.keep(&asked, self.turn.selection().mode);
-                    }
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&answer)));
                 }
             }
@@ -1466,7 +1500,7 @@ impl Following<'_> {
             false => self.server.natives.translator(conversation),
         };
         let mode = self.turn.selection().mode;
-        if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
+        if let Some(answer) = ask::unasked(&request, mode) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let (item, asked) = match ask::put(translator, &request) {

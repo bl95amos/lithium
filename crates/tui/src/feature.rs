@@ -17,16 +17,51 @@ use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::data::{
     Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread, ThreadId,
 };
-use lithium_client::link::Disconnected;
+use lithium_client::group::GroupKey;
+use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use opentui::prelude::App;
+use opentui::prelude::{App, Color, Theme};
 use std::sync::Arc;
 
-/// What a view of what the daemon has says of it while the link is down.
-pub fn down_word(disconnected: &Disconnected) -> &'static str {
-    if disconnected.retrying { "reconnecting" } else { "disconnected" }
+/// What a view of what the machine's daemon has says of it while the link is down.
+pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
+    Some(match daemons.down(machine)?.outage {
+        _ if daemons.updating(machine) => ("updating", Tone::News),
+        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
+        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
+        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
+        Outage::Refused => ("disconnected", Tone::Fault),
+    })
+}
+
+/// How what is said is meant, which its color shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    News,
+    /// Something is the user's to do.
+    Wanting,
+    Fault,
+}
+
+impl Tone {
+    pub fn color(self, theme: &Theme) -> Color {
+        match self {
+            Self::News => theme.muted,
+            Self::Wanting => theme.warning,
+            Self::Fault => theme.error,
+        }
+    }
+}
+
+/// What parts this machine from one whose Lithium speaks another protocol, and what brings the two level.
+pub fn apart_said(name: &str, outage: Outage) -> Option<String> {
+    match outage {
+        Outage::Older => Some(format!("{name} is on an older Lithium. Update it to continue")),
+        Outage::Newer => Some(format!("{name} is on a newer Lithium. Update this machine to continue")),
+        Outage::Untried | Outage::Retrying | Outage::Refused => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,13 +220,21 @@ impl<'a> Model<'a> {
         self.daemons.up(machine)
     }
 
+    pub fn down_tone(&self, machine: Machine) -> Option<Tone> {
+        down_word(self.daemons, machine).map(|(_, tone)| tone)
+    }
+
+    pub fn updating(&self, machine: Machine) -> bool {
+        self.daemons.updating(machine)
+    }
+
     pub fn untried(&self, machine: Machine) -> bool {
         self.daemons.untried(machine)
     }
 
     /// What a view says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
-        self.daemons.down(machine).as_ref().map(down_word)
+        down_word(self.daemons, machine).map(|(word, _)| word)
     }
 
     pub fn follows(&self, id: ThreadAt) -> bool {
@@ -446,6 +489,8 @@ pub enum Ask {
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
+    /// The interface an update installed takes this one's place.
+    Reopen,
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, as T3 Code moves a draft,
     /// and the page follows it there. Not where it is already, nor while it starts.
     MoveNew {
@@ -455,6 +500,7 @@ pub enum Ask {
     /// The command runs where it works: in the list, or else on the page, whichever a dialog or column showing over them
     /// covers, though one that works anywhere runs over what covers them.
     Run(Command),
+    ResumeProject(GroupKey),
     /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
     Found {
         thread: ThreadAt,

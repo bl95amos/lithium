@@ -33,6 +33,7 @@
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
 
+use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -85,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 10;
+pub const MACHINES_VERSION: u32 = 13;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +115,10 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// The named machine inventories its own personal skills. None names this machine.
+    PersonalSkills { machine: Option<String> },
+    /// The selected daemon resolves all paths and applies the change on its own machine.
+    Configure { machine: Option<String>, action: Configure },
     /// Read with None or set the named machine's startup at login. No running daemon is stopped.
     Startup { machine: Option<String>, enabled: Option<bool> },
     /// A machine manages its own release. None names this machine.
@@ -161,6 +166,12 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    PersonalSkills {
+        inventory: crate::configuration::PersonalSkills,
+    },
+    Configuration {
+        status: Box<Configuration>,
+    },
     Startup {
         enabled: bool,
         uses_linger: bool,

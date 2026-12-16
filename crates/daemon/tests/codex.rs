@@ -6,8 +6,8 @@ use ItemKind::{
 use client::{Client, Heard, Run, SocketPath, conversation, ending, subagents, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, OptionValue,
-    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadId, Todo, TodoState,
+    AcceptedAnswers, Answer, Attachment, Choice, ItemId, ItemKind, Limit, LimitReading, Limits, OptionValue, Reply,
+    Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadId, Todo, TodoState,
     UsedPercent, Window, WorkspaceUpdate,
 };
 use lithiumd::{Adapter, Agents, Codex};
@@ -885,50 +885,36 @@ async fn counts(watcher: &mut Client, thread: ThreadId, running: u32) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
-    let asks = |id, request, turn| {
-        exchange(json!({"id": id, "method": "turn/start"}), [turn_started(id, turn), asks_to_run(request, turn)])
-    };
-    let exchanges = vec![
-        asks(3, 0, "one"),
-        exchange(decided(0, "acceptForSession"), reply("one", "Removed.")),
-        asks(4, 1, "two"),
-        exchange(decided(1, "acceptForSession"), reply("two", "Removed again.")),
-        asks(5, 2, "three"),
-        exchange(decided(2, "accept"), reply("three", "Removed once more.")),
-    ];
+async fn allowing_a_command_for_the_session_leaves_the_next_approval_to_the_user() {
+    let mut next = asks_command(json!({"command": "git push", "cwd": "/work"}));
+    next["id"] = json!(1);
+    next["params"]["itemId"] = json!("push");
+    let mut exchanges = greeted(false);
+    exchanges.extend([
+        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), asks_to_run(0, "turn")]),
+        exchange(decided(0, "acceptForSession"), [next]),
+        exchange(decided(1, "decline"), reply("turn", "Done.")),
+    ]);
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    start_daemon(&path, scripted(vec![exchanges], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
-    let edits = Some(Selection { mode: RuntimeMode::AutoAcceptEdits, ..Selection::default() });
 
-    for (prompt, selection, answer) in [
-        ("Tidy up", supervised(), Some(Answer::AllowForSession)),
-        ("Again", supervised(), None),
-        ("Once more", edits, Some(Answer::Allow)),
-    ] {
-        let Some(answer) = answer else {
-            client.exchange_on(&mut thread, prompt, selection).await;
-            continue;
+    client.say_on(thread.id, "Tidy up", supervised()).await;
+    for (index, answer) in [Answer::AllowForSession, Answer::Deny].into_iter().enumerate() {
+        let asked = |thread: &Thread| {
+            thread.items.iter().filter(|item| item.kind == PermissionRequest).nth(index).map(|item| item.id)
         };
-        client.say_on(thread.id, prompt, selection).await;
-        let open = |thread: &Thread| {
-            thread.items.iter().any(|item| item.kind == PermissionRequest && item.state == ItemState::Open)
-        };
-        let following = tokio::time::timeout(Duration::from_secs(10), client.follow_until(&mut thread, open));
-        following.await.unwrap_or_else(|_| panic!("\"{prompt}\" was not asked"));
-        let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
-        client.settle(&mut thread).await;
+        client
+            .follow_until(&mut thread, |thread| {
+                asked(thread).is_some() || thread.items.iter().any(|item| item.kind == AssistantText)
+            })
+            .await;
+        let item = asked(&thread).expect("Codex's request was not put to the user");
+        client.send(request::Answer { thread: thread.id, item, answer }).await;
     }
-
-    let asked: Vec<_> = thread.items.iter().filter(|item| item.kind == PermissionRequest).collect();
-    let answers: Vec<_> = asked.iter().map(|item| item.request.as_ref().unwrap().answer.clone()).collect();
-    assert_eq!(answers, [Some(Answer::AllowForSession), Some(Answer::Allow)]);
-    let decisions: Vec<_> =
-        played(&given).await[0].iter().filter(|line| line.get("result").is_some()).cloned().collect();
-    assert_eq!(decisions, [decided(0, "acceptForSession"), decided(1, "acceptForSession"), decided(2, "accept")]);
+    client.settle(&mut thread).await;
+    assert_eq!(played(&given).await[0][6..], [decided(0, "acceptForSession"), decided(1, "decline")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1123,9 +1109,25 @@ async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled
 
     let (thread, given) = answering(exchanges, &["Check the task"], Some(Answer::Allow)).await;
 
-    let detail = "server: lithium\nmessage: Allow the lithium MCP server to run tool \"task_status\"?";
-    assert_eq!(request_shown(&thread), ("Allow the lithium MCP server to run tool \"task_status\"?", detail));
+    let (title, detail) = request_shown(&thread);
+    assert!(title.contains("task_status") && detail.contains("lithium"), "{title} {detail}");
     assert_eq!(given[2..], [accepted]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_approval_shows_the_arguments_codex_will_send() {
+    let mut request = tool_server_asks(0, json!({"type": "object", "properties": {}}));
+    request["params"]["message"] = json!(r#"Allow the lithium MCP server to run tool "thread_send"?"#);
+    request["params"]["_meta"] = json!({
+        "codex_approval_kind": "mcp_tool_call", "tool_name": "thread_send",
+        "tool_params": {"message": "Review the diff", "threadId": 73},
+        "tool_params_display": [{"name": "message", "value": "Review the diff", "display_name": "Message"}]
+    });
+    let denied = json!({"id": 0, "result": {"action": "decline"}});
+    let (thread, _) = put(vec![], request, Some(Answer::Deny), denied).await;
+
+    let (_, detail) = request_shown(&thread);
+    assert!(["message", "Review the diff", "threadId", "73"].iter().all(|part| detail.contains(part)), "{detail}");
 }
 
 fn rate_limits(snapshot: Value) -> Value {
@@ -1404,9 +1406,22 @@ async fn a_request_to_reach_a_host_shows_the_host_and_the_protocol() {
 
     let (thread, given) = put(before, request, Some(Answer::Allow), decided(0, "accept")).await;
 
-    let detail = "network: crates.io over https\nreason: Fetching needs the network.";
-    assert_eq!(request_shown(&thread), ("Run rm draft.txt", detail));
+    let (_, detail) = request_shown(&thread);
+    assert!(detail.contains("crates.io") && detail.contains("https"), "{detail}");
     assert_eq!(given, [decided(0, "accept")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_approval_shows_the_action_and_any_extra_access() {
+    let request = asks_command(json!({
+        "kind": "writeStdin", "command": "yes", "cwd": "/work",
+        "additionalPermissions": {"fileSystem": {"write": ["/out"]}, "network": {"enabled": true}}
+    }));
+    let (thread, _) = put(vec![], request, Some(Answer::Deny), decided(0, "decline")).await;
+
+    let (_, detail) = request_shown(&thread);
+    assert!(detail.contains("writeStdin"), "{detail}");
+    assert!(detail.contains("/out") && detail.contains("network"), "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1538,7 +1553,7 @@ async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
     assert_eq!(calls, [(ToolCall, edit, false), (PermissionRequest, edit, false)]);
     let request = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
-    assert_eq!(text, &format!("{}\ncodex app-server approval fixture.\n", &edit["Edit ".len()..]));
+    assert!(text.contains(&edit["Edit ".len()..]) && text.contains("codex app-server approval fixture."), "{text}");
     assert_eq!(given[0].last(), Some(&decided(0, "accept")));
 }
 
@@ -1601,13 +1616,14 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
         let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
         assert_eq!(windows.iter().map(|LimitReading { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
     }
-    let request = after.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
-    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
-    assert_eq!(
-        text,
-        "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nreason: \
-         May I create note.txt in the current folder? The sandbox is read-only."
-    );
+    let (_, detail) = request_shown(&after);
+    for value in [
+        r#"/usr/bin/bash -lc "printf 'hi\\n' > note.txt""#,
+        "/tmp/codex-replay/work",
+        "May I create note.txt in the current folder? The sandbox is read-only.",
+    ] {
+        assert!(detail.contains(value), "missing {value:?} after restart: {detail}");
+    }
     let conversation = "00000000-0000-7000-8000-000000000001";
     assert_eq!(
         *given.lock().unwrap(),

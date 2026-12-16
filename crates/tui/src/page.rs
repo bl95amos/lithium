@@ -6,9 +6,9 @@ use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::conversation;
-use crate::feature::{self, Ask, Context, Lent, Model};
+use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find::{self, FindLine};
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
 use crate::frame::{self, Room};
 use crate::group::NO_PROJECT;
@@ -30,7 +30,7 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus,
     Thread, ThreadId, ThreadState,
 };
-use lithium_client::link::Disconnected;
+use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
@@ -64,6 +64,8 @@ pub struct RequestRows {
     /// The rows of the line that show with the keys or not at all.
     pub lead: u16,
     pub glance: u16,
+    /// The fewest rows that can show the details or one page of them.
+    pub minimum_glance: u16,
     /// None while they cannot act.
     pub keys: u16,
     /// Whether, while its keys act, it stands in the message box's place, as a question does.
@@ -107,17 +109,26 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
     let answers = |left: &mut Left, rows: &mut Rows| {
+        // An approval and the details its keys act on must fit together.
         if let Some(request) = wants.request.filter(|request| request.keys > 0)
-            && left.take_whole(request.keys.saturating_add(request.lead)) > 0
+            && left.take_whole(request.keys.saturating_add(request.lead).saturating_add(request.minimum_glance)) > 0
         {
             rows.keys = request.keys;
             rows.line = request.lead;
+            rows.glance = request.minimum_glance + left.take(request.glance - request.minimum_glance);
         }
     };
     if wants.request.is_some_and(|request| request.replaces) {
         answers(&mut left, &mut rows);
     }
-    if rows.keys == 0 {
+    if wants.request.is_some_and(|request| request.glance > 0) {
+        // Keep a draft visible while Enter can send it. Only the footer gives way to a long approval.
+        rows.message = left.take_whole(BOX_ROWS + 1).min(1);
+        answers(&mut left, &mut rows);
+        if rows.message > 0 {
+            rows.footer = left.take_whole(footer);
+        }
+    } else if rows.keys == 0 {
         rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
         rows.footer = if rows.message > 0 { footer } else { 0 };
         answers(&mut left, &mut rows);
@@ -134,7 +145,9 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
         rows.message += left.take(wants.message.saturating_sub(1));
     }
     rows.conversation = left.take(CONVERSATION_LEAST);
-    rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
+    if rows.keys == 0 {
+        rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
+    }
     rows.conversation += left.take(u16::MAX);
     if rows.line > 0 && rows.conversation > 1 {
         rows.gap = 1;
@@ -182,7 +195,7 @@ pub struct Page {
     pub find: FindLine,
     pub choice: WorktreeChoice,
     /// Said under the bar until cleared.
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
     /// The keys the page names, which the keys view lists too.
     pub named: KeysLine,
     pub view: View,
@@ -246,12 +259,56 @@ pub struct PageFacts {
     /// Whether the page waits to learn whether there is a project, before asking for one.
     pub awaiting_projects: bool,
     pub asking: Asking,
+    pub child: Option<(Machine, String)>,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
     /// Whether the details column says all the session row would.
     pub detailed: bool,
+}
+
+fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
+    let mut parts = Vec::new();
+    let terminal = thread.terminal_hints().next();
+    match ThreadStanding::of(thread) {
+        ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
+        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() || terminal.is_some() => {}
+        ThreadStanding::In(ThreadState::Waiting) => {
+            if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
+                let reason = thread.wait_reason().unwrap_or_else(|| "waiting".to_owned());
+                parts.push(one_line(app, &reason));
+            }
+        }
+        own => parts.push(own.word(&app.theme()).0.to_owned()),
+    }
+    if let Some((link, watch)) =
+        thread.pull_requests.iter().find_map(|link| Some((link, link.watching().filter(|watch| watch.holds())?)))
+    {
+        let reason = if watch.until_merged { "merge" } else { "checks" };
+        parts.push(format!("PR #{} {reason}", link.number));
+    }
+    if let Some((machine, label)) = &facts.child {
+        let place = if *machine != model.on() {
+            format!(" on {}", one_line(app, &model.machine_name(*machine)))
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{place}", one_line(app, label)));
+    }
+    if let Some(hint) = terminal {
+        let mut label = if hint.unknown() && thread.terminals.len() == 1 {
+            "terminal open".to_owned()
+        } else {
+            crate::terminal::label(hint)
+        };
+        let others = thread.terminals.len().saturating_sub(usize::from(thread.terminals.contains(&hint.number)));
+        if others > 0 {
+            label.push_str(&format!(" · {others} more open"));
+        }
+        parts.push(label);
+    }
+    parts.join(" · ")
 }
 
 impl PageFacts {
@@ -264,8 +321,21 @@ impl PageFacts {
     }
 }
 
+/// Said under the page's bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub said: String,
+    pub tone: Tone,
+}
+
+impl From<String> for Note {
+    fn from(said: String) -> Self {
+        Self { said, tone: Tone::Fault }
+    }
+}
+
 /// The commands whose keys every page names.
-const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Mode, Command::Settings];
+const NAMED: [Command; 5] = [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -567,10 +637,9 @@ impl Page {
 
     /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
     /// the rows of its bar and its session row, `covered_to`.
-    pub fn place(&self, width: u16, height: u16, covered_to: Option<u16>) {
+    pub fn place(&self, width: u16, height: u16, page_height: u16) {
         self.room.set(width, height);
         self.fit_lane();
-        let page_height = covered_to.map_or(Length::Auto, Length::from);
         self.view.grow(0.0).width(width).height(page_height);
     }
 
@@ -638,13 +707,7 @@ impl Page {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = match ThreadStanding::of(&thread) {
-                    _ if rewinding => REWINDING,
-                    // The count of commands beside it says so in full.
-                    ThreadStanding::Running => "",
-                    stands => stands.word(&theme).0,
-                };
-                let state = state.to_owned();
+                let state = if rewinding { REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let badge = issues::badge(&thread.issues);
@@ -664,10 +727,6 @@ impl Page {
         };
         let alone = model.alone();
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
-        let terminals = match &*self.shown {
-            PageContents::Thread(conversation) => conversation.borrow().thread().terminals.len(),
-            PageContents::New(_) => 0,
-        };
         let commands = match &*self.shown {
             PageContents::Thread(conversation) => conversation.borrow().thread().commands_running(),
             PageContents::New(_) => 0,
@@ -679,24 +738,21 @@ impl Page {
             }
             PageContents::New(_) => None,
         };
-        let status_color = match (&*self.shown, facts.down.is_some()) {
+        let catching_up = model.shown().is_some_and(|at| !model.follows(at));
+        let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !rewinding => {
                 ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
             }
             _ => theme.muted,
         };
-        let status = match &facts.down {
-            Some(disconnected) => feature::down_word(disconnected).to_owned(),
+        let status = match model.down(model.on()) {
+            Some(down) => down.to_owned(),
+            None if catching_up => "refreshing".to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
-                let terminal = match terminals {
-                    0 => None,
-                    1 => Some("terminal open".to_owned()),
-                    terminals => Some(format!("{terminals} terminals open")),
-                };
                 let state = Some(state).filter(|state| !state.is_empty());
-                [state, running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                [state, running].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
         let status = match model.several_machines() {
@@ -704,7 +760,8 @@ impl Page {
             false => status,
         };
         let margins = usize::from(LEFT + RIGHT);
-        let status = cut_end(app, &status, width.saturating_sub(margins));
+        let room = width.saturating_sub(margins);
+        let status = cut_end(app, &status, room.saturating_sub((room / 4).min(20)));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
@@ -832,7 +889,7 @@ impl Page {
         let goal = self.goal_says(app, width.saturating_sub(margins));
         let goaled = !goal.is_empty();
         self.goal.set_text(goal);
-        self.lay_out(app, model, facts, about.as_deref(), Footing { notice, goal: goaled, cue: cued }, session);
+        self.lay_out(app, model, facts, &about, Footing { notice, goal: goaled, cue: cued }, session);
     }
 
     /// As T3 Code words a goal's state, with what the goal is after it.
@@ -1024,35 +1081,33 @@ impl Page {
         self.strip.show(app, left, right, room);
     }
 
-    fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Option<String> {
+    fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Vec<Note> {
         let link = match &facts.down {
-            Some(disconnected) => Some(down_said(app, disconnected)),
-            None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
+            Some(disconnected) => {
+                let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
+                Some(Note { said: down_said(app, model, facts, disconnected), tone })
+            }
+            None if !model.reachable() => {
+                Some("Catching up with the daemon; nothing is sent until then.".to_owned().into())
+            }
             None if model.needs_provider() => {
                 let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Choose a provider{key} to start a conversation."))
+                Some(format!("Choose a provider{key} to start a conversation.").into())
             }
             None => None,
         };
-        let not_listed = facts.not_listed.iter().cloned();
-        let about: Vec<String> = link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect();
-        (!about.is_empty()).then(|| about.join("\n"))
+        let not_listed = facts.not_listed.iter().cloned().map(Note::from);
+        link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect()
     }
 
-    fn lay_out(
-        &self,
-        app: &App,
-        model: &Model,
-        facts: &PageFacts,
-        about: Option<&str>,
-        footing: Footing,
-        session: bool,
-    ) {
+    fn lay_out(&self, app: &App, model: &Model, facts: &PageFacts, about: &[Note], footing: Footing, session: bool) {
         let Footing { notice, goal, cue } = footing;
         let (width, height) = self.room.size();
         let (on, unsent) = (model.on(), model.unsent());
         let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
-        let refusal = about.map(|about| (about, wrapped(app, about, room)));
+        let about: Vec<(String, Tone)> = (about.iter())
+            .flat_map(|note| wrapped(app, &note.said, room).into_iter().map(|line| (line, note.tone)))
+            .collect();
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation),
             PageContents::New(_) => None,
@@ -1069,8 +1124,8 @@ impl Page {
         let menu = if self.find.is_open() { 0 } else { self.message_box.menu.wants() };
         let wants = WantedRows {
             session,
-            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
-            refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
+            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
+            refusal: rows(about.len()),
             notice,
             goal,
             cue,
@@ -1087,8 +1142,7 @@ impl Page {
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
-        let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
-        self.refusal.set_text(refusal.unwrap_or_default().join("\n"));
+        self.refusal.set_text(about_shown(app, about, room, usize::from(given.refusal)));
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         let unplaced = self.unplaced(unsent);
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
@@ -1176,7 +1230,6 @@ impl Page {
         for plain in [&self.asks, &self.subagent_lead, &self.limits] {
             plain.fg(theme.foreground);
         }
-        self.refusal.fg(theme.error);
         self.others.fg(theme.warning);
         self.message_box.apply_theme(&theme, box_edge(&theme, lit));
         let lane = if self.lane.filled() { theme.surface } else { Color::TRANSPARENT };
@@ -1526,13 +1579,43 @@ fn primary_word(primary: PrimaryAction) -> String {
     }
 }
 
-fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) -> String {
+/// Cut to its rows as one text is, the last holding the start of what is left out.
+fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usize) -> Vec<Span<'static>> {
+    if lines.len() > rows {
+        let rest = lines.split_off(rows.saturating_sub(1));
+        if let (Some((_, tone)), true) = (rest.first(), rows > 0) {
+            let said: Vec<&str> = rest.iter().map(|(line, _)| line.as_str()).collect();
+            lines.push((cut_end(app, &said.join(" "), room), *tone));
+        }
+    }
+    let theme = app.theme();
+    let count = lines.len();
+    let ended = |(at, (line, tone)): (usize, (String, Tone))| {
+        let end = if at + 1 < count { "\n" } else { "" };
+        format!("{line}{end}").fg(tone.color(&theme))
+    };
+    lines.into_iter().enumerate().map(ended).collect()
+}
+
+fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
+    let on = model.on();
+    let name = one_line(app, &model.machine_name(on));
+    if model.updating(on) {
+        return format!("Updating {name}… Nothing is sent until it is back, and what you type stays in the box.");
+    }
+    if on != Machine::HERE
+        && let Some(apart) = feature::apart_said(&name, *outage)
+    {
+        let key = facts.key(Command::Updates).map(|key| format!(" ({key})")).unwrap_or_default();
+        return format!("{apart}{key}. What you type stays in the box.");
+    }
     let reason = shown_reason(app, reason);
-    match retrying {
-        true => format!(
+    match outage {
+        Outage::Newer => "Lithium was updated. Reopening…".to_owned(),
+        Outage::Untried | Outage::Retrying | Outage::Older => format!(
             "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
         ),
-        false => format!(
+        Outage::Refused => format!(
             "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
              stays in the box."
         ),

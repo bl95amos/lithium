@@ -662,6 +662,8 @@ pub struct ThreadResponse {
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    pub service_tier: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     pub approval_policy: Option<Approval>,
     #[serde(default, deserialize_with = "lenient")]
     pub sandbox: Option<Sandbox>,
@@ -857,7 +859,7 @@ pub struct ElicitationParams {
     /// For a form, what it asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_schema: Option<Value>,
-    /// Such as whether it may be allowed for the session.
+    /// Codex includes the tool arguments and any persistence options here.
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
@@ -867,6 +869,11 @@ pub struct ElicitationParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandApprovalParams {
+    /// Older servers omit the kind for an ordinary command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub additional_permissions: Option<Value>,
     /// The call may run more than the command asked about.
     pub item_id: String,
     #[serde(default)]
@@ -879,6 +886,9 @@ pub struct CommandApprovalParams {
     /// The hosts Codex offers to let the command reach, or not, from then on, each as Codex writes it.
     #[serde(default)]
     pub proposed_network_policy_amendments: Option<Vec<Value>>,
+    /// When present Codex limits the choices for this specific request.
+    #[serde(default)]
+    pub available_decisions: Option<Vec<Value>>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -920,10 +930,11 @@ pub struct PermissionsApprovalParams {
     pub permissions: Value,
 }
 
-/// Definition `v2/RequestPermissionProfile`.
+/// Definitions `v2/RequestPermissionProfile` and `AdditionalPermissionProfile`. An unknown field makes the
+/// display fall back to the original profile, so extra access cannot silently disappear.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionProfile {
     #[serde(default)]
     pub file_system: Option<FileSystemPermissions>,
@@ -934,7 +945,7 @@ pub struct PermissionProfile {
 /// Definition `v2/AdditionalFileSystemPermissions`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileSystemPermissions {
     #[serde(default)]
     pub read: Option<Vec<String>>,
@@ -947,6 +958,7 @@ pub struct FileSystemPermissions {
 /// Definition `v2/AdditionalNetworkPermissions`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -955,6 +967,7 @@ pub struct NetworkPermissions {
 /// Definition `v2/FileSystemSandboxEntry`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
 pub struct FileSystemEntry {
     pub access: Access,
     pub path: FileSystemPath,
@@ -1011,7 +1024,7 @@ pub struct DecisionResponse {
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
     Accept,
-    /// Codex then runs the same command or makes the same edit again in this session without asking.
+    /// Codex remembers matching commands, edits to the same files or access to the network destination.
     AcceptForSession,
     /// Codex does without it, and carries on with the turn.
     Decline,
@@ -1210,15 +1223,27 @@ pub struct TokenUsageNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTokenUsage {
+    /// Since the conversation began, on whichever app-server.
+    pub total: TokenUsageBreakdown,
+    /// The last request's.
     pub last: TokenUsageBreakdown,
     #[serde(default)]
     pub model_context_window: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageBreakdown {
+    /// The next two are within it.
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    /// A Codex older than this says none.
+    #[serde(default)]
+    pub cache_write_input_tokens: u64,
+    pub output_tokens: u64,
+    /// Within `output_tokens`.
+    pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
 }
 
@@ -1533,6 +1558,8 @@ pub struct SettingsNotification {
 pub struct ThreadSettings {
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub service_tier: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub approval_policy: Option<Approval>,
     #[serde(default, deserialize_with = "lenient")]
@@ -2158,6 +2185,7 @@ mod tests {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
                     model: Some("gpt-6.2-sol".to_owned()),
+                    service_tier: Some("priority".to_owned()),
                     approval_policy: policy(),
                     sandbox: sandbox(),
                 };
@@ -2165,6 +2193,7 @@ mod tests {
             }
             let thread_settings = ThreadSettings {
                 model: Some("gpt-6.2-sol".to_owned()),
+                service_tier: Some("priority".to_owned()),
                 approval_policy: policy(),
                 sandbox_policy: sandbox(),
             };
@@ -2175,10 +2204,13 @@ mod tests {
             .map(|protocol| {
                 let context = NetworkContext { host: "crates.io".to_owned(), protocol: protocol.to_owned() };
                 ServerRequest::Command(CommandApprovalParams {
+                    kind: some("command"),
+                    additional_permissions: Some(json!({"fileSystem": {"write": ["/work/out"]}})),
                     item_id: "item".to_owned(),
                     command: some("ls"),
                     cwd: some("/work"),
                     network_approval_context: Some(context),
+                    available_decisions: Some(vec![json!("accept"), json!("decline")]),
                     proposed_network_policy_amendments: Some(vec![json!({"action": "allow", "host": "crates.io"})]),
                     reason: reason(),
                 })
@@ -2219,6 +2251,7 @@ mod tests {
             }),
             network: Some(NetworkPermissions { enabled: Some(true) }),
         };
+        read.push(("AdditionalPermissionProfile", value(&profile), typed::<PermissionProfile>));
         read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
         let form = json!({"type": "object", "properties": {"approve": {"type": "string", "enum": ["accept", "always"]}},
             "required": ["approve"]});
@@ -2382,8 +2415,15 @@ mod tests {
             .extend(goals.into_iter().map(|goal| value(Notification::GoalUpdated(GoalUpdatedNotification { goal }))));
         notifications.push(value(Notification::GoalCleared));
         for model_context_window in [Some(258_400), None] {
-            let last = TokenUsageBreakdown { total_tokens: 45_120 };
-            let token_usage = ThreadTokenUsage { last, model_context_window };
+            let last = TokenUsageBreakdown {
+                input_tokens: 45_000,
+                cached_input_tokens: 40_000,
+                cache_write_input_tokens: 2_000,
+                output_tokens: 120,
+                reasoning_output_tokens: 20,
+                total_tokens: 45_120,
+            };
+            let token_usage = ThreadTokenUsage { total: last, last, model_context_window };
             notifications.push(value(Notification::TokenUsageUpdated(TokenUsageNotification { token_usage })));
         }
         let statuses = [PlanStepStatus::Pending, PlanStepStatus::InProgress, PlanStepStatus::Completed];

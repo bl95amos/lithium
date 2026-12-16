@@ -13,12 +13,26 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn personal_skills(&self, machine: Option<String>) -> Ticket {
+        self.ask_group(MachinesRequest::PersonalSkills { machine })
+    }
+
+    pub fn configure_agents(&self, machine: Option<String>, action: crate::data::Configure) -> Ticket {
+        self.ask_group(MachinesRequest::Configure { machine, action })
+    }
+
     pub fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         self.ask_group(MachinesRequest::Startup { machine, enabled })
     }
 
-    pub fn manage_release(&self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
-        self.ask_group(MachinesRequest::Release { machine, action })
+    pub fn manage_release(&mut self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
+        let installs = matches!(action, crate::data::ReleaseAction::Install { .. });
+        let at = self.machines().of_paired(machine.as_deref());
+        let ticket = self.ask_group(MachinesRequest::Release { machine, action });
+        if let Some(at) = at.filter(|_| installs) {
+            self.installing(at, ticket);
+        }
+        ticket
     }
 
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
