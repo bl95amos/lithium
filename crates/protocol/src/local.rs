@@ -20,9 +20,12 @@ impl LoginService {
                 "LITHIUM_SERVICE holds {name:?}, where a name of letters, digits, '.', '-', and '_' is due"
             ));
         }
-        let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
-        let home = home.ok_or("HOME is not set, so the user's own folders are not known")?;
-        let file = if cfg!(target_os = "macos") {
+        let user_home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(user_home).filter(|home| !home.is_empty()).map(PathBuf::from);
+        let home = home.ok_or(format!("{user_home} is not set, so the user's own folders are not known"))?;
+        let file = if cfg!(windows) {
+            home.join(r"AppData\Local\Lithium").join(format!("{name}.xml"))
+        } else if cfg!(target_os = "macos") {
             home.join("Library/LaunchAgents").join(format!("{name}.plist"))
         } else {
             let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|config| config.is_absolute());
