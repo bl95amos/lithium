@@ -1,7 +1,8 @@
 mod native;
+pub(super) mod peers;
 mod source;
 
-use super::{Machines, lock, personal_skills::Profiles};
+use super::{Machines, lock, noise::PublicKey, personal_skills::Profiles, roster::Roster};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
@@ -18,6 +19,8 @@ pub(super) struct Configuration {
     file: PathBuf,
     home: Home,
     writing: Mutex<()>,
+    pub(super) peer_status: peers::Reports,
+    peers_active: tokio::sync::watch::Sender<bool>,
     native_active: tokio::sync::watch::Sender<bool>,
 }
 
@@ -25,6 +28,12 @@ pub(super) struct Configuration {
 struct Settings {
     #[serde(default)]
     native_skills: BTreeMap<Harness, native::Managed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peers: Option<peers::Approval>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peer_plans: BTreeMap<PublicKey, lithium_protocol::configuration::PeerPlan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blank_instructions: bool,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -59,10 +68,19 @@ enum Saved {
 impl Machines {
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
         let machines = self.clone();
-        let status = tokio::task::spawn_blocking(move || machines.configuration.apply(action))
-            .await
-            .map_err(|_| "Agent configuration interrupted")?
-            .map_err(|e| e.to_string())?;
+        let (status, exchange) = tokio::task::spawn_blocking(move || {
+            if matches!(action, Configure::Peers { plan: Some(_), .. }) {
+                machines.key()?;
+            }
+            let _guard = lock(&machines.writing);
+            let roster = machines.roster()?;
+            machines.configuration.apply(action, &roster, &machines).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "Agent configuration interrupted")??;
+        if exchange {
+            self.library_changed();
+        }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
         Ok(MachinesAnswer::Configuration { status: Box::new(status) })
     }
@@ -74,6 +92,8 @@ impl Configuration {
             file: home.userdata().join("agent-configuration.json"),
             home: home.clone(),
             writing: Mutex::new(()),
+            peer_status: peers::Reports::default(),
+            peers_active: tokio::sync::watch::channel(false).0,
             native_active: tokio::sync::watch::channel(false).0,
         }
     }
@@ -93,25 +113,34 @@ impl Configuration {
 
     fn save(&self, settings: Settings) -> io::Result<()> {
         let active = !settings.native_skills.is_empty();
+        let peers = settings.peers.is_some();
         store::replace(&self.file, &encode(&Saved::V1(settings)))?;
         self.native_active.send_replace(active);
+        self.peers_active.send_replace(peers);
         Ok(())
     }
 
-    fn apply(&self, action: Configure) -> io::Result<Status> {
+    fn apply(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)> {
         let _guard = lock(&self.writing);
         let before = self.read()?;
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut skill_preview = None;
+        let mut created_document = false;
+        let refresh = matches!(action, Configure::Status);
         match action {
+            Configure::Peers { folder, instructions, plan } => {
+                settings.peers = plan
+                    .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
+                    .transpose()?;
+            }
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
-                source::create(&path, self.home.path())?;
+                created_document = source::create(&path, self.home.path())?;
                 settings.source = Some(path);
                 selecting = true;
             }
@@ -161,14 +190,23 @@ impl Configuration {
         if before.source != settings.source {
             settings.native_skills.clear();
         }
-        let native_skills = settings.native_status(source.as_ref(), self.home.path());
-        if before != settings {
-            self.save(settings)?;
+        if before.source != settings.source || before.instructions != settings.instructions {
+            settings.peers = None;
+        }
+        if selecting || before.instructions != settings.instructions {
+            settings.blank_instructions = created_document && settings.instructions.as_deref() == Some("AGENTS.md");
         }
         let default_folder = match std::env::var_os("HOME") {
             Some(home) if Path::new(&home).join(".lithium") == self.home.path() => "~/.lithium".into(),
             _ => self.home.path().display().to_string(),
         };
-        Ok(Status { native_skills, skill_preview, default_folder, source, notices })
+        if before != settings {
+            self.save(settings.clone())?;
+        }
+        let native_skills = settings.native_status(source.as_ref(), self.home.path());
+        let peers = self.peer_updates(&settings, roster, machines, source.as_ref());
+        let exchange = before.peers != settings.peers || refresh && peers.is_some();
+        let status = Status { native_skills, skill_preview, default_folder, source, notices, peers };
+        Ok((status, exchange))
     }
 }

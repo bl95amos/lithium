@@ -120,6 +120,24 @@ fn a_deselected_skill_stays_out_of_the_harness_when_the_package_returns() {
 }
 
 #[test]
+fn the_machine_selection_limits_new_links_without_withdrawing_existing_ones() {
+    let library = Library::new();
+    let mut settings = Settings { source: Some(library.folder.path.clone().into()), ..Settings::default() };
+    let link = library.profiles.codex.join("skills/review");
+    for (skills, mode, linked) in [
+        (SkillSelection::Selected(Default::default()), Install::Keep, false),
+        (SkillSelection::All, Install::Automatic, true),
+        (SkillSelection::Selected(Default::default()), Install::Automatic, true),
+    ] {
+        let plan = lithium_protocol::configuration::PeerPlan { skills, receive_only: false };
+        settings.peers = Some(settings.approve_peers(&library.folder.path, &None, plan, &library.private).unwrap());
+        let review = library.review(&settings, SkillSelection::All);
+        assert!(settings.install(&review, mode).is_empty());
+        assert_eq!(link.join("SKILL.md").is_file(), linked);
+    }
+}
+
+#[test]
 fn switching_documents_preserves_a_file_that_replaced_the_link_since_review() {
     let library = Library::new();
     let mut settings = Settings { instructions: Some("AGENTS.md".into()), ..Default::default() };
