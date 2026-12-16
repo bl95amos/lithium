@@ -61,6 +61,14 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
 /// with the protocol. The `<uid>` is there because other accounts may share the temporary directory. Where that path
 /// is too long to bind, the socket is in the home, which no other account can write to; a shorter place in a shared
 /// `/tmp` is one another account could take first.
+#[cfg(windows)]
+pub fn local_socket_path() -> PathBuf {
+    match std::env::var_os("LITHIUM_SOCKET").filter(|value| !value.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!(r"\\.\pipe\lithium-{}", LocalUser::current().0)),
+    }
+}
+
 #[cfg(unix)]
 pub fn local_socket_path() -> PathBuf {
     let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
@@ -156,19 +164,36 @@ pub fn started_as() -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalUser(pub u32);
+type UserId = u32;
+#[cfg(windows)]
+type UserId = String;
 
-#[cfg(unix)]
+/// On Windows, the user's SID, as `S-1-5-21-…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(unix, derive(Copy))]
+pub struct LocalUser(pub UserId);
+
 impl LocalUser {
+    #[cfg(unix)]
     pub fn current() -> Self {
         // SAFETY: geteuid takes no arguments, touches no memory, and cannot fail.
         Self(unsafe { libc::geteuid() })
     }
 
+    #[cfg(windows)]
+    pub fn current() -> Self {
+        Self(sid::of_this_process().expect("a process can read its own token"))
+    }
+
+    /// Whoever made the pipe, which for a client is whoever serves it.
+    #[cfg(windows)]
+    pub fn owning(pipe: &impl std::os::windows::io::AsRawHandle) -> io::Result<UserId> {
+        sid::owner_of(pipe.as_raw_handle())
+    }
+
     /// Each side checks its own connection before sending or reading anything: a socket's path proves nothing about who
     /// answers at it.
-    pub fn check_peer(self, peer: u32) -> io::Result<()> {
+    pub fn check_peer(self, peer: UserId) -> io::Result<()> {
         if peer == self.0 {
             return Ok(());
         }
@@ -181,16 +206,17 @@ impl LocalUser {
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
 /// across read and rename, since a lock on the replaced file stays with the old inode.
-#[cfg(unix)]
 pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Result<()>
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
     use std::fs::{DirBuilder, File, OpenOptions};
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-    DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+    let mut folder = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(folder.recursive(true), 0o700);
+    folder.recursive(true).create(state)?;
     let guard = File::open(state)?;
     guard.lock()?;
     let path = state.join("interface.json");
@@ -201,11 +227,87 @@ where
     };
     change(&mut settings);
     let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&incoming)?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.create(true).truncate(true).write(true).open(&incoming)?;
     let mut text = serde_json::to_vec_pretty(&settings)?;
     text.push(b'\n');
     file.write_all(&text)?;
     std::fs::rename(incoming, path)
+}
+
+#[cfg(windows)]
+mod sid {
+    use std::io;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(super) fn of_this_process() -> io::Result<String> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the current process's pseudo-handle needs no closing, and the token is written only on success.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0;
+        // SAFETY: given no buffer, it writes only the length it needs.
+        unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length) };
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        // SAFETY: the buffer holds `length` bytes, aligned for a TOKEN_USER.
+        let read = unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), length, &mut length) };
+        let read = if read == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+        // SAFETY: the token was opened above and is closed once.
+        unsafe { CloseHandle(token) };
+        read?;
+        // SAFETY: the buffer begins with the TOKEN_USER just read, whose SID points into the buffer.
+        text(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
+    }
+
+    pub(super) fn owner_of(handle: HANDLE) -> io::Result<String> {
+        let (mut owner, mut descriptor) = (null_mut(), null_mut());
+        let (group, dacl, sacl) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: the owner points into the descriptor, which is freed once the owner is read.
+        let failed = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                group,
+                dacl,
+                sacl,
+                &mut descriptor,
+            )
+        };
+        if failed != 0 {
+            return Err(io::Error::from_raw_os_error(failed as i32));
+        }
+        let owner = text(owner);
+        // SAFETY: the descriptor came from GetSecurityInfo and is freed once.
+        unsafe { LocalFree(descriptor) };
+        owner
+    }
+
+    fn text(sid: PSID) -> io::Result<String> {
+        let mut wide = null_mut();
+        // SAFETY: the string is written only on success.
+        if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the string ends at its first zero, and is freed once read.
+        let text = unsafe {
+            let length = (0..).take_while(|&at| *wide.add(at) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(wide, length))
+        };
+        // SAFETY: the string came from ConvertSidToStringSidW and is freed once.
+        unsafe { LocalFree(wide.cast()) };
+        Ok(text)
+    }
 }
 
 #[cfg(all(test, unix))]

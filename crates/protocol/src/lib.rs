@@ -59,11 +59,12 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
-pub use local::{
-    Home, LONGEST_SOCKET_PATH, LoginService, RESTART_PENDING, refuse_unread_settings, temporary_path_for_sockets,
-};
 #[cfg(unix)]
-pub use local::{LocalUser, edit_interface, local_socket_path, started_as};
+pub use local::started_as;
+pub use local::{
+    Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, edit_interface, local_socket_path,
+    refuse_unread_settings, temporary_path_for_sockets,
+};
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,

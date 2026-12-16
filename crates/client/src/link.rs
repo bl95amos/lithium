@@ -16,8 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf as Reader, OwnedWriteHalf as Writer};
+#[cfg(windows)]
+type Reader = tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>;
+#[cfg(windows)]
+type Writer = tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -47,10 +51,10 @@ pub(crate) fn asking(message: impl Into<ClientMessage>) -> ClientLine {
 }
 
 pub struct Link {
-    lines: Lines<BufReader<OwnedReadHalf>>,
+    lines: Lines<BufReader<Reader>>,
     /// Includes its hello.
     received: u64,
-    writer: OwnedWriteHalf,
+    writer: Writer,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
     /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
@@ -403,39 +407,7 @@ impl Link {
         hello_within: Duration,
         opening: &[u8],
     ) -> Result<(Self, Hello), ConnectFailure> {
-        let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
-                error.kind(),
-                format!(
-                    "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
-                     install`, or once, in a terminal, with `lithiumd`",
-                    path.display()
-                ),
-            )),
-            // The socket and the directories to it are this account's own wherever its daemon serves.
-            io::ErrorKind::PermissionDenied => ConnectFailure::Refused(io::Error::new(
-                error.kind(),
-                format!(
-                    "the socket at {} is not this account's to use, so another account may serve it: {error}",
-                    path.display()
-                ),
-            )),
-            _ => ConnectFailure::Unanswered(error),
-        })?;
-        let peer = stream.peer_cred().map_err(|error| {
-            let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
-            ConnectFailure::Unanswered(io::Error::new(error.kind(), reason))
-        })?;
-        user.check_peer(peer.uid()).map_err(|error| {
-            ConnectFailure::Refused(io::Error::new(
-                error.kind(),
-                format!(
-                    "the socket at {} is served by another account, so lithium will not use it: {error}",
-                    path.display()
-                ),
-            ))
-        })?;
-        let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = open(path, user).await?;
         let mut reader = BufReader::new(reader);
 
         let exchange = async {
@@ -741,7 +713,60 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<String> {
+#[cfg(unix)]
+async fn open(path: &Path, user: LocalUser) -> Result<(Reader, Writer), ConnectFailure> {
+    let stream = tokio::net::UnixStream::connect(path).await.map_err(|error| unreached(path, error))?;
+    served_by(path, user, stream.peer_cred().map(|peer| LocalUser(peer.uid())))?;
+    Ok(stream.into_split())
+}
+
+#[cfg(windows)]
+async fn open(path: &Path, user: LocalUser) -> Result<(Reader, Writer), ConnectFailure> {
+    let pipe =
+        tokio::net::windows::named_pipe::ClientOptions::new().open(path).map_err(|error| unreached(path, error))?;
+    served_by(path, user, LocalUser::owning(&pipe).map(LocalUser))?;
+    Ok(tokio::io::split(pipe))
+}
+
+fn unreached(path: &Path, error: io::Error) -> ConnectFailure {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
+            error.kind(),
+            format!(
+                "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
+                 install`, or once, in a terminal, with `lithiumd`",
+                path.display()
+            ),
+        )),
+        // The socket and the directories to it are this account's own wherever its daemon serves.
+        io::ErrorKind::PermissionDenied => ConnectFailure::Refused(io::Error::new(
+            error.kind(),
+            format!(
+                "the socket at {} is not this account's to use, so another account may serve it: {error}",
+                path.display()
+            ),
+        )),
+        _ => ConnectFailure::Unanswered(error),
+    }
+}
+
+fn served_by(path: &Path, user: LocalUser, peer: io::Result<LocalUser>) -> Result<(), ConnectFailure> {
+    let peer = peer.map_err(|error| {
+        let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
+        ConnectFailure::Unanswered(io::Error::new(error.kind(), reason))
+    })?;
+    user.check_peer(peer.0).map_err(|error| {
+        ConnectFailure::Refused(io::Error::new(
+            error.kind(),
+            format!(
+                "the socket at {} is served by another account, so lithium will not use it: {error}",
+                path.display()
+            ),
+        ))
+    })
+}
+
+async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -762,7 +787,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 }
 
 async fn receive(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    lines: &mut Lines<BufReader<Reader>>,
     mut received: u64,
     mut numbering: StreamNumbers,
     told: &Told,
@@ -792,7 +817,7 @@ async fn receive(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use lithium_testing::TestFolder;
