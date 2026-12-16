@@ -769,6 +769,14 @@ fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathB
     Ok((1..).map(named).find(|path| std::fs::symlink_metadata(path).is_err()).expect("there is a number nothing has"))
 }
 
+/// A path as Git prints it, in the bytes it is named by, which on Windows are UTF-8.
+pub(crate) fn os_string(bytes: Vec<u8>) -> OsString {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(bytes);
+    #[cfg(windows)]
+    return String::from_utf8_lossy(&bytes).into_owned().into();
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

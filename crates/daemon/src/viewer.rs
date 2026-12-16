@@ -5,7 +5,6 @@
 use lithium_protocol::Bytes;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// As T3 Code's viewer shows at most.
@@ -88,7 +87,7 @@ fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
 
 fn whole(real: &Path, most: u64, too_large: &str) -> Result<Vec<u8>, String> {
     // Not blocking, so that a named pipe is refused below rather than waited on.
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(real).map_err(|error| said(&error))?;
+    let file = lithium_protocol::unwaited(OpenOptions::new().read(true)).open(real).map_err(|error| said(&error))?;
     let metadata = file.metadata().map_err(|error| said(&error))?;
     if metadata.is_dir() {
         return Err("it is a folder".to_owned());

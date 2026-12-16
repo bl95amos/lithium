@@ -328,10 +328,13 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     });
     app.run()?;
     if reopen.get() {
-        use std::os::unix::process::CommandExt;
         let installer = lithium_update::Installer::of(Path::new("mise"), &program?)?;
-        let binary = installer.selected()?.1.join("bin/lithium");
-        return Err(std::process::Command::new(binary).exec().into());
+        let binary = installer.selected()?.1.join("bin").join(format!("lithium{}", std::env::consts::EXE_SUFFIX));
+        #[cfg(unix)]
+        return Err(std::os::unix::process::CommandExt::exec(&mut std::process::Command::new(binary)).into());
+        // Windows replaces no running program, so this one waits for the new one and ends as it does.
+        #[cfg(windows)]
+        std::process::exit(std::process::Command::new(binary).status()?.code().unwrap_or(1));
     }
     Ok(())
 }

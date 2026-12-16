@@ -98,10 +98,13 @@ pub struct Home(PathBuf);
 impl Home {
     pub fn of_this_user() -> io::Result<Self> {
         let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        let user_home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let home = variable("LITHIUM_HOME")
             .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".lithium")))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_HOME nor HOME is set"))?;
+            .or_else(|| Some(PathBuf::from(variable(user_home)?).join(".lithium")))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("neither LITHIUM_HOME nor {user_home} is set"))
+            })?;
         Ok(Self(std::path::absolute(home)?))
     }
 
@@ -143,21 +146,14 @@ pub fn refuse_unread_settings() -> Result<(), String> {
 
 /// The path as the shell found it, links and all, while it still leads to this program. Once an upgrade moves a link in
 /// it, as mise does for a version, this program's own path is returned instead.
-#[cfg(unix)]
 pub fn started_as() -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-    };
     let this = std::env::current_exe()?.canonicalize()?;
     let given = std::env::args_os().next().map(PathBuf::from).and_then(|given| {
-        if given.as_os_str().as_bytes().contains(&b'/') {
+        if given.parent().is_some_and(|folder| !folder.as_os_str().is_empty()) {
             std::path::absolute(given).ok()
         } else {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|folder| folder.join(&given))
-                .find(|path| executable(path))
+            let name = given.to_str()?;
+            std::env::split_paths(&std::env::var_os("PATH")?).find_map(|folder| program_in(&folder, name))
         }
     });
     Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
@@ -227,6 +223,32 @@ pub fn unfollowed(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptio
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW);
     options
+}
+
+/// Opens a pipe at the path without waiting for a writer. Windows has no pipes at paths.
+pub fn unwaited(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
+    options
+}
+
+/// The program `name` names in `folder`, as the system runs one from `PATH`.
+#[cfg(unix)]
+pub fn program_in(folder: &Path, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join(name);
+    std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0).then_some(path)
+}
+
+/// Windows runs a program by its name with each extension in `PATHEXT`, as `claude.cmd`.
+#[cfg(windows)]
+pub fn program_in(folder: &Path, name: &str) -> Option<PathBuf> {
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    extensions
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| folder.join(format!("{name}{extension}")))
+        .find(|path| path.is_file())
 }
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory

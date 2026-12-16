@@ -59,11 +59,10 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
-#[cfg(unix)]
-pub use local::started_as;
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, edit_interface, local_socket_path,
-    private_file, private_folder, refuse_unread_settings, temporary_path_for_sockets, unfollowed,
+    private_file, private_folder, program_in, refuse_unread_settings, started_as, temporary_path_for_sockets,
+    unfollowed, unwaited,
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{

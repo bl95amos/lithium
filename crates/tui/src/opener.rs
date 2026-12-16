@@ -11,10 +11,15 @@ pub struct EditorFailure(pub String);
 /// The file an editor had, once it ends however it ends, since it may have written the file before it failed.
 pub struct EditorExited(pub PathBuf);
 
-/// With the desktop's own opener, `open` on macOS and `xdg-open` elsewhere, apart from the interface, which waits for
-/// nothing. Its end is collected, so that it leaves no process behind.
+/// With the desktop's own opener, `open` on macOS, Windows' `explorer.exe` on Windows and in WSL, and `xdg-open`
+/// elsewhere, apart from the interface, which waits for nothing. Its end is collected, so that it leaves no process
+/// behind.
 pub fn browse(address: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let opener = match () {
+        () if cfg!(target_os = "macos") => "open",
+        () if cfg!(windows) || std::env::var_os("WSL_DISTRO_NAME").is_some() => "explorer.exe",
+        () => "xdg-open",
+    };
     let started =
         Command::new(opener).arg(address).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let mut child = started.map_err(|error| format!("{opener} could not be started: {error}"))?;
