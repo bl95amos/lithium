@@ -61,6 +61,7 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
 /// with the protocol. The `<uid>` is there because other accounts may share the temporary directory. Where that path
 /// is too long to bind, the socket is in the home, which no other account can write to; a shorter place in a shared
 /// `/tmp` is one another account could take first.
+#[cfg(unix)]
 pub fn local_socket_path() -> PathBuf {
     let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(path) = variable("LITHIUM_SOCKET") {
@@ -76,6 +77,7 @@ pub fn local_socket_path() -> PathBuf {
 }
 
 /// Unlike [`LONGEST_SOCKET_PATH`], this is the limit of the system the program runs on.
+#[cfg(unix)]
 fn can_be_bound(path: &Path) -> bool {
     let with_zero = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
     path.as_os_str().len() < with_zero
@@ -133,6 +135,7 @@ pub fn refuse_unread_settings() -> Result<(), String> {
 
 /// The path as the shell found it, links and all, while it still leads to this program. Once an upgrade moves a link in
 /// it, as mise does for a version, this program's own path is returned instead.
+#[cfg(unix)]
 pub fn started_as() -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -152,9 +155,11 @@ pub fn started_as() -> io::Result<PathBuf> {
     Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalUser(pub u32);
 
+#[cfg(unix)]
 impl LocalUser {
     pub fn current() -> Self {
         // SAFETY: geteuid takes no arguments, touches no memory, and cannot fail.
@@ -176,6 +181,7 @@ impl LocalUser {
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
 /// across read and rename, since a lock on the replaced file stays with the old inode.
+#[cfg(unix)]
 pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Result<()>
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
@@ -202,7 +208,7 @@ where
     std::fs::rename(incoming, path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

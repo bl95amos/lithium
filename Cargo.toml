@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
+getrandom = { version = "0.3.4", features = ["std"] }
 jiff = "1.0.3"
 # Watches the folder Omarchy keeps its current theme in, on Linux, the only system Omarchy runs on.
 inotify = { version = "0.11.5", default-features = false }
