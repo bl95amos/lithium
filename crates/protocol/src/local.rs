@@ -204,19 +204,41 @@ impl LocalUser {
     }
 }
 
+/// A folder only this user may enter. On Windows, one in the user's own profile already is.
+pub fn private_folder() -> std::fs::DirBuilder {
+    #[cfg_attr(windows, expect(unused_mut, reason = "only Unix sets a mode"))]
+    let mut folder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder
+}
+
+/// A file only this user may read. On Windows, one in the user's own profile already is.
+pub fn private_file() -> std::fs::OpenOptions {
+    #[cfg_attr(windows, expect(unused_mut, reason = "only Unix sets a mode"))]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Refuses a link at the path itself. Windows has no such refusal, and lets only those allowed to make links.
+pub fn unfollowed(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW);
+    options
+}
+
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
 /// across read and rename, since a lock on the replaced file stays with the old inode.
 pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Result<()>
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
-    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::fs::File;
     use std::io::Write;
 
-    let mut folder = DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(folder.recursive(true), 0o700);
-    folder.recursive(true).create(state)?;
+    private_folder().recursive(true).create(state)?;
     let guard = File::open(state)?;
     guard.lock()?;
     let path = state.join("interface.json");
@@ -227,10 +249,7 @@ where
     };
     change(&mut settings);
     let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.create(true).truncate(true).write(true).open(&incoming)?;
+    let mut file = private_file().create(true).truncate(true).write(true).open(&incoming)?;
     let mut text = serde_json::to_vec_pretty(&settings)?;
     text.push(b'\n');
     file.write_all(&text)?;

@@ -63,7 +63,7 @@ pub use linear::{
 pub use local::started_as;
 pub use local::{
     Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, edit_interface, local_socket_path,
-    refuse_unread_settings, temporary_path_for_sockets,
+    private_file, private_folder, refuse_unread_settings, temporary_path_for_sockets, unfollowed,
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{

@@ -10,7 +10,6 @@ use opentui::input::{KeyEventKind, MouseButton, MouseEventKind};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::io::{self, IsTerminal};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
@@ -38,7 +37,7 @@ pub fn connect(
     match ask()? {
         None => Ok(None),
         Some(Startup::Manual) => {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+            lithium_client::local::private_folder().recursive(true).create(state)?;
             println!("Run lithiumd in a separate terminal, then run lithium here.");
             Ok(None)
         }

@@ -4,6 +4,6 @@
 #[cfg(unix)]
 pub use lithium_protocol::started_as;
 pub use lithium_protocol::{
-    Home, LoginService, RESTART_PENDING, edit_interface, local_socket_path, log_panics_by_place_only,
+    Home, LoginService, RESTART_PENDING, edit_interface, local_socket_path, log_panics_by_place_only, private_folder,
     refuse_unread_settings,
 };
