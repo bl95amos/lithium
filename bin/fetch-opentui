@@ -56,7 +56,11 @@ if [ "$actual" != "$sha256" ]; then
     exit 1
 fi
 
-unzip -q "$work/$archive" -d "$work/unpacked"
+case "$platform" in
+    # Git's sh on Windows has no unzip, and its tar reads no zip, where Windows' own does.
+    windows-x64) mkdir "$work/unpacked" && "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$work/$archive" -C "$work/unpacked" ;;
+    *) unzip -q "$work/$archive" -d "$work/unpacked" ;;
+esac
 printf '%s\n' "$stamp" >"$work/unpacked/.archive"
 mkdir -p "$root/.native"
 rm -rf "$destination"
