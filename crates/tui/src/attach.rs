@@ -136,7 +136,7 @@ fn words(text: &str) -> Option<Vec<String>> {
     while let Some(character) = characters.next() {
         match (quote, character) {
             (Some(open), _) if character == open => quote = None,
-            (Some('"') | None, '\\') => {
+            (Some('"') | None, '\\') if cfg!(unix) => {
                 word.push(characters.next()?);
                 in_word = true;
             }
