@@ -345,7 +345,7 @@ impl Git {
         if git.code != Some(0) {
             return false;
         }
-        let Ok(directory) = std::fs::canonicalize(git.value()) else { return false };
+        let Ok(directory) = lithium_protocol::canonical(git.value()) else { return false };
         if directory != common
             && !directory.starts_with(common.join("worktrees"))
             && !directory.starts_with(common.join("modules"))

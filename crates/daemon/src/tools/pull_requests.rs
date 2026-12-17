@@ -264,7 +264,7 @@ async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Res
     let home = PathBuf::from(thread.folder());
     let Some(folder) = folder else { return Ok(home) };
     let invalid_root = || invalid("Pass the root of a Git checkout or worktree as `folder`.");
-    let path = std::fs::canonicalize(home.join(folder)).map_err(|_| invalid_root())?;
+    let path = lithium_protocol::canonical(home.join(folder)).map_err(|_| invalid_root())?;
     if folder.trim().is_empty() || !path.join(".git").exists() {
         return Err(invalid_root());
     }

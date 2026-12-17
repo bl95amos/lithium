@@ -279,7 +279,12 @@ async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
     let mut client = Client::join(&path.0).await;
     let thread = start_in_worktree(&mut client, &project, None).await;
     let worktree = PathBuf::from(&thread.folder);
-    std::fs::remove_dir_all(&worktree).unwrap();
+    // Windows keeps a folder while a program the daemon started still has a file in it open.
+    let hung = std::time::Instant::now() + HUNG;
+    while let Err(error) = std::fs::remove_dir_all(&worktree) {
+        assert!(std::time::Instant::now() < hung, "the worktree stayed: {error}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let not_removed = delete(&mut client, thread.id, true).await;
 

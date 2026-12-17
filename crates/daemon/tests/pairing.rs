@@ -595,7 +595,7 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
     assert_eq!(made(MachineKind::Both), MachinesAnswer::Kind { machine: None, kind: MachineKind::Both });
     let again = Client::project(&path.0, project).await;
 
-    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let name = folder.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap().to_owned();
     let bare =
         Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
     assert_eq!(as_worker, bare);
@@ -653,7 +653,7 @@ async fn a_home_moved_arrives_whole_and_the_folder_left_is_a_checkout_that_keeps
 
     assert_eq!((moved.title.as_str(), &moved.defaults, &moved.actions), ("Atlas", &defaults, &vec![setup]));
     assert!(!moved.checkout, "{moved:?}");
-    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let name = folder.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap().to_owned();
     let bare =
         Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
     assert_eq!(left_as, bare);
