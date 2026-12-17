@@ -722,8 +722,13 @@ async fn open(path: &Path, user: LocalUser) -> Result<(Reader, Writer), ConnectF
 
 #[cfg(windows)]
 async fn open(path: &Path, user: LocalUser) -> Result<(Reader, Writer), ConnectFailure> {
-    let pipe =
-        tokio::net::windows::named_pipe::ClientOptions::new().open(path).map_err(|error| unreached(path, error))?;
+    let pipe = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            // 231 is ERROR_PIPE_BUSY. Every instance is taken until the daemon makes the next one.
+            Err(error) if error.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(10)).await,
+            opened => break opened.map_err(|error| unreached(path, error))?,
+        }
+    };
     served_by(path, user, LocalUser::owning(&pipe).map(LocalUser))?;
     Ok(tokio::io::split(pipe))
 }

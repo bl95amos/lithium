@@ -71,7 +71,15 @@ async fn bridged() -> ExitCode {
         return failed(UNREACHED);
     };
     let token = std::env::var(TOKEN).ok().and_then(|token| token.parse().ok());
-    let opened = tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
+    let opened = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&socket) {
+            // 231 is ERROR_PIPE_BUSY. Every instance is taken until the daemon makes the next one.
+            Err(error) if error.raw_os_error() == Some(231) => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            opened => break opened,
+        }
+    };
     let Ok(pipe) = opened.and_then(|pipe| LocalUser::current().check_peer(LocalUser::owning(&pipe)?).map(|()| pipe))
     else {
         return failed(UNREACHED);
