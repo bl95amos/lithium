@@ -10,7 +10,7 @@ mod translate;
 mod usage;
 mod write;
 
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -112,7 +112,7 @@ const USAGE_WITHIN: Duration = Duration::from_secs(30);
 const USAGE_MOST: usize = 64 * 1024;
 
 async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
-    let mut command = Command::new(program);
+    let mut command = Command::new(required_program("Antigravity", program).unwrap_or_else(|_| program.into()));
     command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Asked in the background, it is never to update itself.
@@ -291,7 +291,7 @@ impl Antigravity {
 
     pub fn installed() -> Self {
         let agy = Self::spawning(|| {
-            let mut agy = Command::new("agy");
+            let mut agy = Command::new(required_program("Antigravity", "agy").unwrap_or_else(|_| "agy".into()));
             agy.arg("acp");
             agy
         });

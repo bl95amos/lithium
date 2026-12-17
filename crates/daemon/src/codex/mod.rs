@@ -7,7 +7,7 @@ mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{LaunchSetup, Setup};
+use crate::accounts::{LaunchSetup, Setup, required_program};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
@@ -147,7 +147,7 @@ impl Codex {
     /// The user's own program, run as the user runs it, so it gets the daemon's whole environment.
     pub fn installed() -> Self {
         let codex = || {
-            let mut codex = Command::new("codex");
+            let mut codex = Command::new(required_program("Codex", "codex").unwrap_or_else(|_| "codex".into()));
             codex.arg("app-server");
             codex
         };
