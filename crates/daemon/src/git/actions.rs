@@ -599,7 +599,7 @@ mod tests {
         let directory = TestDirectory::new();
         let folder = directory.beside("merging");
         std::fs::create_dir_all(&folder).unwrap();
-        let folder = std::fs::canonicalize(folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
         git(&folder, &["init", "--quiet", "--initial-branch=main"]);
         git(&folder, &["config", "user.name", "Test"]);
         git(&folder, &["config", "user.email", "test@example.com"]);
@@ -634,7 +634,7 @@ mod tests {
         let directory = TestDirectory::new();
         let root = directory.beside("pushed");
         std::fs::create_dir_all(root.join("folder")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
         let (remote, folder) = (root.join("remote.git"), root.join("folder"));
         git(&root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
         git(&folder, &["init", "--quiet", "--initial-branch=main"]);

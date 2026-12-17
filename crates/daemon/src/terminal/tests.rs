@@ -21,7 +21,7 @@ impl Scratch {
     fn new() -> Self {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
-        let folder = std::fs::canonicalize(&directory.0).unwrap();
+        let folder = lithium_protocol::canonical(&directory.0).unwrap();
         Self { directory, folder }
     }
 
@@ -82,7 +82,7 @@ impl Watching {
     }
 }
 
-async fn ids(watching: &mut Watching, label: &str) -> Vec<libc::pid_t> {
+async fn ids(watching: &mut Watching, label: &str) -> Vec<u32> {
     let marked = format!("{label} ");
     let shown =
         watching.until(|shown| shown.lines().any(|line| line.starts_with(&marked) && line.ends_with('.'))).await;
@@ -94,9 +94,14 @@ fn shows(terminal: &Terminal, holds: impl Fn(&str) -> bool) -> bool {
     matches!(&terminal.shared.lock().stage, Stage::Running(live) if holds(&live.screen.contents()))
 }
 
-fn gone(pid: libc::pid_t) -> bool {
+fn gone(pid: u32) -> bool {
+    #[cfg(unix)]
     // SAFETY: a signal of 0 is never sent; kill touches no memory.
-    unsafe { libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    return unsafe {
+        libc::kill(pid as libc::pid_t, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    #[cfg(windows)]
+    !lithium_testing::running(pid)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -107,9 +112,11 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
-    following.type_in(b"echo \"in $(pwd) as $TERM $COLORTERM\".\r", false);
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    following.type_in(format!("echo \"in $({pwd}) as $TERM $COLORTERM\".\r").as_bytes(), false);
 
-    let expected = format!("in {} as xterm-256color truecolor.", scratch.folder.display());
+    let folder = lithium_testing::slashed(&scratch.folder.display().to_string());
+    let expected = format!("in {folder} as xterm-256color truecolor.");
     watching.until(|shown| shown.lines().any(|line| line == expected)).await;
     assert_eq!(told.recv_timeout(HUNG), Ok(true));
     drop((following, terminal));
@@ -191,6 +198,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     assert!(state.followers.iter().all(|follower| follower.last.is_none()), "a last screen outlived its handing on");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     let scratch = Scratch::new();
@@ -251,8 +259,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     watching.ended().await;
 
     let survived = !gone(left);
-    // SAFETY: kill takes integers; the process is the test's, alive a moment ago.
-    unsafe { libc::kill(left, libc::SIGKILL) };
+    lithium_testing::kill(left);
     assert!(survived, "the process that left the session was ended");
 }
 
@@ -271,7 +278,8 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     assert_eq!(ids(&mut watching, "wide").await, [30, 100]);
     assert!(!watching.screen.contents().lines().any(|line| line == "not a reply."), "a reply reached the shell");
     drop(first);
-    second.type_in(b"echo \"narrow $(stty size).\"\r", false);
+    // Git's sh on Windows can lose the first key typed as its terminal is resized.
+    second.type_in(b" echo \"narrow $(stty size).\"\r", false);
     assert_eq!(ids(&mut watching, "narrow").await, [20, 60]);
 }
 

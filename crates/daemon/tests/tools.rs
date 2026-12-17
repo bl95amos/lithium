@@ -104,15 +104,18 @@ while read -r _; do :; done
 
 fn stand_in(script: &'static str, path: &SocketPath) -> impl Fn() -> Command + Send + Sync + 'static {
     let options = options_file(path);
+    // Git's sh takes a path apart only at `/`.
+    #[cfg(windows)]
+    let options = options.to_str().unwrap().replace('\\', "/");
     move || {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", script, "stand-in"]).arg(&options);
         command
     }
 }
 
 fn options_file(path: &SocketPath) -> PathBuf {
-    path.0.with_file_name("options")
+    path.folder().join("options")
 }
 
 fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
@@ -973,14 +976,13 @@ async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Br
 
 /// Returns the file made once the checkout has begun, and the file it then waits for.
 fn slow_checkout(path: &SocketPath, repository: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-    let (began, release) = (path.0.with_file_name("checking-out"), path.0.with_file_name("release"));
+    let (began, release) = (path.folder().join("checking-out"), path.folder().join("release"));
     // Ends too once the test's folder is gone, as when the test fails before it releases the checkout.
-    let beside = path.0.parent().unwrap();
+    let beside = path.folder();
     let hook = repository.join(".git/hooks/post-checkout");
     let waits = format!("while [ ! -e '{}' ] && [ -d '{}' ]; do sleep 0.05; done", release.display(), beside.display());
     std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n{waits}\n", began.display())).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    lithium_testing::runnable(&hook);
     (began, release)
 }
 
@@ -1477,7 +1479,9 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
     let LinearAnswer::Status { status } = bound else { panic!("not bound: {bound:?}") };
     assert_eq!(status.bindings[0].teams, ["OPS", "ENG"], "{status:?}");
     assert!(!line.contains(LINEAR_KEY), "the client was sent the key: {line}");
+    #[cfg(unix)]
     let kept = path.state().join("linear.json");
+    #[cfg(unix)]
     assert_eq!(
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept).unwrap().permissions()) & 0o777,
         0o600

@@ -238,7 +238,7 @@ fn overlapping_requests_are_each_answered_under_their_own_ticket_a_refusal_inclu
         let said = match response {
             Response::Thread(ThreadResponse::Opened(id)) => {
                 let fork = client.daemons.thread(ThreadAt::new(Machine::HERE, id)).unwrap();
-                fork.folder.rsplit('/').next().unwrap().to_owned()
+                fork.folder.rsplit(std::path::MAIN_SEPARATOR).next().unwrap().to_owned()
             }
             Response::Refused(_) => "refused".to_owned(),
             other => panic!("{other:?} answered nothing asked"),

@@ -122,7 +122,6 @@ mod tests {
     use crate::watch;
     use lithium_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -160,10 +159,9 @@ esac
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         git(&folder, &["init", "--quiet"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        lithium_testing::program(&bin, "gh", GH);
         std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let path = lithium_testing::path_with(&bin);
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());

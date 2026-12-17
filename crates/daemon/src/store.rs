@@ -860,6 +860,7 @@ pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use lithium_testing::TestFolder;
@@ -883,6 +884,7 @@ pub(crate) mod tests {
             self.1.path().join(name)
         }
 
+        #[cfg(unix)]
         #[track_caller]
         pub(crate) fn socket(&self, inside: &str) -> PathBuf {
             self.1.socket(inside)
@@ -1239,12 +1241,14 @@ pub(crate) mod tests {
     }
 
     /// A child held between its fork and its exec, holding a copy of every descriptor the process had as it forked.
+    #[cfg(unix)]
     struct Starting {
         forked: [libc::c_int; 2],
         go: [libc::c_int; 2],
         status: std::thread::JoinHandle<io::Result<std::process::ExitStatus>>,
     }
 
+    #[cfg(unix)]
     impl Starting {
         fn new() -> Self {
             use std::os::unix::process::CommandExt;
@@ -1280,6 +1284,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
         let first = Store::open(directory).unwrap();
         let starting = Starting::new();
@@ -1290,6 +1295,7 @@ pub(crate) mod tests {
         reopened
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
@@ -1307,6 +1313,7 @@ pub(crate) mod tests {
         assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
         let directory = TestDirectory::new();

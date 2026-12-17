@@ -785,9 +785,11 @@ dependencies = [
 name = "lithium-testing"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "lithium-protocol",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

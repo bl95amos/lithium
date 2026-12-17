@@ -388,7 +388,7 @@ mod tests {
         std::fs::create_dir_all(&long).unwrap();
         std::os::unix::fs::symlink(&long, own.0.join("link")).unwrap();
         let places = || [own.0.join("link"), PathBuf::from("/")];
-        let in_long = std::fs::canonicalize(&long).unwrap().join("sockets");
+        let in_long = canonical(&long).unwrap().join("sockets");
         let room = LONGEST_SOCKET_PATH - in_long.as_os_str().len();
 
         assert_eq!(first_with_room(places(), "sockets", room).unwrap(), in_long);

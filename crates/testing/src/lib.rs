@@ -88,7 +88,112 @@ impl TestFolder {
                 self.room,
             );
         }
+        #[cfg(windows)]
+        return PathBuf::from(format!(r"\\.\pipe\{}-{inside}", self.path.file_name().unwrap().display()));
+        #[cfg(unix)]
         self.path.join(inside)
+    }
+}
+
+/// For a script Git runs itself, as a hook or a helper. Git for Windows gives each to its own `sh`, whatever its mode.
+pub fn runnable(script: &Path) {
+    #[cfg(unix)]
+    std::fs::set_permissions(script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("the script may run");
+    #[cfg(windows)]
+    let _ = script;
+}
+
+/// Whether the process is there, running or waiting to be reaped.
+pub fn running(process: u32) -> bool {
+    #[cfg(unix)]
+    // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
+    return unsafe { libc::kill(process as libc::pid_t, 0) } == 0;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        // SAFETY: OpenProcess takes integers, and the handle it returns is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+            let running = !handle.is_null() && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            CloseHandle(handle);
+            running
+        }
+    }
+}
+
+/// Starts the program so that [`stop`] can ask it to stop.
+pub fn stoppable(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+    );
+    command
+}
+
+/// Asks the program to stop, as a signal does on Unix and Ctrl-Break does on Windows.
+pub fn stop(child: &std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: kill takes integers.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    // SAFETY: the call takes integers, and the program heads a group of its own, as `stoppable` starts it.
+    unsafe {
+        windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+            windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+            child.id(),
+        );
+    }
+}
+
+/// Ends the process at once, as `kill -9` does.
+pub fn kill(process: u32) {
+    #[cfg(unix)]
+    // SAFETY: kill takes integers.
+    unsafe {
+        libc::kill(process as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        // SAFETY: OpenProcess takes integers, and the handle it returns is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, process);
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// `PATH` with `folder` before the rest.
+pub fn path_with(folder: &Path) -> std::ffi::OsString {
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(folder.to_owned()).chain(std::env::split_paths(&rest)))
+        .expect("no folder's name holds what parts PATH")
+}
+
+/// A stand-in for a program, which runs `script` in `sh`. Windows runs no script by its first line, so a command file
+/// of the program's name there hands the script to the `sh` that comes with Git.
+pub fn program(folder: &Path, name: &str, script: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = folder.join(name);
+        std::fs::write(&path, script).expect("the stand-in is written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("the stand-in may run");
+        path
+    }
+    #[cfg(windows)]
+    {
+        let sh = git().join(r"bin\sh.exe");
+        std::fs::write(folder.join(name), script).expect("the stand-in is written");
+        let path = folder.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@\"{}\" \"%~dpn0\" %*\r\n", sh.display())).expect("the stand-in is written");
+        path
     }
 }
 
@@ -97,8 +202,58 @@ impl TestFolder {
 /// the kernel has echoed what was typed before the shell started, so what the command writes would follow the prompt
 /// on its line.
 pub fn shell(home: &Path) -> Vec<String> {
-    let home = format!("HOME={}", home.display());
-    ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"].map(str::to_owned).into()
+    #[cfg(windows)]
+    return [
+        sh().display().to_string(),
+        "-c".to_owned(),
+        r#"HOME=$0 ENV= HISTFILE=/dev/null PS1= exec /bin/sh "$@""#.to_owned(),
+        home.display().to_string(),
+    ]
+    .into();
+    #[cfg(unix)]
+    {
+        let home = format!("HOME={}", home.display());
+        ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"].map(str::to_owned).into()
+    }
+}
+
+/// `sh`, which on Windows is Git's, started by the path that puts Git's Unix tools on its own `PATH`.
+pub fn sh() -> PathBuf {
+    #[cfg(unix)]
+    return "sh".into();
+    #[cfg(windows)]
+    git().join(r"bin\sh.exe")
+}
+
+/// One of the Unix tools, which on Windows are Git's.
+pub fn tool(name: &str) -> PathBuf {
+    #[cfg(unix)]
+    return name.into();
+    #[cfg(windows)]
+    git().join(r"usr\bin").join(format!("{name}.exe"))
+}
+
+/// How the system words a program's exit with `code`.
+pub fn exit(code: i32) -> String {
+    format!("exit {}: {code}", if cfg!(windows) { "code" } else { "status" })
+}
+
+/// The path as Git prints it, and as Git's settings and `sh` take it.
+pub fn slashed(path: &str) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() }
+}
+
+/// Begins a stand-in's script. `pid` names a process as the system does, and `here` the folder as the system writes it.
+pub const NAMING: &str =
+    r#"pid() { cat "/proc/$1/winpid" 2> /dev/null || echo "$1"; }; here() { pwd -W 2> /dev/null || pwd; }; "#;
+
+/// Where Git for Windows is installed, whose `sh` and `env` stand in for the system's.
+#[cfg(windows)]
+fn git() -> PathBuf {
+    let places = std::env::var_os("PATH").expect("PATH is set");
+    let command =
+        std::env::split_paths(&places).find(|place| place.join("git.exe").exists()).expect("Git is installed");
+    command.parent().expect("Git is in a folder of its own").to_owned()
 }
 
 /// A folder that cannot be removed at once gets back the permissions a test may have taken, and removal is retried
@@ -121,6 +276,11 @@ impl Drop for TestFolder {
             None => "it was removed once every folder in it was writable and nothing wrote in it".to_owned(),
             Some(error) => format!("it is left: {error}"),
         };
+        // Windows removes no folder a program still runs in, which writes nothing there.
+        #[cfg(windows)]
+        if last.is_none() && first.raw_os_error() == Some(32) {
+            return;
+        }
         let said = format!("the test's folder {} could not be removed at once: {first}; {then}", folder.display());
         if !std::thread::panicking() {
             panic!("{said}");
@@ -164,7 +324,7 @@ mod tests {
 
         #[cfg(unix)]
         assert_eq!(mode, 0o700);
-        assert_eq!(std::fs::canonicalize(path.parent().unwrap()).unwrap(), path.parent().unwrap());
+        assert_eq!(lithium_protocol::canonical(path.parent().unwrap()).unwrap(), path.parent().unwrap());
         assert!(!path.exists(), "the folder is left");
     }
 }

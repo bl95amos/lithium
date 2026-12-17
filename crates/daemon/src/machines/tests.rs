@@ -2,7 +2,9 @@ use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
 use lithium_protocol::machines::{MachineKind, Member};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 
 struct Daemon {
@@ -176,6 +178,7 @@ async fn removing_a_machine_takes_it_out_of_the_group() {
     assert!(matches!(target.ask(forget("Framework")).await, MachinesAnswer::Refused { .. }));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_machines_files_are_the_users_alone() {
     let (target, caller, _) = paired().await;

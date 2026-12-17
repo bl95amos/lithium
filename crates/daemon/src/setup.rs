@@ -326,7 +326,7 @@ mod tests {
     fn setting_up(runtime: &Runtime, directory: &TestDirectory, command: &str) -> (Arc<Daemon>, String) {
         let repository = directory.beside("repository");
         std::fs::create_dir_all(&repository).unwrap();
-        let repository = std::fs::canonicalize(repository).unwrap();
+        let repository = lithium_protocol::canonical(repository).unwrap();
         git(&repository, &["init", "--quiet"]);
         let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
         git(&repository, &[&identity[..], &["commit", "--quiet", "--allow-empty", "-m", "First"]].concat());

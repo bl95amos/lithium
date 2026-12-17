@@ -60,7 +60,7 @@ impl Terminals {
         Self::running(Shell::Given(argv))
     }
 
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     fn asked_to_end_within(self, asked_to_end: std::time::Duration) -> Self {
         Self { groups: Groups::asked_to_end_within(asked_to_end), ..self }
     }

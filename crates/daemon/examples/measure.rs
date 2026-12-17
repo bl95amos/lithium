@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Linux's default `vm.dirty_expire_centisecs`.
 const WRITEBACK: Duration = Duration::from_secs(30);
@@ -173,7 +172,10 @@ async fn write_back(threads: PathBuf) {
 }
 
 async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> std::io::Result<Thread> {
-    let (reader, mut writer) = UnixStream::connect(socket).await?.into_split();
+    #[cfg(unix)]
+    let (reader, mut writer) = tokio::net::UnixStream::connect(socket).await?.into_split();
+    #[cfg(windows)]
+    let (reader, mut writer) = tokio::io::split(tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?);
     let mut lines = BufReader::new(reader).lines();
     let mut next = async || -> std::io::Result<String> {
         lines.next_line().await?.ok_or(std::io::ErrorKind::UnexpectedEof.into())
@@ -418,5 +420,14 @@ mod counter {
         }
         // SAFETY: the call succeeded, so it filled the structure.
         Ok(unsafe { usage.assume_init() }.ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(windows)]
+mod counter {
+    pub const DESCRIPTION: &str = "not counted on Windows";
+
+    pub fn bytes_written() -> std::io::Result<u64> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }

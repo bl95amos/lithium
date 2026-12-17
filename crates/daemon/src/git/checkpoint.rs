@@ -266,7 +266,7 @@ mod tests {
 
     fn repository(directory: &TestDirectory) -> (PathBuf, PathBuf) {
         std::fs::create_dir_all(directory.0.join("work")).unwrap();
-        let top = std::fs::canonicalize(&directory.0).unwrap();
+        let top = lithium_protocol::canonical(&directory.0).unwrap();
         git(&top, &["init", "--quiet", "--initial-branch=main"]);
         for (path, text) in [("outside.txt", "outside\n"), ("work/kept.txt", "kept\n"), (".gitignore", "*.log\n")] {
             std::fs::write(top.join(path), text).unwrap();

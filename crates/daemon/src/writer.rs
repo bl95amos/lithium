@@ -188,20 +188,17 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use lithium_protocol::ModelList;
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
 
     fn claude_stand_in(directory: &TestDirectory, launching: LaunchSetup) -> (Writer, PathBuf) {
         let bin = directory.beside("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let claude = bin.join("claude");
         let script = concat!(
             "#!/bin/sh\nfor argument in \"$@\"; do printf '[%s]' \"$argument\" >> \"$0.args\"; done\ncat > /dev/null\n",
             "echo '[{\"type\":\"system\"},{\"type\":\"result\",\"result\":\"Done.\",",
             "\"structured_output\":{\"subject\":\"Add the greeting\",\"body\":\"\"}}]'\n",
         );
-        std::fs::write(&claude, script).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        lithium_testing::program(&bin, "claude", script);
+        let path = lithium_testing::path_with(&bin);
         let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let chosen = Chosen { agent: "claude".to_owned(), model: None, options: Options::new() };
         let unlisted =

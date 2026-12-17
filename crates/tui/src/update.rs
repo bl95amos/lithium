@@ -196,7 +196,7 @@ fn ask(question: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;

@@ -124,7 +124,7 @@ fn said(error: &io::Error) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use lithium_testing::TestFolder;

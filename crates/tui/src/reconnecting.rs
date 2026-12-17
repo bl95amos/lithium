@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_client::link::Link;
@@ -65,7 +67,7 @@ impl Places {
 
     /// Canonical, as the daemon names it.
     fn folder(&self) -> String {
-        let folder = std::fs::canonicalize(self.directory.0.join("folder")).unwrap();
+        let folder = lithium_protocol::canonical(self.directory.0.join("folder")).unwrap();
         folder.into_os_string().into_string().unwrap()
     }
 }

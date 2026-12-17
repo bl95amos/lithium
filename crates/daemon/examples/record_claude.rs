@@ -23,7 +23,6 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 
 fn main() -> ExitCode {
@@ -127,7 +126,11 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
 async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let Session { folder, prompt, mode, mut interrupt, mut turns } = session;
     let failed = |error: std::io::Error| error.to_string();
-    let (reader, mut writer) = UnixStream::connect(socket).await.map_err(failed)?.into_split();
+    #[cfg(unix)]
+    let (reader, mut writer) = tokio::net::UnixStream::connect(socket).await.map_err(failed)?.into_split();
+    #[cfg(windows)]
+    let (reader, mut writer) =
+        tokio::io::split(tokio::net::windows::named_pipe::ClientOptions::new().open(socket).map_err(failed)?);
     let mut lines = BufReader::new(reader).lines();
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
@@ -269,11 +272,18 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
 }
 
 fn find_on_path(name: &str) -> Option<String> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|folder: PathBuf| folder.join(name))
         .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+            std::fs::metadata(path).is_ok_and(|file| {
+                #[cfg(unix)]
+                let runs = file.permissions().mode() & 0o111 != 0;
+                #[cfg(windows)]
+                let runs = true;
+                file.is_file() && runs
+            })
         })?
         .into_os_string()
         .into_string()

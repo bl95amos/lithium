@@ -15,8 +15,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+type OwnedReadHalf = tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>;
+#[cfg(windows)]
+type OwnedWriteHalf = tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>;
 
 /// No claim of how fast the daemon is: it must outlast an interrupted agent's stopping, in which the daemon may send
 /// nothing, and a refused start's every `git`.
@@ -37,9 +41,14 @@ impl SocketPath {
         Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
+    /// Where the socket is on Unix, and everything else a test keeps.
+    pub fn folder(&self) -> &Path {
+        self.2.path()
+    }
+
     /// Beside the socket, so that no test makes or reads the user's own.
     pub fn home(&self) -> PathBuf {
-        self.0.parent().unwrap().join("lithium")
+        self.folder().join("lithium")
     }
 
     pub fn state(&self) -> PathBuf {
@@ -50,13 +59,11 @@ impl SocketPath {
     /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
     /// programs, signed in as the user.
     pub fn without_providers(&self) -> std::ffi::OsString {
-        use std::os::unix::fs::PermissionsExt;
-        let stand_ins = self.0.parent().unwrap().join("providers");
+        let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
             for program in ["node", "codex", "agy"] {
-                std::fs::write(stand_ins.join(program), "#!/bin/sh\nexit 1\n").unwrap();
-                std::fs::set_permissions(stand_ins.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+                lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }
         let rest = std::env::var_os("PATH").unwrap_or_default();
@@ -93,7 +100,7 @@ pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketA
 
 /// `sh` with its home beside the socket.
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
-    let home = path.0.parent().unwrap().join("home");
+    let home = path.folder().join("home");
     std::fs::create_dir_all(&home).unwrap();
     Terminals::with_shell(lithium_testing::shell(&home))
 }
@@ -204,7 +211,7 @@ pub fn ending(task: &Task) -> (TaskStatus, &str) {
 }
 
 pub fn temp_folder() -> String {
-    std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
+    lithium_protocol::canonical(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
 }
 
 /// Replies are kept until asked for, and what came meanwhile until read, so that a test reads the replies it waits
@@ -248,7 +255,16 @@ pub enum Heard {
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
-        let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
+        #[cfg(unix)]
+        let (reader, writer) = tokio::net::UnixStream::connect(path).await.expect("connect").into_split();
+        #[cfg(windows)]
+        let (reader, writer) = loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+                // 231 is ERROR_PIPE_BUSY. Every instance is taken until the daemon makes the next one.
+                Err(error) if error.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(10)).await,
+                opened => break tokio::io::split(opened.expect("connect")),
+            }
+        };
         let lines = BufReader::new(reader).lines();
         let (replies, held, numbered, threads) = (HashMap::new(), VecDeque::new(), HashMap::new(), HashMap::new());
         Self { lines, writer, asked: 0, replies, held, numbered, threads, follows: HashMap::new() }

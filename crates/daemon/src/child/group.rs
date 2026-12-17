@@ -155,7 +155,7 @@ enum Stage {
 }
 
 impl Groups {
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn asked_to_end_within(asked_to_end: Duration) -> Self {
         Self(Arc::new(Shared { asked_to_end, ..Shared::default() }))
     }
@@ -1049,7 +1049,7 @@ fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> GroupMembership {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Question {
     Session,
@@ -1061,7 +1061,7 @@ enum Question {
 /// after its group, and is in only if that has not changed: a process that leaves a session never rejoins it. `getsid`
 /// and `getpgid` fail only for a process that has gone. `kill` with no signal fails with `EPERM` for one that changed
 /// user, as under `sudo`, which is still in.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn judged(
     leader: Pid,
     ends: Ends,
@@ -1104,8 +1104,13 @@ pub(crate) mod tests {
     async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> RunningGroup {
         let ready = done.with_extension("ready");
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#)).arg(done).arg(&ready);
+        let mut script = format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#);
+        // Windows asks a group to end with no signal, so this one ends by itself within its time to end.
+        if cfg!(windows) && !stubborn {
+            script = r#": > "$1"; sleep 1; : > "$0""#.to_owned();
+        }
+        let mut command = Command::new(lithium_testing::sh());
+        command.arg("-c").arg(script).arg(done).arg(&ready);
         let child = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
         while !ready.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1227,7 +1232,7 @@ pub(crate) mod tests {
     async fn what_a_program_wrote_is_read_until_its_ending_gives_up_and_no_longer() {
         let directory = TestDirectory::new();
         let written = directory.beside("written");
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(r#"echo out; echo err >&2; : > "$0"; exec sleep 60"#).arg(&written);
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -1252,7 +1257,7 @@ pub(crate) mod tests {
 
     async fn written(script: &str, kept: OutputLimits) -> CapturedOutput {
         let groups = Groups::default();
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = groups.start_session("a test's command", &mut command).unwrap();
         let ran = child.output_when(std::future::pending::<()>(), kept);
@@ -1290,7 +1295,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_program_is_let_go_once_its_group_is_ended_by_anyone_though_the_ending_gave_up() {
         let groups = Groups::default();
-        let mut command = Command::new("sleep");
+        let mut command = Command::new(lithium_testing::tool("sleep"));
         let child = groups.start(ThreadId(1), "a test's command", command.arg("60")).await.unwrap();
         let entry = child.entry;
         groups.lock().groups.get_mut(&entry).unwrap().stage = Stage::Ending;
@@ -1320,7 +1325,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_threads_next_adapter_starts_only_once_the_last_ones_leader_is_reaped() {
         let groups = Groups::default();
-        let (mut last, mut next) = (Command::new("sleep"), Command::new("sleep"));
+        let (mut last, mut next) =
+            (Command::new(lithium_testing::tool("sleep")), Command::new(lithium_testing::tool("sleep")));
         let last = groups.start(ThreadId(1), "a test's command", last.arg("60")).await.unwrap();
         let entry = last.entry;
         let mut starting = pin!(groups.start(ThreadId(1), "a test's command", next.arg("60")));
@@ -1345,8 +1351,9 @@ pub(crate) mod tests {
     const HUNG: Duration = Duration::from_secs(50);
 
     /// The output reads to its end only once neither process holds it.
+    #[cfg(unix)]
     async fn with_one_in_its_group(groups: &Groups) -> (RunningGroup, ChildStdout) {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", "(echo ready; exec sleep 600) & wait"]).stdout(Stdio::piped());
         let mut started = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
         let (_, Some(mut output), _) = started.pipes() else { unreachable!("its output was asked to be piped") };
@@ -1358,6 +1365,7 @@ pub(crate) mod tests {
 
     /// The leader is asked of only as the test's child, and the process only by the output it holds, so that no id
     /// given to another since is taken for either.
+    #[cfg(unix)]
     async fn left_of(groups: &Groups, entry: Entry, leader: Pid, mut output: ChildStdout) -> Vec<&'static str> {
         let mut left = Vec::new();
         if groups.holds(entry) {
@@ -1374,6 +1382,7 @@ pub(crate) mod tests {
 
     /// The system answers only of the test's own children, so an id given to another since can only make this say yes
     /// where the answer is no.
+    #[cfg(unix)]
     fn unreaped(pid: Pid) -> bool {
         loop {
             // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
@@ -1389,6 +1398,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn held_by_one_cancelled_at_once(groups: &Groups) -> Vec<&'static str> {
         let (started, output) = with_one_in_its_group(groups).await;
         let (entry, leader) = (started.entry, started.leader);
@@ -1398,6 +1408,7 @@ pub(crate) mod tests {
         left_of(groups, entry, leader, output).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_group_whose_holder_never_ran_still_ends() {
         let mut left = Vec::new();
@@ -1411,7 +1422,7 @@ pub(crate) mod tests {
 
         let groups = Groups::default();
         left.push(("the next start", held_by_one_cancelled_at_once(&groups).await));
-        let mut next = Command::new("sleep");
+        let mut next = Command::new(lithium_testing::tool("sleep"));
         let started = tokio::time::timeout(HUNG, groups.start(ThreadId(1), "a test's command", next.arg("60"))).await;
 
         let groups = Groups::default();
@@ -1433,7 +1444,7 @@ pub(crate) mod tests {
         left.push(("a session never held", left_of(&groups, entry, leader, output).await));
 
         let groups = Groups::default();
-        let mut command = Command::new("sleep");
+        let mut command = Command::new(lithium_testing::tool("sleep"));
         command.arg("60").stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = groups.start_session("a test's command", &mut command).unwrap();
         drop(child.output_when(std::future::pending::<()>(), OutputLimits { stdout: 1, stderr: 1 }));
@@ -1477,11 +1488,12 @@ pub(crate) mod tests {
     }
 
     /// Here the row is taken out while the leader runs on, as a later group given its id would be.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_ending_whose_group_has_left_the_table_stops_at_once() {
         use tokio::io::AsyncBufReadExt;
         let groups = Groups::asked_to_end_within(HUNG);
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", "trap 'echo asked' TERM; echo ready; while :; do sleep 0.1; done"]).stdout(Stdio::piped());
         let mut started = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
         let (entry, leader) = (started.entry, started.leader);
@@ -1507,6 +1519,7 @@ pub(crate) mod tests {
         assert!(stopped.is_ok(), "the ending went on after its group left the table");
     }
 
+    #[cfg(unix)]
     fn judged_from(answers: &[Result<libc::pid_t, libc::c_int>]) -> (GroupMembership, Vec<Question>) {
         let mut asked = Vec::new();
         let mut answers = answers.iter().copied();
@@ -1517,8 +1530,10 @@ pub(crate) mod tests {
         (seen, asked)
     }
 
+    #[cfg(unix)]
     const LEADER: Pid = Pid(4000);
 
+    #[cfg(unix)]
     #[test]
     fn a_process_that_leaves_the_session_as_it_is_read_is_out() {
         let (seen, asked) = judged_from(&[Ok(4000), Ok(4100), Ok(4100), Ok(0)]);
@@ -1526,6 +1541,7 @@ pub(crate) mod tests {
         assert!(matches!(seen, GroupMembership::Out), "{seen:?}, having asked {asked:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_in_the_session_is_in_it_with_its_group_whoever_it_runs_as() {
         let (mine, asked) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Ok(0)]);
@@ -1540,6 +1556,7 @@ pub(crate) mod tests {
         assert_eq!(asked, [Question::Session, Question::Group, Question::Session, Question::Signal]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_the_system_answers_nothing_of_has_gone() {
         for answers in [
@@ -1554,6 +1571,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_stopped_process_has_not_exited() {
         // SAFETY: an all-zero siginfo_t is a valid one.
@@ -1569,6 +1587,7 @@ pub(crate) mod tests {
         assert!(!reports_an_exit(&info), "a report of nothing was taken for an exit");
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_id_names_the_first_process_the_daemons_group_or_every_process() {
         for id in [1, 0, -1, -2, libc::pid_t::MIN] {
@@ -1577,6 +1596,7 @@ pub(crate) mod tests {
         assert_eq!(Pid::read(2), Some(Pid(2)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_a_scan_found_stands_whatever_it_could_not_read() {
         let (leader, job) = (Pid(100), Pid(200));
@@ -1618,7 +1638,7 @@ pub(crate) mod tests {
         let ready = directory.beside("ready");
         // The member renames itself and stops, so that nothing else, named as programs usually are, is in the group.
         let member = r#"printf 'clean\377' > /proc/self/comm; : > "$0"; kill -STOP $$"#;
-        let mut command = std::process::Command::new("sh");
+        let mut command = std::process::Command::new(lithium_testing::sh());
         command.args(["-c", r#"sh -c "$1" "$0" & wait"#]).arg(&ready).arg(member).process_group(0);
         let mut leader = command.spawn().unwrap();
         while !ready.exists() {
