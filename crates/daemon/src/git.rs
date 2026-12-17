@@ -343,7 +343,11 @@ impl Git {
         };
         let made = WorktreeRollback { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };
-        let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
+        let working = if prefix.is_empty() {
+            made.directory.clone()
+        } else {
+            made.directory.join(&prefix).components().collect()
+        };
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
         self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         if let Some(base) = base {
@@ -426,8 +430,9 @@ impl Git {
     async fn take_away(&self, made: &WorktreeRollback, why: String) -> String {
         let repository = made.repository.as_path();
         let mut left = Vec::new();
-        let worktree =
-            [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), made.directory.as_os_str()];
+        // A making that was killed leaves the worktree locked, which a second `--force` overrides.
+        let force = OsStr::new("--force");
+        let worktree = [OsStr::new("worktree"), OsStr::new("remove"), force, force, made.directory.as_os_str()];
         let removed = self.run(repository, Purpose::Undo, PRINTED, worktree).await;
         if !removed.is_ok_and(|removed| removed.code == Some(0)) && std::fs::symlink_metadata(&made.directory).is_ok() {
             left.push(format!("the worktree at {}", made.directory.display()));
