@@ -253,7 +253,8 @@ fn git() -> PathBuf {
     let places = std::env::var_os("PATH").expect("PATH is set");
     let command =
         std::env::split_paths(&places).find(|place| place.join("git.exe").exists()).expect("Git is installed");
-    command.parent().expect("Git is in a folder of its own").to_owned()
+    // Git's `cmd`, or the `bin` of its MinGW tools, which Git's own sh puts first on PATH.
+    command.ancestors().find(|folder| folder.join(r"bin\sh.exe").exists()).expect("Git has its sh").to_owned()
 }
 
 /// A folder that cannot be removed at once gets back the permissions a test may have taken, and removal is retried
