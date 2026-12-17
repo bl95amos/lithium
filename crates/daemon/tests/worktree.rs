@@ -978,7 +978,11 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         &path,
         &project,
         "post-checkout",
-        &format!("({waits}) & echo $! $$ > '{0}.part' && mv '{0}.part' '{0}'; {waits}", pids.display()),
+        &format!(
+            "{1}({waits}) & echo $(pid $!) $(pid $$) > '{0}.part' && mv '{0}.part' '{0}'; {waits}",
+            pids.display(),
+            lithium_testing::NAMING
+        ),
     );
     let run = Run::start(&path, agents());
     let (_client, pids) = run.block_on(async {
@@ -1003,6 +1007,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         }
     });
 
+    assert!(pids.iter().all(|&pid| lithium_testing::running(pid)), "the ids named are not running");
     run.stop();
 
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "the worktree's folder is left");

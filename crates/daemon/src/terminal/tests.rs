@@ -225,13 +225,14 @@ async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() {
     let scratch = Scratch::new();
-    let script = "trap '' HUP; echo \"ids $$.\"; while :; do sleep 1; done";
+    let script = format!("{}trap '' HUP; echo \"ids $(pid $$).\"; while :; do sleep 1; done", lithium_testing::NAMING);
     let (tell, told) = told();
     let terminal =
-        scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
+        scratch.terminals(&["-c", &script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let shell = ids(&mut watching, "ids").await[0];
+    assert!(!gone(shell), "the id named is not running");
 
     let dropped = Instant::now();
     drop(terminal);
