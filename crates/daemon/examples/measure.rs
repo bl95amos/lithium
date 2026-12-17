@@ -115,7 +115,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     let store = Store::open(directory)?;
     let state = Home::at(directory).userdata();
     // Canonical, as the daemon names a folder; the store has made the directory by now.
-    let folder = std::fs::canonicalize(directory)?;
+    let folder = lithium_protocol::canonical(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;

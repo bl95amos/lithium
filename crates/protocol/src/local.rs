@@ -47,7 +47,7 @@ pub fn temporary_path_for_sockets(name: &str, room: usize) -> io::Result<PathBuf
 fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<PathBuf> {
     let fits = |path: &Path| path.as_os_str().len() + room <= LONGEST_SOCKET_PATH;
     for place in places {
-        let path = std::fs::canonicalize(place)?.join(name);
+        let path = canonical(place)?.join(name);
         if fits(&path) {
             return Ok(path);
         }
@@ -201,6 +201,19 @@ impl LocalUser {
             format!("the other end belongs to user {peer}, and only user {} is trusted", self.0),
         ))
     }
+}
+
+/// The path with every link resolved. Windows resolves it to one that begins `\\?\`, which Git takes for no path, so
+/// one on a drive is named as a drive's paths are written.
+pub fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
+        && plain.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(path)
 }
 
 /// A folder only this user may enter. On Windows, one in the user's own profile already is.

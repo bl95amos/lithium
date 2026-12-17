@@ -761,7 +761,7 @@ fn folder_name(name: &str, otherwise: &str) -> String {
 fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathBuf, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
-    let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
+    let parent = lithium_protocol::canonical(worktrees).map_err(cannot)?.join(repository);
     let named = |number| match number {
         1 => parent.join(name),
         number => parent.join(format!("{name}-{number}")),

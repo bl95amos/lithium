@@ -77,8 +77,8 @@ fn picture_of(path: &Path, own: &Path) -> Result<Vec<u8>, String> {
 /// The file `path` leads to. `own` is the daemon's state, which T3 Code's server likewise keeps from what its clients
 /// read, with `/dev/fd`, through which macOS would hand back the daemon's own open files.
 fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
-    let real = std::fs::canonicalize(path).map_err(|error| said(&error))?;
-    let own = std::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
+    let real = lithium_protocol::canonical(path).map_err(|error| said(&error))?;
+    let own = lithium_protocol::canonical(own).unwrap_or_else(|_| own.to_owned());
     if real.starts_with(&own) || real.starts_with("/dev/fd") {
         return Err("it is the daemon's own state, which is not shown".to_owned());
     }

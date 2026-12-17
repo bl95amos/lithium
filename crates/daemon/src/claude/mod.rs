@@ -174,7 +174,7 @@ const ADAPTER_DIR: &str = env!(
 
 /// Every link in the program's path is resolved, since a tool manager may start it through a link.
 pub fn adapter() -> io::Result<PathBuf> {
-    let program = std::fs::canonicalize(std::env::current_exe()?)?;
+    let program = lithium_protocol::canonical(std::env::current_exe()?)?;
     // An absolute folder takes the place of the program's in the join.
     Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
 }

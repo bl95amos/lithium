@@ -60,7 +60,7 @@ pub use linear::{
     TeamIssues,
 };
 pub use local::{
-    Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, edit_interface, local_socket_path,
+    Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, canonical, edit_interface, local_socket_path,
     private_file, private_folder, program_in, refuse_unread_settings, started_as, temporary_path_for_sockets,
     unfollowed, unwaited,
 };

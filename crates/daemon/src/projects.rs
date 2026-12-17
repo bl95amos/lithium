@@ -388,7 +388,8 @@ pub(crate) fn resolve_folder(folder: &str) -> Result<String, String> {
     if !path.is_absolute() {
         return Err(format!("the folder \"{folder}\" is not an absolute path"));
     }
-    let resolved = std::fs::canonicalize(path).map_err(|error| format!("cannot open the folder {folder}: {error}"))?;
+    let resolved =
+        lithium_protocol::canonical(path).map_err(|error| format!("cannot open the folder {folder}: {error}"))?;
     if !resolved.is_dir() {
         return Err(format!("{folder} is not a folder"));
     }
@@ -422,7 +423,7 @@ pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>, git: &Git) -> S
     };
     let below = Path::new(folder).strip_prefix(&worktree.path).ok();
     let Some(home) = top.zip(below).map(|(top, below)| top.join(below)) else { return folder.to_owned() };
-    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let home = lithium_protocol::canonical(&home).unwrap_or(home);
     home.into_os_string().into_string().unwrap_or_else(|_| folder.to_owned())
 }
 
