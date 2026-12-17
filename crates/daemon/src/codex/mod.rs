@@ -628,8 +628,9 @@ impl Codex {
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
-                // Starting in a folder that is not there fails as a program that is not there does.
-                io::ErrorKind::NotFound if !folder.is_dir() => {
+                // Starting in a folder that is not there fails as a program that is not there does, or on Windows as a
+                // name that is not a folder.
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory if !folder.is_dir() => {
                     format!("Codex would not start in this thread's folder, {}, which is not there.", folder.display())
                 }
                 io::ErrorKind::NotFound => "Codex would not start: there is no `codex` program on PATH.".to_owned(),
