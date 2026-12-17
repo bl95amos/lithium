@@ -1,12 +1,14 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
+#[cfg(unix)]
 mod configuration;
 mod exchange;
 mod files;
 mod kind;
 mod link;
 mod noise;
+#[cfg(unix)]
 mod personal_skills;
 mod presence;
 mod reachable;
@@ -15,6 +17,10 @@ mod roster;
 mod tailnet;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod unavailable;
+#[cfg(windows)]
+use unavailable::{configuration, personal_skills};
 
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};

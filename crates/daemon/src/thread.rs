@@ -143,6 +143,7 @@ impl WeakListSender {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows keeps no agent library yet"))]
     ConfigurationChanged,
     Listed(ThreadSummary),
     Unlisted(ThreadId),

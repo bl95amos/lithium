@@ -1,3 +1,5 @@
+// Windows keeps no agent library yet.
+#[cfg(unix)]
 mod peers;
 use super::*;
 use crate::store::Store;
@@ -231,6 +233,7 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     assert!(!member.connected && member.last_connected.is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_files() {
     use lithium_protocol::configuration::Configure;
@@ -256,6 +259,7 @@ async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_fil
     assert_eq!(fs::read_to_string(home.join("userdata/AGENTS.md")).unwrap(), "private");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     use lithium_protocol::configuration::Configure;
@@ -269,6 +273,7 @@ async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_redirected_library_cannot_expose_private_instructions() {
     use lithium_protocol::configuration::Configure;
@@ -290,6 +295,7 @@ async fn a_redirected_library_cannot_expose_private_instructions() {
     assert!(status.unavailable && status.documents.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     use lithium_protocol::configuration::Configure;
