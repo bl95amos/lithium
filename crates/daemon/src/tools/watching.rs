@@ -210,32 +210,37 @@ esac
         assert_eq!(result.err().map(|error| error.code), Some("interaction_mode_escalation_denied"));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_watched_pull_request_wakes_its_thread_once_for_each_change() {
+    // The runtime ends before the folder goes, so that no task still holds a file in it, which Windows keeps until
+    // it is closed.
+    #[test]
+    fn a_watched_pull_request_wakes_its_thread_once_for_each_change() {
         let directory = TestDirectory::new();
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-        let (daemon, thread, said, bin) = watching(&directory, agents).await;
-        let reads = || std::fs::read_to_string(bin.join("gh.log")).unwrap().matches("api graphql").count();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+            let (daemon, thread, said, bin) = watching(&directory, agents).await;
+            let reads = || std::fs::read_to_string(bin.join("gh.log")).unwrap().matches("api graphql").count();
 
-        let failed = json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
-        let review = json!({
-            "id": "r1", "body": "Please rename this.", "submittedAt": "2099-01-01T00:00:00Z", "state": "CHANGES_REQUESTED",
-            "author": {"login": "reviewer"},
+            let failed = json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
+            let review = json!({
+                "id": "r1", "body": "Please rename this.", "submittedAt": "2099-01-01T00:00:00Z", "state": "CHANGES_REQUESTED",
+                "author": {"login": "reviewer"},
+            });
+            std::fs::write(bin.join("pull.json"), pull("OPEN", failed, json!([review]))).unwrap();
+            let mut memory = watch::Memory::default();
+            watch::look(&daemon, &mut memory, watch::now()).await;
+            watch::look(&daemon, &mut memory, watch::now()).await;
+
+            assert_eq!((&said["watching"], &said["checksState"]), (&json!(true), &json!("pending")), "{said}");
+            assert_eq!(summaries(&thread), ["#7: checks failed, new comments"]);
+            let (snapshot, _) = thread.subscribe().unwrap();
+            // The wake waits, or has been given to the agent, which makes it an item.
+            let waiting = snapshot.waiting.iter().map(|message| (message.id, message.text.as_str()));
+            let items = snapshot.items.iter().map(|item| (item.id, item.text.as_str()));
+            let text: String = waiting.chain(items).filter(|(id, _)| snapshot.is_wake(*id)).map(|(_, text)| text).collect();
+            assert!(text.contains("reviewer") && !text.contains("Please rename this."), "{text}");
+            assert_eq!(reads(), 2, "the start read and the first look's alone");
         });
-        std::fs::write(bin.join("pull.json"), pull("OPEN", failed, json!([review]))).unwrap();
-        let mut memory = watch::Memory::default();
-        watch::look(&daemon, &mut memory, watch::now()).await;
-        watch::look(&daemon, &mut memory, watch::now()).await;
-
-        assert_eq!((&said["watching"], &said["checksState"]), (&json!(true), &json!("pending")), "{said}");
-        assert_eq!(summaries(&thread), ["#7: checks failed, new comments"]);
-        let (snapshot, _) = thread.subscribe().unwrap();
-        // The wake waits, or has been given to the agent, which makes it an item.
-        let waiting = snapshot.waiting.iter().map(|message| (message.id, message.text.as_str()));
-        let items = snapshot.items.iter().map(|item| (item.id, item.text.as_str()));
-        let text: String = waiting.chain(items).filter(|(id, _)| snapshot.is_wake(*id)).map(|(_, text)| text).collect();
-        assert!(text.contains("reviewer") && !text.contains("Please rename this."), "{text}");
-        assert_eq!(reads(), 2, "the start read and the first look's alone");
     }
 
     /// Leaves the pull request open, as a base with a merge queue would.
