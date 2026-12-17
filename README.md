@@ -43,7 +43,7 @@ A background service on each machine keeps work running when you close Lithium's
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The release needs no compiler or npm.
+Lithium runs on Linux (x86-64 or ARM64), macOS (Apple silicon) and Windows (x86-64). The release needs no compiler or npm.
 
 You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
@@ -62,6 +62,12 @@ curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh |
 ```
 
 Add `~/.local/bin` to your `PATH` if needed.
+
+On Windows, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
+
+```powershell
+irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
+```
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
@@ -86,7 +92,7 @@ versions_host_exclude = ["john-ezra/lithium"]
 
 Run `lithium`. On macOS, set your terminal to send Option as Alt.
 
-1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
+1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. On Windows it adds a Task Scheduler task that starts the daemon at login. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
 2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 

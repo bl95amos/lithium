@@ -413,7 +413,7 @@ fn kept_as_actions(actions: &[ProjectAction]) -> Result<(), String> {
 }
 
 fn title_of(folder: &str) -> String {
-    folder.rsplit('/').find(|name| !name.is_empty()).unwrap_or(folder).to_owned()
+    folder.rsplit(['/', std::path::MAIN_SEPARATOR]).find(|name| !name.is_empty()).unwrap_or(folder).to_owned()
 }
 
 /// Only for a thread kept before projects were. A repository whose records name no top, as a bare one's, gives the

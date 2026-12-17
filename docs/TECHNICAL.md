@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64), macOS (Apple silicon) and Windows (x86-64).
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
@@ -77,6 +77,24 @@ The script leaves interactive setup to the first launch. For an unattended first
 | `LITHIUM_RELEASE_BASE_URL` | Where a release's files are downloaded from, in place of GitHub. |
 
 Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`.
+
+### The install script on Windows
+
+`install.ps1` needs PowerShell 5.1 or later and Windows' own `tar`. It downloads and checks the archive as `install.sh` does, and unpacks it into the same home:
+
+```
+~\.lithium\versions\
+  <version>\          each version, in a folder of its own
+  current             a junction to the version in use
+```
+
+A junction stands in for the link because a link to a folder needs an administrator. The script adds `current\bin` to your user `PATH`, keeping its other entries as written, and to the `PATH` of the PowerShell that ran it. Other terminals see it once opened again. It takes `LITHIUM_VERSION`, `LITHIUM_HOME`, and `LITHIUM_RELEASE_BASE_URL` as `install.sh` does.
+
+For an unattended first install, run it as a script block with `--service` or `--no-service`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1))) --service
+```
 
 ### mise
 
@@ -189,7 +207,9 @@ If machines already had different keys before upgrading, reconnect with the key 
 
 The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Where that path is longer than a socket's may be, 103 bytes on macOS and 107 on Linux, they meet at `lithiumd.sock` in Lithium's home instead. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
 
-Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
+On Windows they meet at the named pipe `\\.\pipe\lithium-<SID>`, named for your account, which only your account may open.
+
+Lithium keeps its private data in one home, `~/.lithium`, on every system. One daemon at a time may use a home. The files a person is most likely to look for:
 
 ```
 ~/.lithium/
@@ -242,6 +262,8 @@ A daemon run as a service takes these from the service, not from the shell, as [
 ## Agent configuration
 
 By default, you manage your own files. Lithium uses whatever each harness discovers. To let Lithium manage links, open **Settings > Agent configuration** (Alt+,).
+
+Agent configuration is in active development on Windows and not yet available there. A Windows machine keeps no library of its own, but from it you can still manage the library of a linked Linux or macOS machine.
 
 If you have linked machines, choose the one you want to manage. Its name stays at the top of Settings. For example, select a headless machine, choose **Use an existing folder** and enter `~/Documents/Agent Config`. The selected machine resolves `~/` in its own home, checks its harnesses and applies changes there. Esc returns from the library to the machine list. With no linked machines, Settings opens the local library directly.
 
@@ -498,14 +520,14 @@ lithiumd service restart
 lithiumd service uninstall
 ```
 
-`install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
+`install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`, or a Task Scheduler task named `lithiumd` on Windows, kept as `%LOCALAPPDATA%\Lithium\lithiumd.xml`. It has the service start at every login and starts it at once. The daemon starts again five seconds after it ends by itself: on Windows `lithiumdw.exe`, which the task runs to keep the daemon without a window, starts it again.
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
 - **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. With `LITHIUM_LISTEN` unset and the `tailscale` command installed, the service uses `LITHIUM_LISTEN=tailscale-after-kind`. It starts locally and listens on Tailscale after initial setup for any kind. An explicit address enables listening immediately unless a previous installation explicitly disabled it.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
-- **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`.
+- **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`, and on Windows to `%LOCALAPPDATA%\Lithium\lithiumd.log`.
 - **After logout, on Linux.** systemd stops a user's services when the last session ends unless lingering is on. `install` turns it on with `loginctl enable-linger`. Where it cannot, it stops before writing anything and says to run `sudo loginctl enable-linger "$(id -un)"` and install again.
 - **On macOS, run `install` from a terminal, not through an agent.** launchd reads a changed agent file only by letting the agent go and taking it again. That is two requests, and an agent's command ends with the daemon before the second is made.
 
@@ -649,13 +671,14 @@ To run Claude from a source checkout, use npm to install the locked Agent SDK on
 
 The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
 
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or `windows-x64`. On Windows it runs in Git's `sh`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
 - `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
-- `install.sh`, the copy of the install script that `lithium update` runs.
+- On Windows, `bin/lithiumdw.exe`, which runs the daemon for the Task Scheduler, and OpenTUI's DLL in `bin/` beside the programs, since Windows finds a library there and not by a folder a program names.
+- `install.sh`, or `install.ps1` on Windows, the copy of the install script that `lithium update` runs.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
 
@@ -678,7 +701,7 @@ Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, 
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A Windows job beside it runs Clippy and every test on Windows.
 
 ### Measuring
 
@@ -719,7 +742,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Four native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all four archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
