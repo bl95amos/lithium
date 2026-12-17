@@ -12,7 +12,9 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
+use windows_sys::Win32::System::Console::{
+    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR, ResizePseudoConsole,
+};
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
@@ -48,14 +50,28 @@ pub(crate) fn open(size: TerminalSize) -> io::Result<Pty> {
     let (console_reads, input) = pipe()?;
     let (output, console_writes) = pipe()?;
     let mut console = 0;
-    // SAFETY: both handles are open across the call, which takes copies of its own, and writes only the console.
+    // A console that inherits the cursor asks where it is rather than clearing the screen, so the history taken up
+    // stays. SAFETY: both handles are open across the call, which takes copies of its own, and writes only the console.
     let made = unsafe {
-        CreatePseudoConsole(coord(size), console_reads.as_raw_handle(), console_writes.as_raw_handle(), 0, &mut console)
+        let (reads, writes) = (console_reads.as_raw_handle(), console_writes.as_raw_handle());
+        CreatePseudoConsole(coord(size), reads, writes, PSEUDOCONSOLE_INHERIT_CURSOR, &mut console)
     };
     if made < 0 {
         return Err(io::Error::from_raw_os_error(made));
     }
     Ok(Pty { master: Master { output: output.into(), input: input.into(), console: Console(console) } })
+}
+
+/// What a console that inherits the cursor asks before it draws anything.
+const CURSOR_ASKED: &[u8] = b"\x1b[6n";
+
+/// Answers that question from `screen` and takes it out of `bytes`, once it has come.
+pub(crate) fn told_cursor(bytes: &mut Vec<u8>, screen: &super::Screen, typed: &mut Vec<u8>) -> bool {
+    let Some(at) = bytes.windows(CURSOR_ASKED.len()).position(|bytes| bytes == CURSOR_ASKED) else { return false };
+    bytes.drain(at..at + CURSOR_ASKED.len());
+    let (row, col) = screen.cursor();
+    typed.splice(0..0, format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+    true
 }
 
 fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {

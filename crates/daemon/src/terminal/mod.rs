@@ -126,6 +126,8 @@ impl Terminals {
             .start_terminal(thread, "a terminal's shell", || pty.master.spawn(self.shell.command(folder)))?;
         let (ends, asked) = oneshot::channel::<()>();
         let live = Live {
+            #[cfg(windows)]
+            cursor_told: false,
             screen: Screen::new(size),
             reports: status::Reports::default(),
             events: broadcast::channel(OUTPUT_BACKLOG).0,
@@ -347,6 +349,9 @@ enum Stage {
 }
 
 struct Live {
+    /// Whether the console has been told where the cursor is.
+    #[cfg(windows)]
+    cursor_told: bool,
     reports: status::Reports,
     screen: Screen,
     events: broadcast::Sender<TerminalEvent>,
@@ -582,6 +587,10 @@ fn read(
         let mut state = shared.lock();
         let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
         let mut handed = live.screen.feed(&buffer[..filled]);
+        #[cfg(windows)]
+        if !live.cursor_told {
+            live.cursor_told = pty::told_cursor(&mut handed, &live.screen, &mut live.typed);
+        }
         live.reports.observe(&mut handed, &mut live.typed);
         // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
         keeping.took(&handed);

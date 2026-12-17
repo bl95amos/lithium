@@ -426,8 +426,6 @@ fn holding(text: &str) -> impl Fn(Option<Vec<u8>>) -> bool {
     }
 }
 
-/// Windows clears the screen as a pseudo-console starts, history and all.
-#[cfg(unix)]
 #[test]
 fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_history_above_a_new_shell() {
     let path = SocketPath::new();
