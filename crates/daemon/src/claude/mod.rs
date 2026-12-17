@@ -31,7 +31,7 @@ use lithium_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -184,7 +184,15 @@ pub fn adapter() -> io::Result<PathBuf> {
 const ADAPTER_ENVIRONMENT: &[&str] = &[
     // By which `node` is found: without it, a `node` outside the system's own folders, as mise installs it, is not.
     "PATH",
+    // Without it `node` cannot start on Windows.
+    #[cfg(windows)]
+    "SystemRoot",
 ];
+
+/// Windows names variables without regard to case, and calls `PATH` `Path`.
+fn same_variable(name: &OsStr, kept: &str) -> bool {
+    if cfg!(windows) { name.eq_ignore_ascii_case(kept) } else { name == kept }
+}
 
 /// Holds what it is handed for as long as the adapter's program runs.
 type Launch = dyn Fn(Option<ThreadId>, Option<ToolToken>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
@@ -237,7 +245,7 @@ impl Claude {
         let environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
         let adapters: Vec<_> = environment
             .iter()
-            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| name == kept))
+            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| same_variable(name, kept)))
             .cloned()
             .collect();
         let groups = Groups::default();

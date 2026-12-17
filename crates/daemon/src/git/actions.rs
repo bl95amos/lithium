@@ -453,6 +453,15 @@ impl Git {
         self.groups.end_all_of(thread).await;
     }
 
+    /// Windows starts a bare name only as an `.exe`, and npm installs `claude` and `codex` as `.cmd`.
+    #[cfg(windows)]
+    fn found(&self, program: &str) -> std::path::PathBuf {
+        let own = self.environment.as_ref().map(|own| own.iter().rev().find(|(name, _)| name == "PATH"));
+        let path = own.map_or_else(|| std::env::var_os("PATH"), |own| own.map(|(_, path)| path.clone()));
+        let found = |folder: std::path::PathBuf| lithium_protocol::program_in(&folder, program);
+        path.and_then(|path| std::env::split_paths(&path).find_map(found)).unwrap_or_else(|| program.into())
+    }
+
     pub(crate) async fn program(
         &self,
         program: &'static str,
@@ -476,6 +485,9 @@ impl Git {
         limit: Duration,
         kept: usize,
     ) -> Result<CapturedOutput, String> {
+        #[cfg(windows)]
+        let mut command = self.own_program(self.found(program));
+        #[cfg(unix)]
         let mut command = self.own_program(program);
         command.current_dir(folder).args(args);
         command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
