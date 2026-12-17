@@ -71,7 +71,7 @@ impl Daemon {
         let git = Git::with_settings("/dev/null");
         let home = places.folder.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let terminals = Terminals::with_shell(lithium_testing::shell(&home));
+        let terminals = Terminals::with_shell(lithium_testing::shell(&home, ""));
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }

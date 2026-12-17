@@ -196,17 +196,22 @@ fn ask(question: &str) -> bool {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use lithium_update::CURRENT;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
+    use lithium_testing::{program, slashed};
 
-    fn script(path: &Path, text: &str) {
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    /// Says hello in a protocol no lithium speaks, on a runtime of its own that the test keeps.
+    fn answering(socket: &Path) -> tokio::runtime::Runtime {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let listener = runtime.block_on(async { lithiumd::LocalSocket::bind(socket) }).unwrap();
+        runtime.spawn(async move {
+            while let Ok(mut connection) = listener.accept().await {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut connection, b"{\"protocol\":0}\n").await;
+            }
+        });
+        runtime
     }
 
     #[test]
@@ -218,30 +223,30 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("lithium"), "").unwrap();
         let (restarts, installed, next) = (root.join("restarts"), root.join("installed.json"), root.join("next.json"));
-        script(&bin.join("lithiumd"), &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", restarts.display()));
-        let (installed_at, next_at) = (installed.display(), next.display());
+        let daemon = program(
+            &bin,
+            "lithiumd",
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", slashed(&restarts.display().to_string())),
+        );
+        let (installed_at, next_at) = (slashed(&installed.display().to_string()), slashed(&next.display().to_string()));
         let upgrade =
             format!("if [ \"$1\" = upgrade ]; then cp '{next_at}' '{installed_at}'; else cat '{installed_at}'; fi");
-        script(&root.join("mise"), &format!("#!/bin/sh\n{upgrade}\n"));
+        let mise = program(&root, "mise", &format!("#!/bin/sh\n{upgrade}\n"));
         let installs = |newest: u32| {
             let versions: Vec<_> = (1..=newest)
                 .map(|number| serde_json::json!({"version": number.to_string(), "install_path": version(number)}))
                 .collect();
             serde_json::json!({ "lithium": versions }).to_string()
         };
-        let (daemon, state) = (bin.join("lithiumd"), root.join("state"));
+        let state = root.join("state");
         let restarted = || std::fs::read_to_string(&restarts).unwrap_or_default().lines().count();
-        let listener = UnixListener::bind(&socket).unwrap();
-        std::thread::spawn(move || {
-            for mut connection in listener.incoming().flatten() {
-                let _ = connection.write_all(b"{\"protocol\":0}\n");
-            }
-        });
+        let _answering = answering(&socket);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         std::fs::write(&installed, installs(1)).unwrap();
         std::fs::write(&next, installs(2)).unwrap();
-        let installer = Installer::of(&root.join("mise"), &bin.join("lithium")).unwrap();
+        // Canonical, as this program names itself.
+        let installer = Installer::of(&mise, &bin.join("lithium").canonicalize().unwrap()).unwrap();
         let mut update = Update { installer, daemon, state, consent: Consent::Withheld };
         runtime.block_on(update.run(&socket)).unwrap();
         update.consent = Consent::Asked(Box::new(|_| false));
@@ -253,6 +258,8 @@ mod tests {
         assert_eq!(restarted(), 1, "the next update did not restart the daemon left running the older version");
     }
 
+    /// Windows has no install script, which keeps the version in use behind a link.
+    #[cfg(unix)]
     #[test]
     fn an_update_by_the_install_script_removes_an_older_version_only_once_no_daemon_runs_it() {
         let places = TestDirectory::new("update-script");
@@ -261,17 +268,13 @@ mod tests {
         for folder in [versions.join("1/bin"), versions.join("2/bin"), home.join("userdata")] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        std::os::unix::fs::symlink("1", versions.join(CURRENT)).unwrap();
-        script(&versions.join("1/install.sh"), &format!("ln -sfn 2 '{}'\n", versions.join(CURRENT).display()));
+        std::os::unix::fs::symlink("1", versions.join(lithium_update::CURRENT)).unwrap();
+        let link = versions.join(lithium_update::CURRENT);
+        program(&versions.join("1"), "install.sh", &format!("ln -sfn 2 '{}'\n", link.display()));
         let installer = Installer::of(Path::new("mise"), &versions.join("1/bin/lithium")).unwrap();
-        let daemon = versions.join(CURRENT).join("bin/lithiumd");
+        let daemon = link.join("bin/lithiumd");
         let update = Update { installer, daemon, state: home.join("userdata"), consent: Consent::Withheld };
-        let listener = UnixListener::bind(&socket).unwrap();
-        std::thread::spawn(move || {
-            for mut connection in listener.incoming().flatten() {
-                let _ = connection.write_all(b"{\"protocol\":0}\n");
-            }
-        });
+        let _answering = answering(&socket);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         runtime.block_on(update.run(&socket)).unwrap();

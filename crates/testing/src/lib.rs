@@ -198,22 +198,22 @@ pub fn program(folder: &Path, name: &str, script: &str) -> PathBuf {
 }
 
 /// The command that starts `sh` as a test's terminal, with its home at `home` so that it reads no one's start-up files,
-/// and with no prompt: a shell without a line editor, as dash, which is `/bin/sh` on Debian, prints its prompt after
-/// the kernel has echoed what was typed before the shell started, so what the command writes would follow the prompt
-/// on its line.
-pub fn shell(home: &Path) -> Vec<String> {
+/// and with `prompt` as its prompt. A test that reads what a command wrote gives none: a shell without a line editor,
+/// as dash, which is `/bin/sh` on Debian, prints its prompt after the kernel has echoed what was typed before the shell
+/// started, so what the command writes would follow the prompt on its line.
+pub fn shell(home: &Path, prompt: &str) -> Vec<String> {
     #[cfg(windows)]
     return [
         sh().display().to_string(),
         "-c".to_owned(),
-        r#"HOME=$0 ENV= HISTFILE=/dev/null PS1= exec /bin/sh "$@""#.to_owned(),
+        format!(r#"HOME=$0 ENV= HISTFILE=/dev/null PS1='{prompt}' exec /bin/sh "$@""#),
         home.display().to_string(),
     ]
     .into();
     #[cfg(unix)]
     {
-        let home = format!("HOME={}", home.display());
-        ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"].map(str::to_owned).into()
+        let (home, prompt) = (format!("HOME={}", home.display()), format!("PS1={prompt}"));
+        ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", &prompt, "/bin/sh"].map(str::to_owned).into()
     }
 }
 

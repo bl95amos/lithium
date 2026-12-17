@@ -102,7 +102,7 @@ pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketA
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
     let home = path.folder().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    Terminals::with_shell(lithium_testing::shell(&home))
+    Terminals::with_shell(lithium_testing::shell(&home, ""))
 }
 
 /// Given [`HUNG`] for each read, diff, and cleanup of a start, so that no test fails only because the machine is slow.

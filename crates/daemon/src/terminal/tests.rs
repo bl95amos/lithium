@@ -31,7 +31,7 @@ impl Scratch {
 
     fn terminals(&self, arguments: &[&str]) -> Terminals {
         let arguments = arguments.iter().map(|&argument| argument.to_owned());
-        Terminals::with_shell(lithium_testing::shell(&self.folder).into_iter().chain(arguments))
+        Terminals::with_shell(lithium_testing::shell(&self.folder, "").into_iter().chain(arguments))
     }
 }
 

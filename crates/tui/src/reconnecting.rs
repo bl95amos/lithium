@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_client::link::Link;
@@ -22,11 +20,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
+
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+type Reader = tokio::io::ReadHalf<Stream>;
+type Writer = tokio::io::WriteHalf<Stream>;
+
+/// Waits out a pipe whose every instance is taken, until the daemon makes the next.
+async fn connect(path: &Path) -> io::Result<(Reader, Writer)> {
+    #[cfg(unix)]
+    return Ok(tokio::io::split(Stream::connect(path).await?));
+    #[cfg(windows)]
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Err(error) if error.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(10)).await,
+            opened => return opened.map(tokio::io::split),
+        }
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -61,8 +77,7 @@ impl Places {
     fn terminals(&self) -> Terminals {
         let home = self.directory.0.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let home = format!("HOME={}", home.display());
-        Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
+        Terminals::with_shell(lithium_testing::shell(&home, "$ "))
     }
 
     /// Canonical, as the daemon names it.
@@ -338,16 +353,21 @@ enum Told {
 
 struct Held {
     line: String,
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+    #[cfg_attr(windows, expect(dead_code, reason = "read only where a connection can be half closed"))]
+    lines: Lines<BufReader<Reader>>,
+    writer: Writer,
 }
 
 impl Held {
-    /// Returns only once the daemon has read the whole message and closed the connection.
+    /// Returns only once the daemon has read the whole message and closed the connection. Windows closes no pipe by
+    /// halves, so there the daemon reads it from the pipe closed as this returns.
     async fn release(mut self) {
         self.writer.write_all(format!("{}\n", self.line).as_bytes()).await.unwrap();
-        self.writer.shutdown().await.unwrap();
-        while let Ok(Some(_)) = self.lines.next_line().await {}
+        #[cfg(unix)]
+        {
+            self.writer.shutdown().await.unwrap();
+            while let Ok(Some(_)) = self.lines.next_line().await {}
+        }
     }
 }
 
@@ -364,13 +384,13 @@ impl Relay {
     }
 
     fn mend(&mut self) {
-        let listener = self.runtime.block_on(async { UnixListener::bind(&self.path) }).unwrap();
+        let listener = self.runtime.block_on(async { LocalSocket::bind(&self.path) }).unwrap();
         let (daemon, next, telling, sent) =
             (self.daemon.clone(), self.next.clone(), self.telling.clone(), self.sent.clone());
         self.carrying = Some(self.runtime.spawn(async move {
             // Dropped with the task, which ends every connection carried.
             let mut connections = JoinSet::new();
-            while let Ok((near, _)) = listener.accept().await {
+            while let Ok(near) = listener.accept().await {
                 connections.spawn(carry(near, daemon.clone(), next.clone(), telling.clone(), sent.clone()));
             }
         }));
@@ -382,7 +402,6 @@ impl Relay {
             carrying.abort();
             let _ = self.runtime.block_on(carrying);
         }
-        std::fs::remove_file(&self.path).unwrap();
     }
 
     fn then(&self, next: Next) {
@@ -416,14 +435,14 @@ enum Carried {
 }
 
 async fn carry(
-    near: UnixStream,
+    near: impl tokio::io::AsyncRead + tokio::io::AsyncWrite,
     daemon: PathBuf,
     next: Arc<Mutex<Next>>,
     telling: mpsc::UnboundedSender<Told>,
     sent: Sent,
 ) {
-    let Ok(far) = UnixStream::connect(&daemon).await else { return };
-    let ((near_reader, mut near_writer), (far_reader, mut far_writer)) = (near.into_split(), far.into_split());
+    let Ok((far_reader, mut far_writer)) = connect(&daemon).await else { return };
+    let (near_reader, mut near_writer) = tokio::io::split(near);
     let (mut near_lines, mut far_lines) = (BufReader::new(near_reader).lines(), BufReader::new(far_reader).lines());
     let mut muffled = false;
     loop {
@@ -478,8 +497,8 @@ async fn carry(
 }
 
 struct Client {
-    lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    lines: Lines<BufReader<Reader>>,
+    writer: Writer,
     asked: u64,
     /// The thread each stream opened is of.
     threads: HashMap<RequestId, ThreadId>,
@@ -487,7 +506,7 @@ struct Client {
 
 impl Client {
     async fn join(places: &Places) -> Self {
-        let (reader, mut writer) = UnixStream::connect(places.socket()).await.unwrap().into_split();
+        let (reader, mut writer) = connect(&places.socket()).await.unwrap();
         let mut lines = BufReader::new(reader).lines();
         writer.write_all(&encode(&Hello::current())).await.unwrap();
         lines.next_line().await.unwrap().unwrap();
@@ -773,13 +792,13 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_type
     interface.stands("idle", 0);
     daemon.stop();
     let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let listener = other.block_on(async { UnixListener::bind(places.socket()) }).unwrap();
+    let listener = other.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     other.spawn({
         let accepted = accepted.clone();
         async move {
             let hello = encode(&Hello { protocol: PROTOCOL_VERSION + 1 });
-            while let Ok((mut stream, _)) = listener.accept().await {
+            while let Ok(mut stream) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::Relaxed);
                 let _ = stream.write_all(&hello).await;
                 // Held open, as a daemon holds a connection whose hello it refuses until the client closes it.
@@ -811,9 +830,10 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     interface.stands("idle", 1);
     interface.open_terminal();
     interface.once("the shell's prompt", |frame| rows(frame).iter().any(|row| row == "$"));
-    interface.app.type_text("echo \"in $(pwd).\"; sleep 1; echo later.");
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    interface.app.type_text(&format!("echo \"in $({pwd}).\"; sleep 1; echo later."));
     interface.app.press("enter");
-    let ran = format!("in {}.", places.folder());
+    let ran = format!("in {}.", lithium_testing::slashed(&places.folder()));
     interface.once("the command's output", |frame| rows(frame).contains(&ran));
     let thread = ThreadId(1);
     drop(interface);
