@@ -273,11 +273,13 @@ pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Resul
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
-    use std::fs::File;
     use std::io::Write;
 
     private_folder().recursive(true).create(state)?;
-    let guard = File::open(state)?;
+    #[cfg(unix)]
+    let guard = std::fs::File::open(state)?;
+    #[cfg(windows)]
+    let guard = private_file().create(true).truncate(false).write(true).open(state.join("interface.lock"))?;
     guard.lock()?;
     let path = state.join("interface.json");
     let mut settings = match std::fs::read(&path) {
