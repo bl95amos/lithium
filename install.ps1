@@ -124,8 +124,7 @@ function Main([string]$Mode) {
 
     # A previous install can own the service. Reinstalling it would discard its settings and stop running work.
     $task = if ($env:LITHIUM_SERVICE) { $env:LITHIUM_SERVICE } else { 'lithiumd' }
-    & schtasks.exe /Query /TN $task *> $null
-    if (-not $fresh -or $LASTEXITCODE -eq 0) {
+    if (-not $fresh -or (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
         Write-Host 'Startup at login is unchanged.'
     } elseif ($Mode -eq '--service') {
         & (Join-Path $bin 'lithiumd.exe') service install
