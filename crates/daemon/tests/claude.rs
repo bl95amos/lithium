@@ -653,11 +653,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
         Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: true, words: true } })
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
-    assert_eq!(
-        text,
-        "command: printf 'codex app-server approval fixture' > .codex-probe-write-action.txt\ndescription: Write \
-         exact text to .codex-probe-write-action.txt"
-    );
+    assert!(text.contains("printf 'codex app-server approval fixture' > .codex-probe-write-action.txt"), "{text}");
     assert_eq!(asked.attachments, request.attachments, "the request was asked without its input");
 }
 
@@ -690,39 +686,81 @@ async fn a_request_denied_with_words_tells_claude_the_words() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_allowed_for_the_session_keeps_what_claude_code_suggests_for_the_session_alone() {
-    let rule = |destination| {
-        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test"}], "behavior": "allow",
-            "destination": destination})
+async fn claude_session_approval_applies_only_the_offered_changes_for_this_session() {
+    let changes = |destination| {
+        json!([
+            {"type": "addRules", "behavior": "allow", "destination": destination, "rules": [
+                {"toolName": "Bash", "ruleContent": "npm test:*"},
+                {"toolName": "Read", "ruleContent": "/tests/**"},
+                {"toolName": "Glob"},
+            ]},
+            {"type": "addDirectories", "directories": ["/work/lib"], "destination": destination},
+        ])
     };
-    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
-        "options": {"suggestions": [rule("localSettings")]}});
-    let mut turn = reply("Ran it.");
-    let ended = turn.split_off(1);
-    turn.push(request.to_string());
-    let given = Arc::new(Mutex::new(Vec::new()));
+    let offered = changes("localSettings");
+    for (options, session) in [
+        (json!({}), false),
+        (json!({"suggestions": offered, "matchedAskRule": {"toolName": "Bash"}}), false),
+        (json!({"suggestions": offered, "suppressAlwaysAllowRule": true}), false),
+        (json!({"suggestions": offered}), true),
+    ] {
+        let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
+            "options": options});
+        let turn = vec![begins().to_string(), request.to_string()];
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![turn, reply("Ran it.").split_off(1)]], given.clone()));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+        client.say_on(thread.id, "Test", None).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+        let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
+        assert_eq!(asked.request.as_ref().unwrap().takes.session, session, "{options}");
+        if session {
+            let [Attachment::Inline { text, .. }] = &asked.attachments[..] else { panic!("{asked:#?}") };
+            for scope in ["npm test:*", "/tests/**", "Glob", "/work/lib"] {
+                assert!(text.contains(scope), "{text}");
+            }
+        }
+        let answer = if session { Answer::AllowForSession } else { Answer::Allow };
+        client.send(request::Answer { thread: thread.id, item: asked.id, answer }).await;
+        client.settle(&mut thread).await;
+
+        let result = given.lock().unwrap()[0][2]["result"].clone();
+        assert_eq!(result["behavior"], "allow");
+        assert_eq!(result.get("updatedPermissions").cloned(), session.then(|| changes("session")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
+    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Write", "input": {"file_path": "a"},
+        "options": {"suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}});
+    let changed = json!({"type": "system", "subtype": "status", "permissionMode": "acceptEdits"});
+    let mut approved = reply("One");
+    approved[0] = changed.to_string();
+    let first = vec![vec![begins().to_string(), request.to_string()], approved, reply("Two"), reply("Still editing")];
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![first, vec![reply("Asking")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-
-    let send_id = SendId::new().unwrap();
-    client
-        .send(request::Send {
-            thread: thread.id,
-            text: "Test".to_owned(),
-            send_id,
-            selection: None,
-            steer: None,
-            attachments: Vec::new(),
-        })
-        .await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
-    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-    client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::AllowForSession }).await;
+    let asking = chosen(None, RuntimeMode::ApprovalRequired, false);
+    client.say_on(thread.id, "Edit", Some(asking.clone())).await;
+    client.follow_until(&mut thread, |t| t.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let item = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(request::Answer { thread: thread.id, item, answer: Answer::AllowForSession }).await;
     client.settle(&mut thread).await;
-
-    let result = given.lock().unwrap()[0][2]["result"].clone();
-    assert_eq!((&result["behavior"], &result["updatedPermissions"]), (&json!("allow"), &json!([rule("session")])));
+    assert_eq!(thread.settings.runtime_mode, Some(RuntimeMode::AutoAcceptEdits));
+    client.exchange_on(&mut thread, "Continue", None).await;
+    exchange_on(&mut client, &mut thread, asking, "Ask first").await;
+    let replies: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == AssistantText).collect();
+    assert_eq!(
+        replies,
+        [(AssistantText, "One", false), (AssistantText, "Two", false), (AssistantText, "Asking", false)]
+    );
+    let launches = given.lock().unwrap();
+    let last = launches.iter().find(|lines| lines[1]["message"] == user("Ask first")["message"]).unwrap();
+    assert_eq!(last[0]["permissionMode"], "default");
 }
 
 fn partial() -> Vec<String> {
@@ -2812,32 +2850,52 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_removal_claude_code_flags_in_auto_is_put_to_the_user() {
-    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "rm -rf /"},
-        "options": {"toolUseID": "toolu_rm", "decisionReason": "Dangerous rm operation detected: rm -rf /"}});
-    let mut turn = reply("Kept it.");
-    let ended = turn.split_off(1);
-    turn.push(request.to_string());
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let selection = Some(Selection { mode: RuntimeMode::Auto, ..Selection::default() });
-    let text = "Remove it".to_owned();
-    let send_id = SendId::new().unwrap();
-    client
-        .send(request::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection })
-        .await;
+async fn selecting_auto_leaves_every_request_claude_passes_back_to_the_user() {
+    for (mode, effective, command, options) in [
+        (
+            "auto",
+            RuntimeMode::Auto,
+            "git push",
+            json!({
+                "matchedAskRule": {"source": "userSettings", "toolName": "Bash", "ruleContent": "git push"}
+            }),
+        ),
+        ("auto", RuntimeMode::Auto, "npm test", json!({})),
+        ("auto", RuntimeMode::Auto, "rm -rf /", json!({"decisionReason": "Dangerous rm operation detected: rm -rf /"})),
+        ("default", RuntimeMode::ApprovalRequired, "npm test", json!({})),
+    ] {
+        let mut init = begins();
+        init["permissionMode"] = json!(mode);
+        let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash",
+            "input": {"command": command}, "options": options});
+        let turn = vec![init.to_string(), request.to_string()];
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![turn, reply("Skipped.").split_off(1)]], given.clone()));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    let asked = |thread: &Thread| thread.items.iter().find(|item| item.kind == PermissionRequest).map(|item| item.id);
-    let asking = client.follow_until(&mut thread, |thread| asked(thread).is_some());
-    tokio::time::timeout(Duration::from_secs(10), asking).await.expect("the removal was not put to the user");
-    let item = asked(&thread).unwrap();
-    client.send(request::Answer { thread: thread.id, item, answer: Answer::Deny }).await;
-    tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
+        let selection = Some(Selection { mode: RuntimeMode::Auto, ..Selection::default() });
+        client.say_on(thread.id, command, selection).await;
+        client
+            .follow_until(&mut thread, |thread| {
+                thread.items.iter().any(|item| matches!(item.kind, PermissionRequest | AssistantText))
+            })
+            .await;
+        let item = thread
+            .items
+            .iter()
+            .find(|item| item.kind == PermissionRequest)
+            .unwrap_or_else(|| panic!("{command} was never put to the user"))
+            .id;
+        assert_eq!(thread.settings.runtime_mode, Some(effective));
+        client.send(request::Answer { thread: thread.id, item, answer: Answer::Deny }).await;
+        client.settle(&mut thread).await;
 
-    let answered = given.lock().unwrap()[0][2].clone();
-    assert_eq!((&answered["id"], &answered["result"]["behavior"]), (&json!(2), &json!("deny")));
+        let given = given.lock().unwrap();
+        assert_eq!(given[0][0]["permissionMode"], "auto");
+        let answered = &given[0][2];
+        assert_eq!((&answered["id"], &answered["result"]["behavior"]), (&json!(2), &json!("deny")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

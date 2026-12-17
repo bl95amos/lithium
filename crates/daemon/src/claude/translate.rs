@@ -9,7 +9,7 @@ use lithium_protocol::{
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Map, json};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -26,9 +26,8 @@ pub enum Step {
     Windows(Vec<(String, u64)>),
     /// Tokens the conversation fills after Claude Code compacted it, of the window of the model Claude last ran on.
     UsedAfterCompaction(u64),
-    /// `detail` is none when the input has no fields, `call` when the turn does not hold the call, and `for_session`
-    /// when Claude Code offers nothing that would allow it again. `removal` is Claude Code's warning on a command its
-    /// check of removals flags as dangerous, by no rule of the user's.
+    /// `call` is absent when the turn does not hold the call. `for_session` holds the proposed changes shown
+    /// in `detail`. `removal` is Claude Code's warning on a dangerous removal, by no rule of the user's.
     Ask {
         key: Key,
         request: u64,
@@ -941,12 +940,13 @@ impl Translator {
                 let key = self.keys.next();
                 let mut options = options.unwrap_or_default();
                 let removal = options.removal(&tool_name);
-                let for_session = options.for_session(&tool_name);
+                let (scope, for_session) = options.session_changes().unzip();
+                let detail = input.detail(scope);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
                 self.requests.insert(id, (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
-                let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
+                let text = title.unwrap_or_else(|| input.summary(tool_name));
                 let input = input.into_value();
                 steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
             }
@@ -1410,33 +1410,25 @@ struct RequestOptions {
     matched_ask_rule: Option<serde_json::Value>,
     /// The permission updates Claude Code suggests would allow it again.
     #[serde(default, deserialize_with = "lenient")]
-    suggestions: Option<Each<Map<String, serde_json::Value>>>,
+    suggestions: Option<Vec<serde_json::Value>>,
     /// Set for a check that asks every time.
     #[serde(default, deserialize_with = "lenient")]
     suppress_always_allow_rule: Option<bool>,
 }
 
 impl RequestOptions {
-    fn for_session(&mut self, tool: &str) -> Option<serde_json::Value> {
-        if self.suppress_always_allow_rule == Some(true) {
+    // Keep the SDK's whole proposal together. Dropping a rule or inventing a fallback can change its scope.
+    fn session_changes(&mut self) -> Option<(String, serde_json::Value)> {
+        if self.suppress_always_allow_rule == Some(true) || self.matched_ask_rule.is_some() {
             return None;
         }
-        let suggested = self.suggestions.take().into_iter().flat_map(Each::readable);
-        let kept: Vec<_> = suggested
-            .map(|mut suggestion| {
-                suggestion.insert("destination".to_owned(), json!("session"));
-                suggestion
-            })
-            .collect();
-        Some(match kept.is_empty() {
-            true => json!([{
-                "type": "addRules",
-                "rules": [{"toolName": tool}],
-                "behavior": "allow",
-                "destination": "session",
-            }]),
-            false => json!(kept),
-        })
+        let mut updates = self.suggestions.take().filter(|updates| !updates.is_empty())?;
+        let mut lines = vec!["If allowed for this session".to_owned()];
+        for update in &mut updates {
+            lines.push(session_change(update)?);
+            update["destination"] = json!("session");
+        }
+        Some((lines.join("\n"), serde_json::Value::Array(updates)))
     }
 
     /// The SDK does not say which check asked, so the warning is known by its words.
@@ -1454,6 +1446,37 @@ impl RequestOptions {
             || reason == "This shell -c script runs rm and could not be checked"
             || reason == "A permission rule denies a command in this shell -c script";
         (tool == "Bash" && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
+    }
+}
+
+fn session_change(update: &serde_json::Value) -> Option<String> {
+    let kind = update["type"].as_str()?;
+    match kind {
+        "setMode" => Some(format!("Change permission mode to {}", mode_words(update["mode"].as_str()?.to_owned()))),
+        "addDirectories" | "removeDirectories" => {
+            let action = if kind == "addDirectories" { "Add" } else { "Remove" };
+            let paths = update["directories"].as_array()?;
+            let paths = paths.iter().map(|path| path.as_str()).collect::<Option<Vec<_>>>()?;
+            Some(format!("{action} directories: {}", paths.join(", ")))
+        }
+        "addRules" | "replaceRules" | "removeRules" => {
+            let action = match kind {
+                "addRules" => "Add",
+                "replaceRules" => "Replace",
+                _ => "Remove",
+            };
+            let behavior = update["behavior"].as_str()?;
+            let mut lines = vec![format!("{action} {behavior} rules:")];
+            for rule in update["rules"].as_array()? {
+                let tool = rule["toolName"].as_str()?;
+                lines.push(match rule.get("ruleContent") {
+                    None => format!("  {tool} (all calls)"),
+                    Some(content) => format!("  {tool}({})", content.as_str()?),
+                });
+            }
+            Some(lines.join("\n"))
+        }
+        _ => None,
     }
 }
 
@@ -1758,8 +1781,13 @@ impl Input {
         }
     }
 
-    fn detail(&self) -> Option<String> {
-        Some(self.0.lines()).filter(|detail| !detail.is_empty())
+    fn detail(&self, scope: Option<String>) -> Option<String> {
+        let input = self.0.lines();
+        match (scope, input.is_empty()) {
+            (scope, true) => scope,
+            (None, false) => Some(input),
+            (Some(scope), false) => Some(format!("{scope}\n{input}")),
+        }
     }
 
     fn given(&self, name: &str) -> ItemInput {

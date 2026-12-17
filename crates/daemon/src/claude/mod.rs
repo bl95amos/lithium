@@ -3,6 +3,7 @@
 mod attach;
 mod commands;
 pub(crate) mod launch;
+mod meter;
 mod options;
 mod subagents;
 mod translate;
@@ -11,11 +12,11 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::{LaunchSetup, required_program};
+use crate::accounts::{LaunchSetup, ProviderGeneration, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
-    TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
+    Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -95,7 +96,6 @@ const NOT_BYPASSING: &str =
 
 const BYPASS: &str = "bypassPermissions";
 const PLAN: &str = "plan";
-const AUTO: &str = "auto";
 
 fn permission_mode(selection: &Selection) -> &'static str {
     if selection.plan {
@@ -104,7 +104,7 @@ fn permission_mode(selection: &Selection) -> &'static str {
     match selection.mode {
         RuntimeMode::ApprovalRequired => "default",
         RuntimeMode::AutoAcceptEdits => "acceptEdits",
-        RuntimeMode::Auto => AUTO,
+        RuntimeMode::Auto => "auto",
         RuntimeMode::FullAccess => BYPASS,
     }
 }
@@ -466,8 +466,9 @@ pub struct ClaudeAgent {
 
 struct TurnHandles {
     subagents: Subagents,
-    account: Account,
+    account: (Account, ProviderGeneration),
     commands: Background,
+    meter: Meter,
 }
 
 /// What it wrote that is still to be read goes with it.
@@ -489,6 +490,8 @@ struct LiveAdapter {
     commands: Option<Background>,
     natives: subagents::Natives,
     usage: usage::Usage,
+    totals: meter::Totals,
+    meter: Option<Meter>,
     /// They go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
     starting: StartPhase,
@@ -535,9 +538,11 @@ impl StartPhase {
 impl LiveAdapter {
     fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
-        let (subagents, account, commands) = match told {
-            Some(TurnHandles { subagents, account, commands }) => (Some(subagents), Some(account), Some(commands)),
-            None => (None, None, None),
+        let (subagents, account, commands, meter) = match told {
+            Some(TurnHandles { subagents, account, commands, meter }) => {
+                (Some(subagents), Some(account), Some(commands), Some(meter))
+            }
+            None => (None, None, None, None),
         };
         let natives = subagents::Natives::new(subagents, stops);
         Self {
@@ -551,15 +556,21 @@ impl LiveAdapter {
             commands,
             natives,
             usage: usage::Usage::new(account),
+            totals: meter::Totals::new(),
+            meter,
             stopping,
             starting: StartPhase::Launching { since: Instant::now() },
         }
     }
 
-    /// What the adapter writes of subagents, limits, and Claude Code's start may come at any time.
+    /// What the adapter writes of subagents, limits, tokens used, and Claude Code's start may come at any time.
     fn observe(&mut self, line: &str) {
         self.natives.hear(line);
         self.usage.hear(line);
+        let used = self.totals.hear(line);
+        if let Some(meter) = &self.meter {
+            meter.count(used);
+        }
         self.starting = self.starting.after(line);
     }
 
@@ -569,6 +580,14 @@ impl LiveAdapter {
             self.calls = id;
             self.adapter.send(&call);
         }
+    }
+
+    /// Nothing waits on the answer, which comes ahead of anything of Claude's, since Claude Code reads its input in
+    /// order.
+    fn ask_totals(&mut self) {
+        self.calls += 1;
+        let call = self.totals.ask(self.calls);
+        self.adapter.send(&call);
     }
 
     /// The adapter's answer says no more, and is passed over as late.
@@ -606,9 +625,12 @@ impl LiveAdapter {
 
     /// A permission mode is taken only as a query starts, and Claude goes into plan mode by itself where its leaving
     /// plan is denied. An effort, once set, is cleared only by a new query.
-    fn runs(&self, on: &SessionSettings) -> bool {
+    fn runs(&self, on: &SessionSettings, has_selection: bool) -> bool {
         let clears_effort = self.on.effort.is_some() && on.effort.is_none();
-        self.on.mode == on.mode && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN) && !clears_effort
+        // An ordinary follow-up keeps a session grant. A fresh choice can narrow it again, even to the mode
+        // the query originally started in. Leave a stricter fallback from Claude alone.
+        let narrows = has_selection && runtime_mode(self.mode()) > runtime_mode(on.mode);
+        self.on.mode == on.mode && (self.mode() != PLAN || on.mode == PLAN) && !narrows && !clears_effort
     }
 
     fn mode(&self) -> &str {
@@ -716,11 +738,6 @@ impl LiveAdapter {
             Step::Ask { request, removal: Some(warning), .. } if self.mode() == BYPASS => {
                 eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                 Some(denial(*request, &removal_denied(warning)))
-            }
-            // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, but not a removal its
-            // check flagged: Auto asks before what is not routine.
-            Step::Ask { request, input, removal: None, .. } if self.on.mode == AUTO => {
-                Some(allowing(*request, input.clone()))
             }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
@@ -976,11 +993,12 @@ impl ClaudeAgent {
             && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
-            if !kept.runs(&on) && kept.background {
+            let reuse = kept.runs(&on, turn.has_selection());
+            if !reuse && kept.background {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
-            if kept.runs(&on)
+            if reuse
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
@@ -1013,11 +1031,19 @@ impl ClaudeAgent {
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let mut options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         launch::summaries(&mut options);
+        let provider = self.claude.launching.generation();
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let told =
-            TurnHandles { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
+        let told = TurnHandles {
+            subagents: turn.subagents(),
+            account: (turn.account().clone(), provider),
+            commands: turn.background(),
+            meter: turn.meter("claude"),
+        };
         let mut kept = LiveAdapter::new(adapter, on, Some(told));
+        if self.session.is_some() {
+            kept.ask_totals();
+        }
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
@@ -1269,7 +1295,7 @@ impl ClaudeAgent {
                         turn.say(ItemKind::Notice, NOT_BYPASSING);
                     }
                 }
-                Step::Limits(limits) => turn.limits(limits),
+                Step::Limits(limits) => kept.usage.report(limits),
                 Step::Used { model, used } => {
                     turn.context(ContextUsage { used, size: self.windows.get(&model).copied() });
                     self.used = Some((model, used));

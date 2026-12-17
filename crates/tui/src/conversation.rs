@@ -148,6 +148,7 @@ pub struct Conversation {
     /// On screen with the keyboard. The answer keys' moment counts only while it is.
     showing: bool,
     given: page::Rows,
+    resume_at: Cell<Option<f64>>,
     room: Room,
     /// The room as the conversation was last drawn in it.
     width: u16,
@@ -273,6 +274,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
+                resume_at: Cell::new(None),
                 width: room.width(),
                 filled: room.filled(),
                 room: room.clone(),
@@ -372,6 +374,11 @@ impl Conversation {
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         if self.reachable != reachable {
             self.reachable = reachable;
+            if !reachable {
+                // Outstanding reads went with the connection. A reopened thread can ask for them again.
+                self.contents.retain(|_, state| !matches!(state, FetchState::Reading));
+                self.wrap_approval(app);
+            }
             self.draw_waiting(app);
             self.draw_activity(app);
             for run in self.runs.iter().filter(|run| run.live) {
@@ -516,7 +523,7 @@ impl Conversation {
     pub fn answer_hints(&self) -> Vec<Hint> {
         let Some((asking, item)) = self.asking_item() else { return Vec::new() };
         match &asking.answering {
-            RequestKind::Request => request_hints(&item).to_vec(),
+            RequestKind::Request(approval) => approval.hints(&item),
             RequestKind::Question(call) => {
                 unanswered(&item).map(|(_, questions)| question_hints(call, questions)).unwrap_or_default()
             }
@@ -525,21 +532,27 @@ impl Conversation {
 
     /// None while the keys cannot act or the panel is too narrow for one of them whole. A question's answers stand in
     /// for the message box.
-    pub fn wants(&self, app: &App) -> Option<page::RequestRows> {
+    pub fn wants(&mut self, app: &App) -> Option<page::RequestRows> {
+        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
+            && approval.width != self.panel_room()
+        {
+            self.wrap_approval(app);
+        }
         let (asking, item) = self.asking_item()?;
         let room = self.panel_room();
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let request = match &asking.answering {
-            RequestKind::Request => {
-                let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
+            RequestKind::Request(approval) => {
+                let glanced = approval.lines.len().min(GLANCE_LINES) + usize::from(approval.more());
                 let line = wrapped(app, &self.led(app, asking, request_line(&item)), room).len().min(LINE_ROWS);
-                let named = request_hints(&item);
+                let named = approval.hints(&item);
                 let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if self.reachable && whole { hint_rows(named, room).len() } else { 0 };
+                let keys = if self.reachable && whole { hint_rows(&named, room).len() } else { 0 };
                 page::RequestRows {
                     line: rows(line),
                     lead: 1,
                     glance: rows(glanced),
+                    minimum_glance: if approval.more() { rows(glanced.min(2)) } else { rows(glanced) },
                     keys: rows(keys),
                     replaces: false,
                 }
@@ -554,10 +567,19 @@ impl Conversation {
                 let hints = question_hint_sets(questions);
                 let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if self.reachable && whole { answer_rows(call, questions, room) } else { 0 };
-                page::RequestRows { line: rows(line), lead, glance: 0, keys: rows(keys), replaces: true }
+                page::RequestRows { line: rows(line), lead, keys: rows(keys), replaces: true, ..Default::default() }
             }
         };
         Some(request)
+    }
+
+    /// Whether the user has begun an answer to what asks, which is held nowhere else until it is sent.
+    pub fn answering(&self) -> bool {
+        let begun = |asking: &OpenRequest| match &asking.answering {
+            RequestKind::Question(call) => call.begun() || !self.panel.own_line.value().is_empty(),
+            RequestKind::Request(_) => false,
+        };
+        self.reachable && self.asking.as_ref().is_some_and(begun)
     }
 
     /// Whether a question asks with its answers in the message box's place, where they hold the keys.
@@ -583,6 +605,17 @@ impl Conversation {
             self.refit(app);
         }
         let was = self.in_view();
+        // A zoomed companion can cover a newly opened conversation for several thread switches.
+        if self.resume_at.get().is_some() && rows.conversation > 0 {
+            self.once_laid_out(app, |conversation, _| {
+                if conversation.scroll.rect().height > 0.0
+                    && let Some(top) = conversation.resume_at.take()
+                    && conversation.finding.is_none()
+                {
+                    conversation.scroll.scroll_to(0.0, top);
+                }
+            });
+        }
         self.given = rows;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
         let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
@@ -1604,7 +1637,7 @@ impl Conversation {
             let after = now.as_ref().map(|(thread, item, ..)| (*thread, *item));
             let answering = |kind, unanswered| match kind {
                 ItemKind::Question => RequestKind::Question(Call::new(unanswered)),
-                _ => RequestKind::Request,
+                _ => RequestKind::Request(Approval::default()),
             };
             self.asking = now.map(|(thread, item, kind, shown, unanswered)| OpenRequest {
                 thread,
@@ -1613,6 +1646,7 @@ impl Conversation {
                 armed: false,
                 answering: answering(kind, unanswered),
             });
+            self.wrap_approval(app);
             // The user's own answer belongs to the question it was written for.
             self.panel.own_line.set_value("");
             if self.asking.is_some() {
@@ -1626,6 +1660,16 @@ impl Conversation {
             }
         }
         self.draw_panel(app);
+    }
+
+    fn wrap_approval(&mut self, app: &App) {
+        let room = self.panel_room();
+        let Some((asking, item)) = self.asking_item() else { return };
+        let RequestKind::Request(_) = asking.answering else { return };
+        let details = Approval::new(app, &item.attachments, &self.contents, room);
+        if let Some(asking) = &mut self.asking {
+            asking.answering = RequestKind::Request(details);
+        }
     }
 
     /// The answer keys act on what asks once it has been on screen with them for [`ARM_AFTER`].
@@ -1697,14 +1741,16 @@ impl Conversation {
         panel.choices.clear();
         panel.own_label.clear();
         panel.rows.afresh();
-        let (line, attachments, hints, padding) = match &asking.answering {
-            RequestKind::Request => {
+        let (line, hints, padding) = match &asking.answering {
+            RequestKind::Request(approval) => {
                 let line = self.led(app, asking, request_line(&item));
                 let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
                 let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
                 let line = vec!["?".fg(theme.warning).bold(), rest.fg(theme.foreground)];
                 panel.own.visible(false);
-                (line, &item.attachments[..], request_hints(&item).to_vec(), 0)
+                let detail = approval.shown(rows.glance);
+                panel.lines.under.set_text(detail.fg(theme.muted));
+                (line, approval.hints(&item), 0)
             }
             RequestKind::Question(call) => {
                 let Some((_, questions)) = unanswered(&item) else {
@@ -1734,7 +1780,7 @@ impl Conversation {
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, &[][..], question_hints(call, questions), padding)
+                (line, question_hints(call, questions), padding)
             }
         };
         // Until the keys act their rows are kept, so that nothing moves as they come.
@@ -1754,7 +1800,6 @@ impl Conversation {
         let lines = named.iter().map(|row| Line::naming(app, 0, row, room)).filter(|_| asking.armed);
         panel.named.show(lines.collect());
         panel.lines.line.set_text(line).height(rows.line);
-        panel.lines.glance(app, room, attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         panel.block.border_color(theme.warning).bg(theme.surface).padding_y(padding);
         // A question's choices and keys are set off from its text and from each other.
@@ -1837,7 +1882,7 @@ impl Conversation {
             return Did::Taken;
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
-            Some(RequestKind::Request) => self.request_key(app, key),
+            Some(RequestKind::Request(_)) => self.request_key(app, key),
             // A question that asks here holds the keys while it can be answered, ahead of the box.
             Some(RequestKind::Question(_)) => Did::Passed,
             None if ANSWER_KEYS.iter().any(|answer| key.matches(*answer)) => Did::Taken,
@@ -1846,6 +1891,25 @@ impl Conversation {
     }
 
     fn request_key(&mut self, app: &App, key: &KeyEvent) -> Did {
+        if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
+            && self.in_view()
+            && let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking
+        {
+            let forward = key.matches("ctrl+pagedown");
+            if forward && let Some((hash, _)) = &approval.preview {
+                let hash = *hash;
+                if matches!(self.contents.get(&hash), Some(FetchState::Reading)) {
+                    return Did::Taken;
+                }
+                self.contents.insert(hash, FetchState::Reading);
+                self.wrap_approval(app);
+                self.draw_panel(app);
+                return Did::Reads(vec![hash]);
+            }
+            approval.turn(forward, self.given.glance);
+            self.draw_panel(app);
+            return Did::Taken;
+        }
         let Some((&OpenRequest { thread, item: request, armed, .. }, item)) = self.asking_item() else {
             return Did::Passed;
         };
@@ -2361,6 +2425,12 @@ impl Conversation {
             Ok(text) => FetchState::Read(text.to_owned()),
             Err(reason) => FetchState::Failed(reason.to_owned()),
         };
+        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
+            && matches!(approval.preview, Some((hash, _)) if hash == sha256)
+        {
+            self.wrap_approval(app);
+            self.draw_panel(app);
+        }
         let holds = |item: &Item| {
             let given = item.input.as_ref().and_then(Input::attachment);
             given
@@ -2410,16 +2480,7 @@ impl Conversation {
         markdown.inline_hook(move |spans, context| links::linked(&linking, id, spans, context.source));
     }
 
-    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
-    /// whether it begins, which it does not where no reply names any.
-    pub fn choose_links(&mut self, app: &App) -> bool {
-        if self.links.is_some() {
-            self.end_links();
-            return false;
-        }
-        if self.marked.is_some() {
-            self.mark(app, None);
-        }
+    pub fn reply_links(&self) -> Vec<FoundLink> {
         let mut found = Vec::new();
         for item in &self.thread.read().items {
             let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
@@ -2432,6 +2493,20 @@ impl Conversation {
             markdown.rerun_inline_hook(|_| true);
             found.extend(self.linking.borrow_mut().counted());
         }
+        found
+    }
+
+    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
+    /// whether it begins, which it does not where no reply names any.
+    pub fn choose_links(&mut self, app: &App) -> bool {
+        if self.links.is_some() {
+            self.end_links();
+            return false;
+        }
+        if self.marked.is_some() {
+            self.mark(app, None);
+        }
+        let found = self.reply_links();
         let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
         let in_sight = |link: &FoundLink| self.link_row(app, link).is_some_and(|row| row >= top && row < top + rows);
         let Some(at) = found.iter().rposition(in_sight).or(found.len().checked_sub(1)) else { return false };
@@ -2539,6 +2614,14 @@ impl Conversation {
     pub fn away_from_end(&self) -> bool {
         let below = (self.scroll.content_view().rect().height - self.scroll.rect().height).max(0.0).floor();
         self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
+    }
+
+    pub fn reading_position(&self) -> Option<f64> {
+        self.resume_at.get().or_else(|| self.away_from_end().then(|| self.scroll.scroll_position().1))
+    }
+
+    pub fn resume_reading(&self, top: f64) {
+        self.resume_at.set(Some(top));
     }
 
     pub fn scrolls(&self) -> bool {
@@ -3234,7 +3317,7 @@ struct OpenRequest {
 }
 
 enum RequestKind {
-    Request,
+    Request(Approval),
     /// Made anew whenever another call asks, or the thread takes a reply to one of its questions.
     Question(Call),
 }
@@ -3591,9 +3674,80 @@ const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
 
 const WORDS_ALONE: &str = "Send approval feedback without attachments or added context.";
 
-fn request_hints(request: &Item) -> &'static [Hint] {
-    let session = request.request.as_ref().is_some_and(|request| request.takes.session);
-    &REQUEST_HINTS[..if session { 3 } else { 2 }]
+#[derive(Default)]
+struct Approval {
+    width: usize,
+    lines: Vec<String>,
+    preview: Option<(ContentHash, String)>,
+    page: usize,
+}
+
+impl Approval {
+    fn new(app: &App, attachments: &[Attachment], contents: &HashMap<ContentHash, FetchState>, width: usize) -> Self {
+        let room = width.saturating_sub(GLANCE_INDENT.into());
+        let mut details = Self { width, ..Self::default() };
+        for attachment in attachments {
+            let text = match attachment {
+                Attachment::Stored { sha256, preview: Some(preview), .. } => match contents.get(sha256) {
+                    Some(FetchState::Read(text)) => printable(text),
+                    state => {
+                        let status = match state {
+                            Some(FetchState::Reading) => "Loading details…".to_owned(),
+                            Some(FetchState::Failed(why)) => {
+                                cut_end(app, &format!("Load failed: {}", printable_line(why)), room)
+                            }
+                            _ => "… preview".to_owned(),
+                        };
+                        details.preview = Some((*sha256, status));
+                        printable(preview)
+                    }
+                },
+                _ => attachment_text(attachment),
+            };
+            details.lines.extend(text.lines().flat_map(|line| broken(app, line, room)));
+        }
+        details
+    }
+
+    fn more(&self) -> bool {
+        self.preview.is_some() || self.lines.len() > GLANCE_LINES
+    }
+
+    fn hints(&self, item: &Item) -> Vec<Hint> {
+        let session = item.request.as_ref().is_some_and(|request| request.takes.session);
+        let mut hints = REQUEST_HINTS[..if session { 3 } else { 2 }].to_vec();
+        if self.preview.is_some() {
+            hints.push(Hint::own("ctrl+pagedown", "load"));
+        } else if self.more() {
+            hints.extend([Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")]);
+        }
+        hints
+    }
+
+    // A short pane may have only one row for the text and one for the page number.
+    fn pages(&self, rows: u16) -> std::slice::Chunks<'_, String> {
+        let text = usize::from(rows).saturating_sub(usize::from(self.more()));
+        self.lines.chunks(text.max(1))
+    }
+
+    fn turn(&mut self, forward: bool, rows: u16) {
+        let last = self.pages(rows).len().saturating_sub(1);
+        let page = self.page.min(last);
+        self.page = if forward { (page + 1).min(last) } else { page.saturating_sub(1) };
+    }
+
+    fn shown(&self, rows: u16) -> String {
+        let mut pages = self.pages(rows);
+        let count = pages.len();
+        let page = self.page.min(count.saturating_sub(1));
+        let mut shown = pages.nth(page).unwrap_or_default().to_vec();
+        if let Some((_, status)) = &self.preview {
+            shown.push(status.clone());
+        } else if self.more() {
+            shown.push(format!("Page {} of {count}", page + 1));
+        }
+        shown.join("\n")
+    }
 }
 
 fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {

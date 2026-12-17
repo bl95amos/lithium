@@ -69,9 +69,29 @@ pub struct Link {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disconnected {
     pub reason: String,
-    pub retrying: bool,
+    pub outage: Outage,
+}
+
+/// What a link that is down waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outage {
     /// No attempt to reach the daemon has ended yet, so nothing says whether it can be reached.
-    pub untried: bool,
+    Untried,
+    Retrying,
+    /// The daemon speaks an older protocol. It is tried again, since updating its machine brings the two level.
+    Older,
+    /// The daemon speaks a newer protocol, which only a newer app speaks, so the link waits for the app to be replaced.
+    Newer,
+    /// Nothing that is expected brings it back.
+    Refused,
+}
+
+impl Outage {
+    /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
+    /// daemon had yet to show it took waits to be sent again.
+    pub fn ends(self) -> bool {
+        self != Self::Refused
+    }
 }
 
 /// The new connection follows no thread and not the workspace. What the app sends after it hears this goes over it.
@@ -287,39 +307,46 @@ impl Outbox {
     }
 }
 
-enum ConnectFailure {
-    /// Worth trying again: a daemon starting, or an older one upgraded and restarted, changes it.
-    Unanswered(io::Error),
-    /// Answers the same however often it is asked, so it is not tried again.
-    Refused(io::Error),
+/// `outage` says what ends it.
+#[derive(Debug)]
+struct ConnectFailure {
+    outage: Outage,
+    error: io::Error,
 }
 
-/// An older daemon is tried again, since upgrading and restarting it brings the two level; a newer one is not, since
-/// only a newer `lithium` speaks to it.
+impl ConnectFailure {
+    /// Worth trying again: a daemon starting changes it.
+    fn unanswered(error: io::Error) -> Self {
+        Self { outage: Outage::Retrying, error }
+    }
+
+    /// Answers the same however often it is asked, so it is not tried again.
+    fn refused(error: io::Error) -> Self {
+        Self { outage: Outage::Refused, error }
+    }
+}
+
 fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectFailure {
     let versions = format!("protocol {theirs}, where this lithium speaks {ours}");
-    match theirs < ours {
+    let (outage, reason) = match theirs < ours {
         true => {
             let upgrade = match on {
                 Some(on) => format!("update {on}, with lithium update there, and restart its daemon"),
                 None => "restart it, with lithiumd service restart".to_owned(),
             };
-            ConnectFailure::Unanswered(io::Error::other(format!(
-                "{daemon} runs an older Lithium ({versions}): {upgrade}"
-            )))
+            (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
         }
-        false => ConnectFailure::Refused(io::Error::other(format!(
-            "{daemon} runs a newer Lithium ({versions}): quit lithium and open it again, once lithium update has \
-             updated this machine"
-        ))),
-    }
+        false => {
+            let upgrade = "update this machine, with lithium update, then open lithium again";
+            (Outage::Newer, format!("{daemon} runs a newer Lithium ({versions}): {upgrade}"))
+        }
+    };
+    ConnectFailure { outage, error: io::Error::other(reason) }
 }
 
 impl From<ConnectFailure> for io::Error {
     fn from(failed: ConnectFailure) -> Self {
-        match failed {
-            ConnectFailure::Unanswered(error) | ConnectFailure::Refused(error) => error,
-        }
+        failed.error
     }
 }
 
@@ -340,10 +367,10 @@ impl Link {
         let opening = encode(&MachinesHello::current());
         // A restart can change the thread protocol. Machine requests only need MachinesHello.
         let (mut link, _) = Self::meet(path, user, hello_within, &opening).await?;
-        let line = next_line(&mut link.lines).await.map_err(ConnectFailure::Unanswered)?;
+        let line = next_line(&mut link.lines).await.map_err(ConnectFailure::unanswered)?;
         link.received += 1;
         let hello: MachinesHello =
-            decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
+            decode(&line).map_err(|error| ConnectFailure::refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
         }
@@ -358,11 +385,11 @@ impl Link {
     ) -> Result<Self, ConnectFailure> {
         let Some(on) = on else { return Self::connect_as(path, user, hello_within).await };
         let mut link = Self::for_machines(path, user, hello_within).await?;
-        match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(ConnectFailure::Unanswered)? {
+        match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(ConnectFailure::unanswered)? {
             MachinesAnswer::Done => {}
-            MachinesAnswer::Unreachable { reason } => return Err(ConnectFailure::Unanswered(io::Error::other(reason))),
-            MachinesAnswer::Refused { reason } => return Err(ConnectFailure::Refused(io::Error::other(reason))),
-            _ => return Err(ConnectFailure::Refused(io::Error::other("the daemon answered with what was not asked"))),
+            MachinesAnswer::Unreachable { reason } => return Err(ConnectFailure::unanswered(io::Error::other(reason))),
+            MachinesAnswer::Refused { reason } => return Err(ConnectFailure::refused(io::Error::other(reason))),
+            _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
             link.writer.write_all(&encode(&Hello::current())).await?;
@@ -371,14 +398,14 @@ impl Link {
         let line = tokio::time::timeout(hello_within, exchange)
             .await
             .map_err(|_| {
-                ConnectFailure::Unanswered(io::Error::new(
+                ConnectFailure::unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("the daemon on {on} did not say hello within {} seconds", hello_within.as_secs_f32()),
                 ))
             })?
-            .map_err(ConnectFailure::Unanswered)?;
+            .map_err(ConnectFailure::unanswered)?;
         link.received += 1;
-        let hello: Hello = decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
+        let hello: Hello = decode(&line).map_err(|error| ConnectFailure::refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
@@ -423,7 +450,7 @@ impl Link {
         let line = tokio::time::timeout(hello_within, exchange)
             .await
             .map_err(|_| {
-                ConnectFailure::Unanswered(io::Error::new(
+                ConnectFailure::unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
@@ -432,10 +459,10 @@ impl Link {
                     ),
                 ))
             })?
-            .map_err(ConnectFailure::Unanswered)?;
+            .map_err(ConnectFailure::unanswered)?;
         let no_daemon = |why: String| {
             let reason = format!("the program listening at {} is no daemon of this kind: {why}", path.display());
-            ConnectFailure::Refused(io::Error::new(io::ErrorKind::InvalidData, reason))
+            ConnectFailure::refused(io::Error::new(io::ErrorKind::InvalidData, reason))
         };
         let line = String::from_utf8(line)
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
@@ -590,7 +617,7 @@ impl Link {
     fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
         let told = Told { machine, listener };
         let reason = format!("lithium has yet to reach {on}");
-        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true, untried: true }));
+        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, outage: Outage::Untried }));
         LinkTask::start(None, path, Some(on), told)
     }
 
@@ -652,7 +679,7 @@ async fn keep(
             let Some(reason) = up.serve(queue, &told).await else { return };
             refresh.mark_unchanged();
             waits.dropped_after(since.elapsed());
-            if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
+            if !told.tell(Heard::Dropped(Disconnected { reason, outage: Outage::Retrying })).await {
                 return;
             }
         }
@@ -665,22 +692,17 @@ async fn keep(
         }
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
-            Err(ConnectFailure::Unanswered(error)) => {
-                let reason = error.to_string();
-                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
+            Err(failed) => {
+                let (outage, reason) = (failed.outage, failed.error.to_string());
+                if !told.tell(Heard::Dropped(Disconnected { reason, outage })).await {
                     return;
                 }
-                continue;
-            }
-            Err(ConnectFailure::Refused(error)) => {
-                let reason = error.to_string();
-                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await
-                    || on.is_none()
-                    || refresh.changed().await.is_err()
-                {
-                    return;
+                if matches!(outage, Outage::Newer | Outage::Refused) {
+                    if on.is_none() || refresh.changed().await.is_err() {
+                        return;
+                    }
+                    waits = Backoff::new();
                 }
-                waits = Backoff::new();
                 continue;
             }
         };
@@ -735,7 +757,7 @@ async fn open(path: &Path, user: LocalUser) -> Result<(Reader, Writer), ConnectF
 
 fn unreached(path: &Path, error: io::Error) -> ConnectFailure {
     match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
             error.kind(),
             format!(
                 "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
@@ -744,24 +766,24 @@ fn unreached(path: &Path, error: io::Error) -> ConnectFailure {
             ),
         )),
         // The socket and the directories to it are this account's own wherever its daemon serves.
-        io::ErrorKind::PermissionDenied => ConnectFailure::Refused(io::Error::new(
+        io::ErrorKind::PermissionDenied => ConnectFailure::refused(io::Error::new(
             error.kind(),
             format!(
                 "the socket at {} is not this account's to use, so another account may serve it: {error}",
                 path.display()
             ),
         )),
-        _ => ConnectFailure::Unanswered(error),
+        _ => ConnectFailure::unanswered(error),
     }
 }
 
 fn served_by(path: &Path, user: LocalUser, peer: io::Result<LocalUser>) -> Result<(), ConnectFailure> {
     let peer = peer.map_err(|error| {
         let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
-        ConnectFailure::Unanswered(io::Error::new(error.kind(), reason))
+        ConnectFailure::unanswered(io::Error::new(error.kind(), reason))
     })?;
     user.check_peer(peer.0).map_err(|error| {
-        ConnectFailure::Refused(io::Error::new(
+        ConnectFailure::refused(io::Error::new(
             error.kind(),
             format!(
                 "the socket at {} is served by another account, so lithium will not use it: {error}",
@@ -852,7 +874,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected, HELLO_WITHIN)).await
         });
 
-        let Err(ConnectFailure::Refused(refused)) = link.expect("the interface refused at once") else {
+        let Err(ConnectFailure { outage: Outage::Refused, error: refused }) =
+            link.expect("the interface refused at once")
+        else {
             panic!("the interface took the stranger, or would try it again");
         };
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
@@ -876,7 +900,8 @@ mod tests {
         });
         drop(listener);
 
-        let Err(ConnectFailure::Unanswered(error)) = link.expect("the interface gave up in time") else {
+        let Err(ConnectFailure { outage: Outage::Retrying, error }) = link.expect("the interface gave up in time")
+        else {
             panic!("the interface took the listener, or would not try again");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
@@ -913,9 +938,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let not_hello = met_saying(&path, b"SSH-2.0-OpenSSH\n");
 
-        assert!(matches!(cut_off, Err(ConnectFailure::Unanswered(_))), "a hello cut off was not to be tried again");
+        assert!(
+            matches!(cut_off, Err(ConnectFailure { outage: Outage::Retrying, .. })),
+            "a hello cut off was not to be tried again"
+        );
         for (what, met) in [("not UTF-8", not_text), ("no hello", not_hello)] {
-            let Err(ConnectFailure::Refused(error)) = met else { panic!("a first line {what} was to be tried again") };
+            let Err(ConnectFailure { outage: Outage::Refused, error }) = met else {
+                panic!("a first line {what} was to be tried again")
+            };
             assert!(error.to_string().contains("is no daemon of this kind"), "{error}");
         }
     }

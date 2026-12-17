@@ -3,10 +3,11 @@
 //! written goes through [`Shown`], which no change the file keeps can be made into.
 
 use super::{ListChange, ListSender};
-use crate::store::{Activity, Journal, RecordFailure, Store, WholeLines};
+use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
+use crate::usage::{Count, Reporting, Usage, Used};
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, Source, TerminalNumber, Thread as Snapshot,
-    ThreadEvent, ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, Source, TerminalActivity,
+    TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::io;
 use tokio::sync::broadcast;
@@ -37,16 +38,19 @@ pub(super) struct Log {
     activity: Activity,
     /// What the thread's agent last kept, as its file holds it.
     kept: Option<String>,
+    /// As its file holds it, conversation set aside or not.
+    usage: Usage,
 }
 
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
 /// only while the daemon runs, or its source says it again.
 pub(super) enum Shown {
     Head(Option<Head>),
-    Terminal { number: TerminalNumber, running: bool },
+    Terminal { number: TerminalNumber, running: bool, activity: Option<TerminalActivity> },
     Commands(Vec<BackgroundCommand>),
     Limits(Limits),
     Context(ContextUsage),
+    Usage(Vec<ModelUsage>),
     Starting(Option<String>),
     Titling(bool),
     SetupPrinted(Vec<String>),
@@ -57,10 +61,11 @@ impl From<Shown> for ThreadEvent {
     fn from(shown: Shown) -> Self {
         match shown {
             Shown::Head(head) => Self::HeadChanged { head },
-            Shown::Terminal { number, running } => Self::Terminal { number, running },
+            Shown::Terminal { number, running, activity } => Self::Terminal { number, running, activity },
             Shown::Commands(commands) => Self::Commands { commands },
             Shown::Limits(limits) => Self::LimitsChanged { limits },
             Shown::Context(context) => Self::ContextChanged { context },
+            Shown::Usage(usage) => Self::UsageChanged { usage },
             Shown::Starting(starting) => Self::Starting { starting },
             Shown::Titling(running) => Self::Titling { running },
             Shown::SetupPrinted(lines) => Self::SetupPrinted { lines },
@@ -107,15 +112,8 @@ impl Followers {
 }
 
 impl Log {
-    pub(super) fn open(
-        thread: Snapshot,
-        next_item: u64,
-        journal: Journal,
-        activity: Activity,
-        kept: Option<String>,
-        rested: bool,
-        list: ListSender,
-    ) -> Self {
+    pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
+        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
         let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
@@ -133,6 +131,7 @@ impl Log {
             listed,
             activity,
             kept,
+            usage,
         }
     }
 
@@ -216,6 +215,20 @@ impl Log {
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         let (thread, summary) = (&self.thread, &self.summary);
+        // A command can become awaited without changing the count or the turn's state.
+        let activity_changed = || {
+            (matches!(
+                event,
+                ThreadEvent::Commands { .. }
+                    | ThreadEvent::Terminal { .. }
+                    | ThreadEvent::PullRequestWatched { .. }
+                    | ThreadEvent::PullRequestUnlinked { .. }
+                    | ThreadEvent::PullRequestLinked { .. }
+            ) || matches!(
+                summary.state,
+                lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
+            )) && thread.activity() != *summary.activity
+        };
         if thread.state() != summary.state
             || thread.project != summary.project
             || thread.title() != summary.title
@@ -226,6 +239,7 @@ impl Log {
             || thread.pull_request_badge() != summary.pull_request
             || thread.tasks_running() != summary.tasks_running
             || thread.commands_running() != summary.commands_running
+            || activity_changed()
             || thread.listed_allows() != summary.allowed
             || self.activity.sent_or_made() != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
@@ -248,6 +262,19 @@ impl Log {
     pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
         self.kept = Some(kept.to_owned());
+    }
+
+    /// The file keeps each count, and the thread's followers are told what they come to.
+    pub(super) fn used(&mut self, provider: &str, counts: Vec<Count>) {
+        let used = Used { at: crate::projects::now(), provider: provider.to_owned(), counts };
+        if self.journal.used(&used) {
+            self.usage.add(used);
+            self.show(Shown::Usage(self.usage.by_model()));
+        }
+    }
+
+    pub(super) fn add_usage(&self, reporting: &mut Reporting) {
+        reporting.add(&self.usage);
     }
 
     /// Of the changes told so far, the last of which a follower that follows now has seen.
@@ -326,7 +353,7 @@ impl Log {
         if self.followers.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
-        store.delete(self.thread.id, &self.journal)?;
+        store.delete(self.thread.id, &self.journal, &mut self.usage)?;
         self.listed = self.list.send(ListChange::Unlisted(self.thread.id));
         self.followers = None;
         Ok(At::of(Source::Workspace, self.listed))

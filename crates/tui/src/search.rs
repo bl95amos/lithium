@@ -15,8 +15,9 @@ use lithium_client::data::{
     self, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId, WHOLE_WORD, fold_search_query,
     match_class, score_search_terms, score_thread,
 };
+use lithium_client::group::GroupKey;
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use opentui::input::KeyEvent;
@@ -131,8 +132,8 @@ pub struct OfferedCommand {
 pub enum SearchChoice {
     Run(Command),
     Settings(settings::Section),
-    Project(ProjectAt),
-    Open(ThreadId),
+    Project(GroupKey),
+    Open(ThreadAt),
     Find { thread: ThreadId, item: ItemId, find: String },
     Back,
 }
@@ -149,7 +150,7 @@ enum Choice {
     Command(usize),
     Section(settings::Section),
     Project(Box<PickableProject>),
-    Thread(ThreadId, Option<data::Hint>),
+    Thread(ThreadAt, Option<data::Hint>),
     Message(FoundMessage),
     Key(usize, usize),
 }
@@ -158,8 +159,8 @@ enum Choice {
 enum ChoiceKey {
     Command(Command),
     Section(settings::Section),
-    Project(ProjectAt),
-    Thread(ThreadId),
+    Project(GroupKey),
+    Thread(ThreadAt),
     Message(ThreadId, ItemId),
     Key(usize, usize),
 }
@@ -352,7 +353,7 @@ impl Search {
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Command(at)) => Some(SearchChoice::Run(self.offered[*at].command)),
                 Some(Choice::Section(section)) => Some(SearchChoice::Settings(*section)),
-                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.at)),
+                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.key)),
                 Some(Choice::Thread(thread, _)) => Some(SearchChoice::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
@@ -369,7 +370,7 @@ impl Search {
         match choice {
             Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
             Choice::Section(section) => ChoiceKey::Section(*section),
-            Choice::Project(project) => ChoiceKey::Project(project.at),
+            Choice::Project(project) => ChoiceKey::Project(project.key),
             Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
             Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
             Choice::Key(section, at) => ChoiceKey::Key(*section, *at),
@@ -404,7 +405,7 @@ impl Search {
                 list.listed().map(|summary| summary.id).filter(|id| Some(*id) != self.shown).collect();
             recent.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
             recent.truncate(RECENT);
-            let recent = recent.into_iter().map(|id| Choice::Thread(id, None)).collect();
+            let recent = recent.into_iter().map(|id| Choice::Thread(list.at(id), None)).collect();
             return vec![("Actions", actions), ("Recent Threads", recent)];
         }
         let terms = |choice: Choice, terms: &[&str], typos: bool| {
@@ -447,9 +448,12 @@ impl Search {
                 let matched = score_thread(&query, &summary.title, branch, project.as_deref(), typos)?;
                 let group = if Some(found.thread) == self.shown { 0.0 } else { matched.quality };
                 let rank = Rank { quality: matched.quality, group, strong: matched.strong, whole: matched.whole_words };
-                Some((Choice::Thread(found.thread, found.hint.clone()), rank))
+                Some((Choice::Thread(list.at(found.thread), found.hint.clone()), rank))
             });
-            matched.collect()
+            // The list already has these titles. Searching other machines' messages would send them the query.
+            let elsewhere =
+                list.elsewhere().filter_map(|(at, thread)| terms(Choice::Thread(at, None), &[&thread.title], typos));
+            matched.chain(elsewhere).collect()
         };
         let groups = |typos: bool| -> Vec<(&'static str, Vec<(Choice, Rank)>)> {
             match actions_only {
@@ -467,7 +471,7 @@ impl Search {
         let best = |rows: &[(Choice, Rank)]| rows.iter().map(|(_, rank)| match_class(rank.group)).max();
         matched.sort_by_key(|(_, rows)| std::cmp::Reverse(best(rows)));
         let threads_match = matched.iter().any(|(heading, _)| *heading == "Threads");
-        let is_shown = |choice: &Choice| matches!(choice, Choice::Thread(thread, _) if Some(*thread) == self.shown);
+        let is_shown = |choice: &Choice| matches!(choice, Choice::Thread(thread, _) if Some(*thread) == self.shown.map(|id| list.at(id)));
         let mut sections: Vec<(&'static str, Vec<Choice>)> = matched
             .into_iter()
             .map(|(heading, rows)| {
@@ -490,7 +494,7 @@ impl Search {
             .iter()
             .flat_map(|(_, rows)| rows)
             .filter_map(|choice| match choice {
-                Choice::Thread(thread, _) => Some(*thread),
+                Choice::Thread(at, _) if *at == list.at(at.id) => Some(at.id),
                 _ => None,
             })
             .collect();
@@ -597,9 +601,11 @@ impl Search {
                 return listed.map(|listed| self.key_line(app, listed, chosen)).into_iter().collect();
             }
             Choice::Thread(thread, _) => *thread,
-            Choice::Message(found) => found.thread,
+            Choice::Message(found) => list.at(found.thread),
         };
-        let Some(summary) = list.summary(thread) else { return Vec::new() };
+        let elsewhere = thread != list.at(thread.id);
+        let list = list.on(thread.machine);
+        let Some(summary) = list.summary(thread.id) else { return Vec::new() };
         let project = list.project_title(summary.project).map(|title| one_line(app, &title)).unwrap_or_default();
         let branch = branch_shown(app, summary.head.as_ref(), summary.worktree);
         let line = || {
@@ -647,9 +653,14 @@ impl Search {
                 [Span::raw(indent), Span::raw(field).fg(theme.muted)].into_iter().chain(marked).collect()
             }
             _ => {
-                let parts =
-                    [project.as_str(), branch.as_str(), &one_line(app, crate::accounts::provider_name(&summary.agent))]
-                        .map(str::to_owned);
+                let machine = if elsewhere { one_line(app, &list.name()) } else { String::new() };
+                let parts = [
+                    machine.as_str(),
+                    project.as_str(),
+                    branch.as_str(),
+                    &one_line(app, crate::accounts::provider_name(&summary.agent)),
+                ]
+                .map(str::to_owned);
                 let description = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 vec![Span::raw(indent), Span::raw(description).fg(theme.muted)]
             }
@@ -794,16 +805,8 @@ impl Dialog for Search {
             Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {
                 return DialogOutcome::Took;
             }
-            Some(SearchChoice::Project(project)) => {
-                let list = around.list();
-                let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
-                match (list.newest_open_among(project), folder) {
-                    (Some(thread), _) => Ask::Found { thread, find: None },
-                    (None, Some(folder)) => Ask::New { machine: project.machine, folder, text: None },
-                    (None, None) => return DialogOutcome::Took,
-                }
-            }
-            Some(SearchChoice::Open(id)) => Ask::Found { thread: ThreadAt::new(on, id), find: None },
+            Some(SearchChoice::Project(project)) => Ask::ResumeProject(project),
+            Some(SearchChoice::Open(thread)) => Ask::Found { thread, find: None },
             Some(SearchChoice::Find { thread, item, find }) => {
                 Ask::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
             }

@@ -14,6 +14,10 @@ const LISTING_LIMIT: Duration = Duration::from_secs(10);
 const NO_PLUGINS: [&str; 6] =
     ["--config", "features.connectors=false", "--config", "features.plugins=false", "--config", "features.apps=false"];
 
+/// The writer is handed the text it turns into a title or a message, so it takes no shell to read files with and no
+/// web search to send them through. Given after the launch arguments, which could turn either back on.
+const NO_REACH: [&str; 4] = ["--config", "features.shell_tool=false", "--config", "web_search=disabled"];
+
 const EFFORT: &str = "low";
 
 pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
@@ -64,6 +68,7 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
     }
     args.extend(["--config".into(), format!("model_reasoning_effort=\"{effort}\"")]);
     args.extend(["--config", "features.codex_hooks=false", "--config", "features.hooks=false"].map(String::from));
+    args.extend(NO_REACH.map(String::from));
     if let Some(tier) = tier {
         args.extend(["--config".into(), format!("service_tier=\"{tier}\"")]);
     }
@@ -119,7 +124,7 @@ struct Shared {
 const EXEC: Shared = Shared {
     switches: &["--strict-config", "--oss"],
     valued: &["--config", "-c", "--enable", "--disable", "--local-provider", "--profile", "-p"],
-    off: &["apps", "connectors", "plugins", "hooks", "codex_hooks"],
+    off: &["apps", "connectors", "plugins", "hooks", "codex_hooks", "shell_tool"],
 };
 
 const LISTING: Shared = Shared {

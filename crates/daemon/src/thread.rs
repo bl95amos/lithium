@@ -7,6 +7,7 @@ use crate::goal;
 use crate::machines::Standing;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
+use crate::usage::Reporting;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
@@ -142,6 +143,7 @@ impl WeakListSender {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
+    ConfigurationChanged,
     Listed(ThreadSummary),
     Unlisted(ThreadId),
     Project(Project),
@@ -153,6 +155,7 @@ pub(crate) enum ListChange {
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
     Accounts,
+    Models(String, lithium_protocol::ModelList),
     Writer(Writer),
     LinearChanged,
     Favorites(lithium_protocol::Favorites),
@@ -458,6 +461,11 @@ impl Thread {
     pub(crate) fn glance<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.record.peek();
         Some(read(state.log.live()?))
+    }
+
+    /// Nothing, once the thread is deleted.
+    pub(crate) fn add_usage(&self, reporting: &mut Reporting) {
+        self.record.peek().log.add_usage(reporting);
     }
 
     pub fn events(&self) -> Option<Changes> {
@@ -1097,10 +1105,9 @@ impl State {
 
 impl Record {
     fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, rested, .. } = stored;
         Self {
             state: Arc::new(Mutex::new(State {
-                log: Log::open(thread, next_item, journal, activity, kept, rested, list),
+                log: Log::open(stored, list),
                 turn: TurnState::default(),
                 commands: CommandsState::default(),
                 setup: SetupState::default(),
@@ -1283,16 +1290,18 @@ mod tests {
         let (one, two) = (TerminalNumber(1), TerminalNumber(2));
 
         // The first of number 1 says it ended after the second of that number began.
-        thread.terminals().running(one, true);
-        thread.terminals().running(two, true);
-        thread.terminals().running(one, true);
-        thread.terminals().running(one, false);
+        use crate::terminal::Update::{Ended, Started};
+        use lithium_protocol::TerminalId;
+        thread.terminals().update(one, Started(TerminalId(1)));
+        thread.terminals().update(two, Started(TerminalId(2)));
+        thread.terminals().update(one, Started(TerminalId(3)));
+        thread.terminals().update(one, Ended(TerminalId(1), Default::default()));
         let after_one = thread.subscribe().unwrap().0.terminals;
-        thread.terminals().running(one, false);
+        thread.terminals().update(one, Ended(TerminalId(3), Default::default()));
 
         assert_eq!(after_one, [one, two], "the thread said a terminal ended while another of its number ran");
         let told: Vec<ThreadEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        let running = |number, running| ThreadEvent::Terminal { number, running };
+        let running = |number, running| ThreadEvent::Terminal { number, running, activity: None };
         assert_eq!(told, [running(one, true), running(two, true), running(one, false)]);
     }
 

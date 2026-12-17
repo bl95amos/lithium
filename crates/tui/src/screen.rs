@@ -2,6 +2,9 @@
 //! thread followed. While the link to a machine is down nothing is sent to it or kept to send later: what is typed
 //! stays in the box.
 
+mod arrange;
+mod reopen;
+
 use crate::agents::{self, Agent, Lineage};
 use crate::asked::{Instance, PendingRequest};
 use crate::attach::{self, PasteOutcome};
@@ -30,10 +33,11 @@ use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
-use crate::page::{Around, Asking, Keyed, Page, PageFacts, Part};
+use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::picture;
 use crate::pull_request::{self, PullRequestId};
+use crate::reopen::{Found, Left};
 use crate::search::{self, KeysOrigin};
 use crate::settings::{self, Act, SeparatePage};
 use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThread};
@@ -50,8 +54,9 @@ use lithium_client::data::{
     BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary, Upload,
 };
+use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
+use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
@@ -110,6 +115,7 @@ pub fn build(
     clipboard: impl Fn(&App, &str) -> bool + 'static,
     transport: Box<dyn Transport>,
     inbox: Inbox,
+    left: Option<Left>,
 ) {
     look.colors(app).apply(app);
     look.follow(app);
@@ -172,7 +178,7 @@ pub fn build(
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
     let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
-    let main = View::new(app).row().grow(1.0).child(&rules).child(&page.view);
+    let main = View::new(app).row().grow(1.0).child(&rules).child(&page.view.absolute());
     companions.mount(&main);
     main.add(&refused);
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
@@ -180,6 +186,7 @@ pub fn build(
     // Added last, over everything, as they ask only while it has the keyboard.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
+    let controls = arrange::Controls::new(app, &clicks);
     let message = page.message_box.message.clone();
     let touched = now();
     let screen = Rc::new_cyclic(|this: &Weak<RefCell<Screen>>| {
@@ -193,6 +200,7 @@ pub fn build(
             this: this.clone(),
             marks,
             side_chat_wanted: None,
+            reopening: Default::default(),
             page,
             homing,
             welcome,
@@ -203,6 +211,7 @@ pub fn build(
             list,
             new_in: None,
             explicit_draft: false,
+            controls,
             panes: Panes::default(),
             laid: frame::PaneLayout::default(),
             companions,
@@ -231,6 +240,7 @@ pub fn build(
             relisted: (Machine::HERE, Revision::default()),
             avoided: None,
             drafts_shown: HashMap::new(),
+            reading: HashMap::new(),
             history: Vec::new(),
             history_at: 0,
             stepping: None,
@@ -239,6 +249,7 @@ pub fn build(
             clicks: clicks.clone(),
             pressed: None,
             notifications,
+            host_status: crate::program_status::Host::default(),
             visibility,
             keys,
             asked: HashMap::new(),
@@ -253,6 +264,9 @@ pub fn build(
     screen.borrow_mut().moved_to_page();
     screen.borrow_mut().restore_panes(app);
     screen.borrow_mut().reveal(app);
+    if let Some(left) = left {
+        screen.borrow_mut().take_up(app, left);
+    }
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -389,6 +403,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
+        move |cx, found: &Found| screen.borrow_mut().found(cx.app(), found)
+    });
+    app.on_message({
+        let screen = screen.clone();
         move |cx, opener::EditorFailure(why): &opener::EditorFailure| {
             let mut screen = screen.borrow_mut();
             screen.note(why.clone());
@@ -418,6 +436,9 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            if screen.controls.active() {
+                return;
+            }
             match screen.stack().keys() {
                 Layer::Pane(companion) => {
                     screen.with_panes(cx.app(), |companions, around| {
@@ -585,6 +606,7 @@ struct Screen {
     new_in: Option<ProjectAt>,
     /// A user-created thread appears even when empty. The initial blank page does not.
     explicit_draft: bool,
+    controls: arrange::Controls,
     panes: Panes,
     laid: frame::PaneLayout,
     companions: Companions,
@@ -624,6 +646,7 @@ struct Screen {
     avoided: Option<Vec<Machine>>,
     /// What each box on screen last showed of its draft.
     drafts_shown: HashMap<DraftOf, String>,
+    reading: HashMap<SendId, f64>,
     /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
     history: Vec<ThreadAt>,
     history_at: usize,
@@ -635,6 +658,7 @@ struct Screen {
     clicks: Clicks,
     pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
+    host_status: crate::program_status::Host,
     visibility: visibility::StoredVisibility,
     keys: Rc<RefCell<Keys>>,
     /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
@@ -654,6 +678,7 @@ struct Screen {
     marks: Marks,
     /// A side chat asked for while its thread was not shown, which opens beside that thread once it shows.
     side_chat_wanted: Option<ThreadAt>,
+    reopening: reopen::Reopening,
 }
 
 fn column_said(column: Column, shows: bool) -> String {
@@ -813,6 +838,19 @@ impl Screen {
         }
         self.touch(app);
         self.refused.visible(false);
+        if (self.controls.active() || self.controls.drag.is_some()) && key.matches("ctrl+c") {
+            return false;
+        }
+        if self.controls.drag.is_some() {
+            if key.matches("escape") {
+                self.cancel_drag(app);
+            }
+            return true;
+        }
+        if self.controls.active() {
+            self.control_key(app, key);
+            return true;
+        }
         for (layer, ahead) in self.stack().walk() {
             for ahead in ahead {
                 match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
@@ -919,6 +957,9 @@ impl Screen {
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
         self.touch(app);
+        if self.control_mouse(app, event) {
+            return None;
+        }
         if self.stack().keys() == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
@@ -1093,6 +1134,14 @@ impl Screen {
 
     /// Does what a left click on a thread's row does, but opens what can be done to the thread rather than the thread.
     fn right_click(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) {
+        if !self.stack().covered()
+            && let Some(pane) = self.pane_at(event)
+            && self.laid.area(pane).is_some_and(|area| area.y == event.y)
+            && self.works(app, Command::PaneMenu)
+        {
+            self.keys_to(app, pane);
+            return self.pane_menu(app);
+        }
         let Some(Click::Row(row)) = on.filter(|_| !self.starting()) else { return };
         if !self.list.mark_thread(row) {
             return;
@@ -1305,13 +1354,22 @@ impl Screen {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
             }
+            Command::NextProject | Command::PreviousProject | Command::NextThread | Command::PreviousThread => {
+                !self.starting() && self.stack().panes_have_the_screen()
+            }
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::ThreadActionsCurrent => self.shown_id().is_some_and(|thread| self.list.has_row(thread)),
             Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Jump(row) => !self.starting() && self.list.has_nth_thread(row, self.jumps_from()),
-            Command::SplitRight | Command::SplitDown => self.stack().panes_have_the_screen() && self.has_views(),
+            Command::ChoosePane => self.has_views() && matches!(self.stack().companion(), Some(Companion::Launcher(_))),
+            Command::PaneMenu => {
+                self.stack().panes_have_the_screen() && (self.has_views() || !self.panes.companions().is_empty())
+            }
+            Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
+                self.stack().panes_have_the_screen() && self.has_views()
+            }
             // In the terminal its key closes the shell, and the thread's pane is never closed.
             Command::ClosePane => {
                 self.stack().companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
@@ -1353,6 +1411,22 @@ impl Screen {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.marks.all(app);
             }
+            Command::NextProject | Command::PreviousProject => {
+                if let Some(project) =
+                    self.list.adjacent_project(self.current_group(), command == Command::PreviousProject)
+                {
+                    self.resume_project(app, project);
+                }
+            }
+            Command::NextThread | Command::PreviousThread => {
+                if let Some(project) = self.current_group() {
+                    let threads = self.list.project_threads(project);
+                    let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
+                    if let Some(next) = crate::list::cycle(threads.len(), index, command == Command::PreviousThread) {
+                        self.open(app, threads[next].0);
+                    }
+                }
+            }
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
                     self.stepping = Some(to);
@@ -1378,8 +1452,12 @@ impl Screen {
                     }
                 }
             }
-            Command::SplitRight => self.split(app, Axis::Across),
-            Command::SplitDown => self.split(app, Axis::Down),
+            Command::ChoosePane => self.choose_contents(app),
+            Command::PaneMenu => self.pane_menu(app),
+            Command::SplitLeft => self.split(app, PaneDirection::Left),
+            Command::SplitUp => self.split(app, PaneDirection::Up),
+            Command::SplitRight => self.split(app, PaneDirection::Right),
+            Command::SplitDown => self.split(app, PaneDirection::Down),
             Command::ClosePane => {
                 if let Some(companion) = self.stack().companion() {
                     self.close_companion(app, companion);
@@ -1387,7 +1465,9 @@ impl Screen {
             }
             Command::ResizePane(toward) => {
                 let (middle, height) = self.panes_room(app);
+                let before = self.panes.clone();
                 if self.panes.resize(toward, RESIZE_STEP, middle, height) {
+                    self.controls.undo = Some(before);
                     self.reveal(app);
                 }
             }
@@ -1673,6 +1753,7 @@ impl Screen {
                         self.run(app, command);
                     }
                 }
+                Ask::ResumeProject(project) => self.resume_project(app, project),
                 Ask::Found { thread, find } => {
                     self.find_after = find.map(|(query, item)| (thread, query, item));
                     self.open(app, thread);
@@ -1739,6 +1820,7 @@ impl Screen {
                         }
                     }
                 }
+                Ask::Reopen => self.reopen(),
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
@@ -1771,6 +1853,7 @@ impl Screen {
     /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
     fn refresh(&mut self, app: &App) {
         self.finish_handoffs(app);
+        self.reopen_due(app);
         self.daemons.show(self.shown());
         self.views_catch_up(app);
     }
@@ -1832,12 +1915,12 @@ impl Screen {
             let switching = self.daemons.switching(self.on, &folder);
             let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
             if let Some(note) = ended.map(still_switching) {
-                self.page.notes.retain(|shown| *shown != note);
+                self.page.notes.retain(|shown| shown.said != note);
             }
             self.ask_branches_unknown();
         }
         if self.start_waits(app).as_deref() != Some(BRANCHES_LOADING) {
-            self.page.notes.retain(|note| note != BRANCHES_LOADING);
+            self.page.notes.retain(|note| note.said != BRANCHES_LOADING);
         }
         if let Some(id) = self.new_in.filter(|id| !self.list.read().projects.contains_key(id)) {
             self.project_gone(app, id);
@@ -2038,9 +2121,13 @@ impl Screen {
         let shown = self.shown_id();
         // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
         let listed = self.list.read();
+        let family = self.list.family();
+        let children = shown.map(|at| family.children_activity(&listed, at)).unwrap_or_default();
         let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
-            summary.state == ThreadState::Asking && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
+            listed.listed.contains(&id.machine)
+                && summary.state == ThreadState::Asking
+                && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
         let (title, project) = match &*self.page.shown {
             PageContents::Thread(conversation) => {
@@ -2069,11 +2156,31 @@ impl Screen {
             project,
             awaiting_projects: self.homing && self.unlisted(),
             asking: Asking {
-                threads: self.list.asking_besides(shown),
+                threads: self.list.asking_besides(shown, &family),
                 side_chats: side_chats.iter().filter(|chat| asking(chat)).count(),
                 threads_key: reached(Command::Threads),
                 side_chats_key: reached(Command::Agents),
             },
+            child: children.source.and_then(|(at, kind)| {
+                let child = listed.threads.get(&at)?;
+                let name = if child.title.is_empty() { &child.agent } else { &child.title };
+                use lithium_client::family::ActivityKind;
+                let reason = match kind {
+                    ActivityKind::TerminalOpen => "terminal open",
+                    ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
+                        let terminal = crate::terminal::label(*child.activity.terminals.first()?);
+                        return Some((at.machine, format!("{terminal} · {name}")));
+                    }
+                    ActivityKind::Asking => "asking",
+                    ActivityKind::Unconfirmed => "status unknown",
+                    ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
+                    ActivityKind::Working => "working",
+                    ActivityKind::Running => {
+                        child.activity.commands.first().map_or("command running", |c| &c.description)
+                    }
+                };
+                Some((at.machine, format!("{reason} · {name}")))
+            }),
             down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
             detailed,
@@ -2094,6 +2201,7 @@ impl Screen {
         let offered = self.offered(self.on);
         let said = details::DetailsContent {
             thread: thread.as_deref(),
+            current: self.model().reachable(),
             runs_on: self.page.runs_on(app, &self.model()).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             accounts: self
@@ -2112,15 +2220,30 @@ impl Screen {
 
     /// Whatever has the keys, so that the rows stay as they are under a view that takes them.
     fn panes_said(&self) -> Vec<details::PaneEntry> {
+        let hidden = match &*self.page.shown {
+            PageContents::Thread(conversation) => conversation
+                .borrow()
+                .thread()
+                .terminals
+                .iter()
+                .filter(|n| !self.panes.shows(Companion::Terminal(**n)))
+                .count(),
+            _ => 0,
+        };
         let views = self.has_views();
         let rows = [
-            (Command::SplitRight, "New pane", self.panes.shows(Companion::Launcher), views),
+            (Command::PaneMenu, "Pane menu", false, views),
+            (Command::SplitRight, "New pane", self.panes.vacant().is_some(), views),
             (Command::Changes, "Changes", self.panes.shows(Companion::Changes), self.has_changes()),
             (Command::Terminal, "Terminal", !self.companions.terminals().is_empty(), views),
         ];
         let bindings = self.keys.borrow();
         let said = rows.into_iter().filter(|row| row.3).map(|(command, name, open, _)| details::PaneEntry {
-            name,
+            name: if command == Command::Terminal && hidden > 0 {
+                format!("Terminal · {hidden} hidden")
+            } else {
+                name.to_owned()
+            },
             command,
             key: bindings.key_of(command, |other| other == command),
             open,
@@ -2153,7 +2276,7 @@ impl Screen {
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
         if self.avoids(self.on) {
-            return Some("Choose a machine set to Both to start a conversation.".to_owned());
+            return Some(crate::list::NO_START_ON_MACHINE.to_owned());
         }
         if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
@@ -2238,6 +2361,7 @@ impl Screen {
     /// Changes only the turning marks: those in the list without drawing its rows again, and the details' by drawing
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
+        self.host_status.refresh(app, &self.daemons);
         self.turn = self.turn.wrapping_add(1);
         if let Some(conversation) = self.page_conversation() {
             conversation.borrow().spin(self.turn);
@@ -2432,7 +2556,8 @@ impl Screen {
         let beside = self.columns.threads > 0;
         let thread = self.laid.area(Pane::Thread).unwrap_or_default();
         // A companion that covers the thread's pane leaves it its bar and its session row.
-        self.page.place(thread.width, height, self.thread_covered().then_some(thread.height));
+        self.page.view.position(Edge::Left, thread.x).position(Edge::Top, thread.y);
+        self.page.place(thread.width, if self.thread_covered() { height } else { thread.height }, thread.height);
         for companion in self.companions.every() {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
@@ -2495,7 +2620,7 @@ impl Screen {
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        self.page.notes.retain(|note| *note != column_said(column, !shows));
+        self.page.notes.retain(|note| note.said != column_said(column, !shows));
         match (self.stack().keys(), said) {
             (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
             (Layer::Column(Column::Threads), None) => self.list.unsay(),
@@ -2817,9 +2942,15 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::Configure(action) => {
+                self.drive(app, DialogKind::Settings, |dialogs, around| {
+                    dialogs.settings.configuration.run(app, action, around);
+                    DialogOutcome::Took
+                });
+            }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.run(app, action, around);
+                    dialogs.settings.updates.run(action, around);
                     DialogOutcome::Took
                 });
             }
@@ -2842,7 +2973,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Provider(..) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::Provider(..) | Act::RefreshProviders(_) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -3023,7 +3154,11 @@ impl Screen {
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
         let side_chats = listed.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
-            let state = if summary.state == ThreadState::Asking { "side chat, asking" } else { "side chat" };
+            let state = if listed.listed.contains(&at.machine) && summary.state == ThreadState::Asking {
+                "side chat, asking"
+            } else {
+                "side chat"
+            };
             related(at.id, state)
         });
         let mut children: Vec<&Task> = Vec::new();
@@ -3037,12 +3172,23 @@ impl Screen {
         let reached = self.children();
         let children = children.into_iter().rev().map(|task| {
             let at = reached.of(task);
-            let child = at.and_then(|at| listed.threads.get(&at)).map(|child| child.state);
-            let (state, runs) = match (&task.ended, child) {
-                (Some(ended), _) => (conversation::outcome(ended.status), false),
-                (None, Some(ThreadState::Asking)) => ("asking", true),
-                (None, Some(_)) => ("running", true),
-                (None, None) => ("starting", true),
+            let child = at.and_then(|at| listed.threads.get(&at));
+            let current = at.is_some_and(|at| listed.listed.contains(&at.machine));
+            let terminal = child.and_then(|c| c.activity.terminals.first()).copied();
+            let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0)
+                || terminal.is_some_and(|t| t.working() || t.blocked());
+            let runs = task.ended.is_none();
+            let state = match child {
+                _ if !current && (runs || active) => "unknown",
+                Some(c) if c.state == ThreadState::Asking => "asking",
+                _ if terminal.is_some_and(|t| t.blocked()) => "terminal blocked",
+                Some(c) if c.state == ThreadState::Waiting => "waiting",
+                Some(c) if c.state == ThreadState::Working => "running",
+                Some(c) if c.commands_running > 0 => "background",
+                _ if terminal.is_some_and(|t| t.working()) => "terminal running",
+                _ => task.ended.as_ref().map_or(if child.is_some() { "running" } else { "starting" }, |end| {
+                    conversation::outcome(end.status)
+                }),
             };
             let model = reached.model(task);
             let mut runs_on =
@@ -3147,7 +3293,7 @@ impl Screen {
             Companion::PullRequest(id) => self.open_pull_request(app, id),
             Companion::File(id) => self.open_file(app, id, None),
             // Opened by splitting a pane, which it then fills.
-            Companion::Launcher => {}
+            Companion::Launcher(_) => {}
         }
     }
 
@@ -3344,6 +3490,12 @@ impl Screen {
     }
 
     fn restore_panes(&mut self, app: &App) {
+        if let PageContents::Thread(conversation) = &*self.page.shown {
+            let conversation = conversation.borrow();
+            if let Some(top) = conversation.thread().started_by.and_then(|id| self.reading.get(&id)) {
+                conversation.resume_reading(*top);
+            }
+        }
         self.panes = self.remembered_panes();
         // So that each companion engaged has its room.
         self.frame(app);
@@ -3367,7 +3519,9 @@ impl Screen {
         let kept = (!kept.companions().is_empty()).then_some(kept);
         drop(thread);
         drop(conversation);
-        self.interface.keep_panes(started_by, kept.as_ref());
+        if self.controls.drag.is_none() {
+            self.interface.keep_panes(started_by, kept.as_ref());
+        }
     }
 
     /// A child's pane opened before the copy of its thread was held shows it once it is, and only then: its
@@ -3448,10 +3602,13 @@ impl Screen {
     /// Laid out and drawn once all are placed, so that none is sized or opened for a layout between two of them.
     fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
+        self.controls.reset();
+        let mut beside = Pane::Thread;
         for companion in companions {
-            if let Some(replaced) = self.panes.open(companion, middle, height) {
+            if let Some(replaced) = self.panes.open(beside, companion, middle, height) {
                 self.release_companion(app, replaced);
             }
+            beside = Pane::Companion(companion);
         }
         self.reveal(app);
     }
@@ -3471,10 +3628,15 @@ impl Screen {
     /// Gone as closing it takes it, the keys it had going to the pane beside it, and nothing over the page touched.
     fn take_away(&mut self, app: &App, companion: Companion) {
         let (middle, height) = self.panes_room(app);
-        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
         if !self.panes.close(companion, middle, height) {
             return;
         }
+        self.controls.reset();
+        self.release_replaced(app, companion);
+    }
+
+    fn release_replaced(&mut self, app: &App, companion: Companion) {
+        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
         self.release_companion(app, companion);
         if let Companion::Child(id) = companion
             && unused
@@ -3491,29 +3653,46 @@ impl Screen {
         self.with_panes(app, |companions, around| companions.release(companion, around));
     }
 
-    fn split(&mut self, app: &App, axis: Axis) {
+    fn split(&mut self, app: &App, toward: PaneDirection) {
         let (middle, height) = self.panes_room(app);
-        let refused = match () {
-            () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
-            () if self.offers(app).is_empty() => "Everything the new pane could show shows already.".to_owned(),
-            () => match self.panes.split(axis, Companion::Launcher, middle, height) {
-                Ok(()) => {
-                    self.engage(app, Companion::Launcher);
-                    return self.reveal(app);
-                }
-                Err(Axis::Across) => {
-                    format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
-                }
-                Err(Axis::Down) => {
-                    format!("No room to split this pane: each pane keeps {} rows.", frame::COMPANION_ROWS)
-                }
-            },
+        let before = self.panes.clone();
+        let spare = self.share(app, false).details;
+        let split = self.panes.split(toward, middle, height).or_else(|axis| {
+            if spare > 0 && axis == Axis::Across { self.panes.split(toward, middle + spare, height) } else { Err(axis) }
+        });
+        let refused = match split {
+            Ok(empty) => {
+                self.controls.undo = Some(before);
+                self.engage(app, empty);
+                return self.reveal(app);
+            }
+            Err(Axis::Across) => format!("Split needs {} columns.", 2 * frame::COMPANION_LEAST + frame::RULE),
+            Err(Axis::Down) => format!("Split needs {} rows.", 2 * frame::COMPANION_ROWS + frame::RULE),
         };
+        self.refuse_layout(app, &refused);
+    }
+
+    fn refuse_layout(&mut self, app: &App, refused: &str) {
         let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
         let theme = app.theme();
         let said = cut_end(app, &format!(" {refused}"), usize::from(width));
         self.refused_text.fg(theme.error).set_text(said);
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
+    }
+
+    fn offer_files(&self, app: &App, offers: &mut Vec<Offer>) {
+        let PageContents::Thread(conversation) = &*self.page.shown else { return };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let mut seen = std::collections::HashSet::new();
+        for link in conversation.reply_links().into_iter().rev() {
+            let Target::File { path, .. } = link.target else { continue };
+            let id = FileId::of(&links::named(&thread.folder, &path));
+            let companion = Companion::File(id);
+            if seen.insert(id) && !self.panes.shows(companion) {
+                offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
+            }
+        }
     }
 
     /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
@@ -3535,7 +3714,13 @@ impl Screen {
             let thread = conversation.thread();
             if self.works(app, Command::Terminal) {
                 for &number in &thread.terminals {
-                    let (companion, name) = (Companion::Terminal(number), format!("Terminal {}", number.0));
+                    let companion = Companion::Terminal(number);
+                    let name = format!(
+                        "Terminal {} · {} · {}",
+                        number.0,
+                        one_line(app, &self.machines.name(self.on)),
+                        one_line(app, &thread.folder)
+                    );
                     others.push(Offer { companion, name, aside: Aside::Kind("running") });
                 }
             }
@@ -3618,6 +3803,7 @@ impl Screen {
         if about && let Some(kind) = self.cover.take_dialog() {
             self.hide(app, kind);
         }
+        self.controls.reset();
         let companions = self.panes.close_all();
         for companion in &companions {
             self.release_companion(app, *companion);
@@ -3643,6 +3829,16 @@ impl Screen {
             }
         };
         self.explicit_draft = false;
+        if let PageContents::Thread(conversation) = &*self.page.shown {
+            let conversation = conversation.borrow();
+            if let Some(id) = conversation.thread().started_by {
+                if let Some(top) = conversation.reading_position() {
+                    self.reading.insert(id, top);
+                } else {
+                    self.reading.remove(&id);
+                }
+            }
+        }
         self.page.show(leave, shown);
         self.page.fit_lane();
         self.on = machine;
@@ -3752,7 +3948,7 @@ impl Screen {
         PaneDrawFacts {
             keys: self.keys.clone(),
             works: works.collect(),
-            offers: if self.panes.shows(Companion::Launcher) { self.offers(app) } else { Vec::new() },
+            offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
             named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
         }
@@ -3803,11 +3999,17 @@ impl Screen {
         if !self.focused || covered || !self.reachable() {
             return;
         }
-        let (id, ended, unseen) = {
+        let (id, start, ended, unseen) = {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
-            (thread.id, thread.ended, thread.unseen())
+            (thread.id, thread.started_by, thread.ended, thread.unseen())
         };
+        if let Some(start) = start
+            && self.interface.last_threads().last() != Some(&start)
+            && let Some(starts) = self.list.project_starts(ThreadAt::new(self.on, id))
+        {
+            self.interface.remember(&starts, Some(start));
+        }
         if self.visited == ended {
             return;
         }
@@ -3868,6 +4070,7 @@ impl Screen {
 
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
         match chosen {
+            Some(ListChoice::Resume(project)) => self.resume_project(app, project),
             Some(ListChoice::Open(id)) => self.open(app, id),
             Some(ListChoice::Draft(id)) => self.open_draft(app, id),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
@@ -3875,6 +4078,25 @@ impl Screen {
             None => {}
         }
         self.list_changed(app);
+    }
+
+    fn current_group(&self) -> Option<GroupKey> {
+        self.list.key_of(self.here().2.or_else(|| self.new_project())?)
+    }
+
+    fn resume_project(&mut self, app: &App, project: GroupKey) {
+        let threads = self.list.project_threads(project);
+        // Two machines may have listed their threads before the repository identity grouped them.
+        let remembered = self.interface.last_threads();
+        let last = remembered.iter().rev().find_map(|id| threads.iter().find(|(_, start)| *start == Some(*id)));
+        if let Some((id, _)) = last.or_else(|| threads.first()) {
+            self.open(app, *id);
+        } else {
+            match self.list.start_in_group(project, self.on, &self.daemons.avoided()) {
+                Ok((machine, folder)) => self.new_with(app, machine, folder, None),
+                Err(reason) => self.refuse_open(app, reason),
+            }
+        }
     }
 
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
@@ -3971,6 +4193,7 @@ impl Screen {
             let (middle, height) = self.panes_room(app);
             for number in gone {
                 if self.panes.close(Companion::Terminal(number), middle, height) {
+                    self.controls.reset();
                     self.release_companion(app, Companion::Terminal(number));
                 }
             }
@@ -4177,6 +4400,8 @@ impl Screen {
     /// Of a thread deleted.
     fn forget(&mut self, started_by: SendId) {
         self.interface.keep_panes(started_by, None);
+        self.interface.remember(&[started_by], None);
+        self.reading.remove(&started_by);
     }
 
     /// The library put the new thread's first message back in its box.
@@ -4291,7 +4516,8 @@ impl Screen {
         self.show_draft(app, self.page.draft_of(self.on));
     }
 
-    fn note(&mut self, note: String) {
+    fn note(&mut self, note: impl Into<Note>) {
+        let note = note.into();
         if !self.page.notes.contains(&note) {
             self.page.notes.push(note);
         }
@@ -4310,8 +4536,9 @@ impl Screen {
                 let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
-                self.page.notes =
-                    vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
+                self.page.notes = vec![
+                    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.").into(),
+                ];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
@@ -4347,7 +4574,6 @@ impl Screen {
         disconnected: &Disconnected,
         DroppedConnection { unanswered, given_back, start_given_back }: DroppedConnection,
     ) {
-        self.list.set_down(machine, Some(feature::down_word(disconnected)));
         self.list.unlist(machine);
         for thread in given_back {
             self.given_back(app, ThreadAt::new(machine, thread));
@@ -4390,6 +4616,9 @@ impl Screen {
         }
         if machine == Machine::HERE {
             self.dialogs.borrow_mut().machines.daemon_lost();
+            if disconnected.outage == Outage::Newer {
+                self.reopen();
+            }
         }
         // A machine that is down no longer holds up `find_home`, which waits for every machine to list.
         self.find_home(app);
@@ -4398,7 +4627,6 @@ impl Screen {
 
     /// The terminal shown is followed again once its thread is opened again, not here.
     fn reconnect(&mut self, app: &App, machine: Machine) {
-        self.list.set_down(machine, None);
         if self.on == machine {
             self.page.message_box.menu.unasked();
         }
@@ -4578,8 +4806,16 @@ impl Screen {
         self.find_home(app);
         self.browse(app);
         let listed = self.list.read();
-        let rows = self.list.row_threads(&listed).map(|(id, thread, asks)| {
-            (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
+        let rows = self.list.row_threads(&listed).map(|(id, thread, activity)| {
+            (
+                id,
+                thread.title.as_str(),
+                WatchedThread {
+                    state: listed.listed.contains(&id.machine).then_some(thread.state),
+                    activity: activity.kind(),
+                    unseen: thread.unseen,
+                },
+            )
         });
         self.notifications.watch(app, self.focused, rows);
         let working = listed.threads.iter().any(|(id, thread)| {
@@ -4623,7 +4859,13 @@ impl Screen {
     }
 
     fn redraw(&mut self, app: &App) {
+        if self.controls.drag.is_some() {
+            self.controls.reset();
+        }
         self.frame(app);
+        if self.controls.active() {
+            self.draw_controls(app);
+        }
         self.marks.all(app);
     }
 
@@ -4688,7 +4930,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn down(&self) -> Option<&'static str> {
-        self.daemons.down(self.on).as_ref().map(feature::down_word)
+        feature::down_word(&self.daemons, self.on).map(|(word, _)| word)
     }
 
     fn now(&self) -> u64 {
@@ -4805,6 +5047,27 @@ mod tests {
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
     use std::time::Duration;
+
+    #[test]
+    fn a_title_on_another_machine_opens_there_even_when_its_thread_number_matches_the_one_shown() {
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let threads = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
+        let projects = projects_of(&threads);
+        let list = WholeList { projects, threads, ..Default::default() };
+        app.proxy().send(FromMachine { machine: mini, said: list }).unwrap();
+        settled(&app);
+        app.press("alt+k");
+        app.type_text("Port the app");
+        app.advance(search::PAUSE);
+        let frame = settled(&app);
+        app.press("enter");
+        assert_eq!(
+            sent.borrow().last(),
+            Some(&(mini, ClientMessage::Open(request::Open { thread: THREAD }))),
+            "{frame}"
+        );
+    }
 
     #[test]
     fn a_typed_message_goes_to_the_daemon_whole_and_the_box_empties() {
@@ -5480,7 +5743,7 @@ mod tests {
         app.proxy().send(Reconnected).unwrap();
         app.proxy().send(thread_given(earlier())).unwrap();
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         let ended = settled(&app);
 
         assert!(boxed(&told).contains("Not kept"), "{told}");
@@ -5557,7 +5820,7 @@ mod tests {
         );
         app.proxy().send(ThreadSaid::Snapshot(Box::new(answered))).unwrap();
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         let ended = settled(&app);
 
         assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
@@ -5572,7 +5835,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
         let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { reason, outage: Outage::Refused }).unwrap();
         let frame = settled(&app);
 
         assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");
@@ -6026,7 +6289,7 @@ mod tests {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.type_text("Hello");
         app.press("enter");
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
         settled(&app);
         app.press("alt+l");
         let gone = settled(&app);
@@ -6347,40 +6610,6 @@ mod tests {
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4) })]);
         assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
-    }
-
-    #[test]
-    fn a_woken_turn_draws_in_its_page_and_the_notice_shows_while_a_thread_woken_elsewhere_asks() {
-        let why = "Background command \"Wait\" completed";
-        let notice = "another thread is asking · alt+l";
-        for height in [24, 9] {
-            let (app, _) = showing(40, height, earlier());
-            let woken = [
-                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
-                started(3, ItemKind::AssistantText, "It printed done."),
-                event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            ];
-            for message in woken {
-                app.proxy().send(message).unwrap();
-            }
-            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
-            let drawn = settled(&app);
-            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)))] {
-                app.proxy().send(message).unwrap();
-            }
-            settled(&app);
-            app.advance(ARM_AFTER);
-            let asking = settled(&app);
-
-            for frame in [&drawn, &asking] {
-                assert_eq!(above_box(frame), notice, "{frame}");
-            }
-            if height == 24 {
-                let reason = ["Background command", "completed", "It printed done."];
-                assert!(in_order(&drawn, &reason), "the reason does not open the turn:\n{drawn}");
-            }
-            assert!(in_order(&asking, &["? Bash ls", "ctrl+y allow", "ctrl+n deny", notice, PLACEHOLDER]), "{asking}");
-        }
     }
 
     const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";

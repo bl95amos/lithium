@@ -41,6 +41,8 @@ In a new thread with no available provider, press `Alt+M` or try to send a messa
 
 **Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
+After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
+
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
 
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
@@ -89,15 +91,27 @@ Each line of the mise settings in the README's steps answers to something:
 
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage any reachable member. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
-**Check for updates** asks each reachable machine to find a compatible GitHub release on its own channel. **Check** on a machine asks just that one. Choose **Update** for one machine or **Update all** for the group and confirm with Ctrl+Y. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
+**Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
-A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. After the daemon reports the new version, save any unsent drafts and choose **Reopen Lithium** to launch the updated interface. A foreground daemon needs the command line.
+Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Confirm with Ctrl+Y. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
+
+A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
+
+Once this machine's daemon reports the new version, the interface replaces itself with the one just installed, as [Reopening after an update](#reopening-after-an-update) says. An update that leaves this machine out replaces nothing.
 
 Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 
-Keep linked machines on compatible builds. A change to the protocol can interrupt connections until the other machines are updated too. Dev builds can change the protocol more than once before the next stable release.
+Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
 After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+
+#### Reopening after an update
+
+An open interface replaces itself with the installed one in two cases: an update confirmed in its Settings reaches this machine, or this machine's daemon comes back speaking a newer protocol, as after `lithium update` in another terminal. It waits until an open dialog or a question in the projects list is closed, and until an answer you have begun to an agent's question is sent, so nothing half typed there is lost. **Reopen Lithium** in **Settings > Updates** does the same by hand where this machine's daemon runs another version than the interface.
+
+The new interface takes over the same process and terminal, on the same thread or new thread. It has every unsent message with its attachments and comments, an edit of a waiting message, each new thread not yet started, and the model chosen for a next message. A message the old interface sent and the daemon had not shown it took is sent again under the same ID, so the daemon takes it once. The page says the new version and names each machine whose update failed. Where the thread cannot be opened, as while its machine is still on the older version, the interface opens on a new thread and the message waits for the thread to open.
+
+All of this passes through one file, `userdata/left-<process id>.json`, which only you can read. The new interface removes it once it has read it. If the new program does not start, the file stays, and the error names the command that brings everything back: `lithium --resume <file>`. Quitting Lithium writes no such file and discards what was not sent. Scroll positions are not carried.
 
 ## Running
 
@@ -113,6 +127,7 @@ With the daemon running, type `lithium` to open the interface.
 ```
 lithium [--on <machine>] [--agent <name>]
 lithium [--on <machine>] --thread <id>
+lithium --resume <file>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
@@ -125,6 +140,7 @@ lithiumd service (install | restart | uninstall)
 `lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd --version` prints the daemon version.
 
 - `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
+- `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
 - `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
 - The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
@@ -139,7 +155,15 @@ By default the agent starts beside it. With "Wait for it to finish before the ag
 
 A worktree an agent asks for, for a task it delegates or a thread it launches, runs the command only where that agent works in full access and not in plan mode. A scheduled task's worktree follows the task's own permissions the same way. A daemon stopped while the command runs ends it. When the daemon starts again, it runs the command again only where the agent was still waiting for it.
 
+### Scheduled tasks
+
+Use an interval of at least one minute (`everyMs` of 60000). A task that continues in an existing thread uses the thread’s model, permissions and Plan setting when its turn starts. This includes changes made while the prompt was queued. A task that starts a new thread uses the settings saved with the task.
+
 ### GitHub pull requests
+
+Pass `repository` as `owner/name`. Lithium takes the host from the thread’s Git remote when available. To link or watch a pull request on another host, sign in to that host with `gh` first. Watches report who commented and link to the discussion. Use `pull_request_read` with `"include":["comments","threads"]` for the text.
+
+For `pull_request_list` and `pull_request_create`, pass the Git checkout root as `folder`. Relative paths start at the thread’s folder. In Full Access outside Plan mode, the checkout can belong to an independent repository you haven’t added to Lithium. In other modes, use a project on this machine, a worktree of the thread’s repository, an initialized submodule or its worktree.
 
 To change where an open pull request will merge, pass the target branch name as `base` to `pull_request_update`. For example, `{"repository":"owner/repo","number":7,"base":"dev"}` moves PR #7 to `dev`. Name the repository receiving the contribution, even when the source branch is in a fork. Omit `base` to keep the current target.
 
@@ -165,22 +189,29 @@ If machines already had different keys before upgrading, reconnect with the key 
 
 The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Where that path is longer than a socket's may be, 103 bytes on macOS and 107 on Linux, they meet at `lithiumd.sock` in Lithium's home instead. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
 
-Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
+Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
 
 ```
 ~/.lithium/
+  AGENTS.md              the default global file when you set up a library here
+  skills/                one directory per personal skill
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
+    agent-configuration.json  the library, instructions, peer choices and native links managed here
+    library-peers/       private revision records and copies of synchronized skills and documents
+    library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
+    usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
-    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
+    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, the last open thread visited per project, and the project last used
+    left-<id>.json       what an interface replaced by an update had yet to send, until the next one reads it
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
@@ -188,7 +219,11 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
 
 A terminal's history file holds whatever its shell printed, passwords and secrets that scrolled past included, readable by you alone in `userdata/terminals/<id>/<n>`; it goes when you close the terminal or its shell exits, and with every other of its thread when the thread is archived or deleted.
 
-Deleting a thread removes its file and keeps nothing of it. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
+Shells with OSC 133 integration can tell Lithium when a foreground command starts and ends. Programs that use OSC 7501 can report progress, an input request or a result. The daemon keeps these reports in memory so another client can see them after reconnecting. A silent terminal has unknown activity. A terminal request is a label from a program. Answer it in that terminal. Only the agent can request a Lithium approval.
+
+When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
+
+Deleting a thread removes its file. All that stays is what it used, added to [hourly totals](#tokens-and-cost) that do not say which thread it was. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
 
@@ -204,6 +239,88 @@ Each program's log is its standard error. Neither writes conversation content th
 
 A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
 
+## Agent configuration
+
+By default, you manage your own files. Lithium uses whatever each harness discovers. To let Lithium manage links, open **Settings > Agent configuration** (Alt+,).
+
+If you have linked machines, choose the one you want to manage. Its name stays at the top of Settings. For example, select a headless machine, choose **Use an existing folder** and enter `~/Documents/Agent Config`. The selected machine resolves `~/` in its own home, checks its harnesses and applies changes there. Esc returns from the library to the machine list. With no linked machines, Settings opens the local library directly.
+
+Both machines need a version that supports remote agent configuration. The selected machine must accept connections from yours. If a connection drops while applying changes, reconnect and refresh to see what took effect. Lithium never repeats the change automatically. Selecting a machine does not turn on peer updates.
+
+Settings requests details over the encrypted link as you open each view. These can include paths, skill names, file differences and, during conflict review, the first differing line. The editor opens only local files. For a remote library, select a skill to see its path on that machine.
+
+**Create a library** suggests `~/.lithium`, or the daemon’s `LITHIUM_HOME` if set. Press Enter to use it or Ctrl+U to enter another location. Setup adds `skills/`, `docs/` and a global `AGENTS.md` if needed. Existing files stay in place. For a different location, choose a new or empty folder or pick **Use an existing folder** to keep your current setup. Both accept absolute paths and `~/`.
+
+Put each skill in `skills/<name>/` with its `SKILL.md`, scripts and supporting files. Keep the global file alongside `skills/`. Lithium recognizes `GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`. In a custom folder you can also select another top-level Markdown file. In a local library, **Edit global file** and each skill row open your editor. Refresh checks for changes.
+
+### Harness links
+
+Choose a harness. **All skills** includes future additions while the daemon runs and catches up at startup. **Selected skills** includes only the skills you pick. **Review changes** shows the proposed links for the global file and each skill together. Esc cancels. Choosing a folder or enabling a provider alone changes no harness files.
+
+| Harness | Global file | One link per skill under |
+| --- | --- | --- |
+| Codex | `~/.codex/AGENTS.md` | `~/.codex/skills/` |
+| Claude | `~/.claude/CLAUDE.md` | `~/.claude/skills/` |
+| Antigravity | `~/.gemini/GEMINI.md` | `~/.gemini/config/skills/` |
+
+The daemon respects absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. The links work in new sessions both inside Lithium and when you start a harness directly. Editing through any of them changes the shared source. Each harness still needs its own permissions and any programs a skill requires.
+
+**Apply changes** creates the links. A link already pointing to the right place stays as it is. For a different personal skill or global file, **Keep existing files** skips conflicts. **Replace conflicts** saves the originals in `.lithium-originals/` outside the native skills folder and replaces the reviewed entries with links. The review shows where to find the originals. Automatic additions never replace an existing entry.
+
+A shared search path, another global file or override, an invalid skill or a provider exclusion can block a link. Check the affected row, address the cause and refresh. Lithium leaves built-in, plugin and provider-synced skills in place.
+
+To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and removing Lithium leave working links and files in place. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
+
+### Import personal skills
+
+Choose **Import personal skills** under Agent configuration. **Locations** lists the personal skill directories on the selected machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
+
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`.
+
+The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. An unreadable file or a link inside a skill that leads outside it blocks import of that copy.
+
+Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose the default location, a new folder or an existing library. Setup adds the same missing files and folders as **Create a library**. Import never installs a global link. If **Peer updates** excludes a skill on the selected machine, you can copy it into that library with all native paths left alone. Include it in the machine selection before adding any links. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
+
+**Apply import** copies and checks the complete package or reuses a matching library entry. A different entry at the destination blocks the import. If a file or link changed during review, refresh and review again. At each selected native path, Lithium swaps the original for a link without a gap in access. For an existing symbolic link, the original target folder stays in place. New links at standard, unshared paths join **Selected skills** unless the harness already uses **All skills**. Existing registrations and links at shared or custom paths stay manual. Deselecting a skill leaves those links in place.
+
+The review shows each original’s location in a hidden `.lithium-originals/` folder outside the harness search path. A saved relative link works again when returned to its original location. If an import stops, open **Import personal skills** again, select the same folder and review the remaining installations. Use an existing folder if the import already created it. Completed links keep working. An unfinished copy may remain under `skills/.lithium-import-*` and is ignored.
+
+### Peer updates
+
+On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel. Private settings and other files in Lithium’s home stay on their original machine. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for the selected machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
+
+A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
+
+Participating machines announce their choices and available skill names to the group. They exchange missing versions directly over encrypted connections. Any participant holding a version can pass it on to another participant that selected it. The original editor can be offline. Each side uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out.
+
+Changing folders or choosing different instructions stops peer updates until you review the new setup. After moving the library on the same filesystem, select the new location and approve sharing again to continue its history. If the folder is replaced, transfers pause. Stop peer updates and review the new folder before starting again. Copies and moves to another filesystem start a separate history. You may need to resolve differences with other machines.
+
+Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
+
+While peer updates are on, Lithium checks local file metadata every three seconds. Changes trigger an exchange. **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+
+Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** (or **Keep** followed by the remote machine’s name) or a numbered version to review the entire skill or document.
+
+For a full comparison, choose **Prepare merge**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. For a local library, **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first surviving version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+
+On an editable machine set to Both, **Ask an agent** opens a draft in the comparison folder on the selected machine. Choose your provider, check the permissions and edit the request before sending. This is a normal thread under **No project**. The agent works with copies and has the permissions you give that thread. Return to **Peer updates**, open the conflict and choose **Review merge** to check the proposal in `merged/`. You can edit it again or leave the conflict open.
+
+Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
+
+When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
+
+**Stop peer updates** keeps the library connected locally. Each managed harness then uses its own selection alone. A harness set to All skills can link previously excluded local skills. **Disconnect** stops managing the folder. Both actions leave your working files and links in place.
+
+### Removal and recovery
+
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
+
+If you move or remove a shared item outside Lithium, **Restore** puts a copy back in the selected library. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay in that library until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
+
+An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result and confirm with Ctrl+Y.
+
+Lithium keeps a private recovery copy of a removed skill for 30 days on each machine that had the package. On an editable machine, choose **Recover skill** under **Peer updates** to restore and share it again. When several copies are available, they appear newest first. The recovery period applies to skill packages only.
+
 ## Skills loaded
 
 The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.
@@ -212,13 +329,44 @@ In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded s
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 
+## Tokens and cost
+
+A thread's details show how many tokens it has used and what they would cost at the provider's API prices. With more than one model, each has a line of its own. The cost is an estimate. It is not what a subscription charges.
+
+Type `/usage` in the message box for the same across all your threads. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
+
+![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
+
+Days and weeks follow the clock of the machine you are looking from. Each machine counts by the hour, and a thread that was used on several days counts once. **Cache savings** is how much more the tokens read from the cache would have cost as new input.
+
+- **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
+- **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, which both places say where it applies.
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and a cost that leaves it out says so or ends in a plus, as in "$12.40+".
+- **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
+
+Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
+
+When you delete a thread, its counts stay in the totals of `/usage`, kept in `userdata/usage.json`. The file holds token counts for each hour, provider and model, kept apart where speed or prompt length changes the price, with the cost where the provider gave one. Beside them is how many threads were last used in each hour.
+
 ## Markdown files
 
 Markdown files open in Preview. A skill's YAML metadata stays visible above the rendered instructions. Press P or click the hint at the bottom of the pane to switch between Preview and the numbered Source view. Each view keeps its own scroll position.
 
 Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
+## Thread workspaces
+
+Press Alt+R, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane beside the conversation. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
+
+Move to edge gives a pane a whole side of the workspace. Swap exchanges two views. Rotate switches the nearest split between rows and columns. Drag a divider to resize, press Esc to cancel a drag or double-click to balance its two sides. In Resize, arrows move one cell and Shift+arrows move five. Enter finishes and Esc cancels. This also works when the outer terminal takes Ctrl+Alt+arrows. Equalize balances all splits. Undo arrangement restores the previous layout while the same views are open.
+
+Each pane needs 45 columns and 11 rows, plus a cell between panes. If the window shrinks, the focused pane fills the center until there is room again. Alt+O cycles the panes even then. The interface remembers each thread's panes, their proportions, focus and zoom on this machine.
+
+Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane menu hides just one. The shell keeps running when hidden, when switching threads and when leaving the interface. Choose a running terminal in an empty pane to return to it. Replacing a live terminal offers to keep it running or end it. Alt+X in a running terminal asks before ending it and removing its history.
+
 ## Keys
+
+Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
 
@@ -228,9 +376,13 @@ In the model picker, press F on a model to add it to favorites or remove it.
 
 Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.
 
-A command's key is Alt and one key, and Ctrl+Alt with the same key is that command's other form. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
+Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
 Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and it answers what is asked: Ctrl+Y says yes, Ctrl+N no, Ctrl+S yes for the session, and Ctrl+W yes with the worktree or the files as well. Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+
+For Claude, Ctrl+S applies all the changes shown for this session. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. Ctrl+Y allows only the current call. An explicit ask rule or a request without an available session grant leaves Ctrl+S off.
+
+When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its details. If the prompt shows a preview, Ctrl+PageDown first loads the full request from the thread’s daemon.
 
 The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
 
@@ -262,8 +414,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |
 | Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page and the list |
 | Toggle terminal | `terminal.toggle` | Alt+T | The page and the list |
-| Split pane left and right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
-| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
+| Pane menu | `pane.menu` | Alt+R | A thread, its panes and the list |
+| Search pane contents | `pane.choose` | / | An empty pane |
+| Split left or above | `pane.splitLeft`, `pane.splitUp` | Unbound | A thread, its panes and the list |
+| Split right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
+| Split below | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
 | New terminal | `terminal.new` | Alt+N | The terminal |
 | Close terminal | `terminal.close` | Alt+X | The terminal |
@@ -282,6 +437,8 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
+| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
+| Previous or next open thread in this project | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Go back | `navigation.back` | Alt+- | The page and the list |
 | Go forward | `navigation.forward` | Alt+= | The page and the list |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
@@ -305,6 +462,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
 | Open settings | `settings.open` | Alt+, | The page and the list |
+| Check for updates | `settings.updates` | Ctrl+Alt+U | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
 Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row. Alt+. opens the actions of the thread shown where the projects list has a row for it, which a subagent's thread, shown under its parent's row, does not.
@@ -452,6 +610,10 @@ A task already delegated runs to its end whatever kind is set afterwards.
 
 Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine starts as a controller with listening disabled. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
+Version 2 of `group.json` also records which members relayed a new pairing and a random ID for each removal. Members exchange these over encrypted group connections. A forgotten machine receives only its own removal notice. An offline member can still trust it until the next exchange. Refresh the machines page after reconnecting.
+
+When upgrading an existing group, update all its members and let them sync before pairing a forgotten machine again. Check the membership list, since the older files do not say how each machine joined. Lithium reads version 1 and writes version 2 on the next change. Earlier daemons cannot read version 2.
+
 Alongside group membership, paired daemons share changes in live connections over their encrypted links. They identify machines by the public keys they already share. A report can pass through several members. Each daemon holds reports in memory and discards what it learned through a link when that link closes. The reports contain no thread, project, local name or switch. A daemon that predates reports can still connect with a compatible thread protocol.
 
 ## Working on Lithium
@@ -537,6 +699,14 @@ The first makes `crates/daemon/src/codex/schema/schema.json` again from the `cod
 
 A session with Codex is recorded by `cargo run -p lithiumd --example codex-record`, whose documentation says how to use it. A recording holds the paths, machine, and account it was made on. So record a throwaway conversation in a scratch folder, read every line, and replace anything identifying before it is kept. `crates/daemon/tests/fixtures/codex/lithium/SOURCES.md` lists what was replaced in each.
 
+### Updating prices
+
+```sh
+bin/prices
+```
+
+It writes `crates/daemon/src/usage/prices.json` again from [LiteLLM](https://github.com/BerriAI/litellm)'s public price list and records the commit it came from. It needs `curl` and `jq`. Run it when a provider brings out a model or changes a price, and read the difference before committing it. Threads keep token counts rather than prices, so a corrected price also corrects what earlier work shows.
+
 ### Releasing
 
 Keep `main` as the default branch. Start ordinary work from `dev` and target `dev` in pull requests. [Check](../.github/workflows/check.yml) runs on pull requests and pushes to both branches.
@@ -549,7 +719,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun a failed Stable workflow to retry the same commit. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
