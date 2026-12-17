@@ -12,7 +12,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 #[cfg(windows)]
-use tokio::signal::windows::{ctrl_c, ctrl_close};
+use tokio::signal::windows::{ctrl_break, ctrl_c};
 
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
@@ -103,7 +103,7 @@ async fn daemon() -> ExitCode {
     #[cfg(unix)]
     let signals = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()));
     #[cfg(windows)]
-    let signals = (ctrl_c(), ctrl_close());
+    let signals = (ctrl_c(), ctrl_break());
     let (Ok(mut interrupt), Ok(mut terminate)) = signals else {
         eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
