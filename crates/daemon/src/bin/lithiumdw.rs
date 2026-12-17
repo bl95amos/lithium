@@ -3,7 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 /// Runs `<program> --login` with each `NAME=value` after the log set, its output added to the log, in a job named for
-/// the log that ends it as this program ends.
+/// the log that ends it as this program ends, and runs it again five seconds after each time it ends.
 #[cfg(windows)]
 fn main() -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -74,15 +74,18 @@ fn main() -> std::io::Result<()> {
     if !held {
         return Err(std::io::Error::last_os_error());
     }
-    let status = Command::new(program)
-        .arg("--login")
-        .envs(settings.iter().filter_map(|setting| setting.split_once('=')))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-    std::process::exit(status.code().unwrap_or(1))
+    // The Task Scheduler starts a task again only when it fails to start, not when its program ends.
+    loop {
+        Command::new(&program)
+            .arg("--login")
+            .envs(settings.iter().filter_map(|setting| setting.split_once('=')))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
 }
 
 #[cfg(not(windows))]
