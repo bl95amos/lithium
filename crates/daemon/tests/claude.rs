@@ -100,9 +100,10 @@ fn launched(launches: &Path) -> Vec<Value> {
     lines.lines().map(|line| unguided(serde_json::from_str(line).unwrap())).collect()
 }
 
-/// The daemon hands `claude` its whole environment, which in these tests is `PATH` alone.
+/// The daemon hands `claude` its whole environment, which in these tests is `PATH` alone, and Lithium's name.
 fn spawned(mut options: Value) -> Value {
-    options["env"] = json!({"PATH": std::env::var("PATH").unwrap()});
+    let name = concat!("lithium/", env!("CARGO_PKG_VERSION"));
+    options["env"] = json!({"PATH": std::env::var("PATH").unwrap(), "CLAUDE_AGENT_SDK_CLIENT_APP": name});
     options
 }
 
@@ -775,22 +776,49 @@ fn partial() -> Vec<String> {
     .to_vec()
 }
 
+/// Claude Code goes on to what it holds unread the moment it is interrupted, and passes over without a word a message
+/// under a UUID it has seen, so either would lose the message or have it answered twice.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_message() {
-    let stopped = named(json!({
+async fn a_message_claude_has_yet_to_read_as_the_user_interrupts_is_taken_back_and_given_to_it_anew() {
+    let mut stopped = json!({
         "type": "result", "subtype": "error_during_execution", "is_error": true,
         "errors": ["Request was aborted."], "session_id": "s"
-    }));
+    });
+    stopped["user_message_uuids"] = json!([EARLIER_UUID]);
+    let turns = vec![
+        partial(),
+        vec![lifecycle("queued")],
+        vec![lifecycle("cancelled")],
+        vec![stopped.to_string()],
+        reply("Two"),
+    ];
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
+    start_daemon(&path, scripted(vec![turns], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let id = thread.id;
 
-    client.say(thread.id, "First").await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    client.settle(&mut thread).await;
-    client.exchange(&mut thread, "Second").await;
+    let conversing = async {
+        client.say(id, "First").await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+        let steer = request::Send {
+            agent: None,
+            thread: id,
+            text: "Second".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+            attachments: Vec::new(),
+            steer: thread.running_turn,
+        };
+        client.send(steer).await;
+        client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.steering)).await;
+        client.send(request::Interrupt { thread: id, turn: ItemId(0) }).await;
+        client.follow_until(&mut thread, |thread| thread.running_turn.is_none()).await;
+        client.send(request::Resume { thread: id }).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Two")).await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never answered");
 
     let items = conversation(&thread);
     assert!(
@@ -806,13 +834,28 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
         ),
         "{items:?}"
     );
-    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+    let launches = given.lock().unwrap().clone();
+    let [launch] = &launches[..] else { panic!("the adapter was let go: {launches:?}") };
+    let (steered, anew) = (&launch[2]["uuid"], &launch[5]["uuid"]);
+    assert_ne!(steered, anew, "Claude Code would pass over the message");
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let withdraw = json!({"type": "withdraw", "id": 1, "message_uuid": steered, "fields": []});
+    let interrupt = json!({"type": "interrupt"});
+    assert_eq!(without_ids(launch), [options(None), user("First"), steer, withdraw, interrupt, user("Second")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_that_turn() {
-    let working = reply("Working");
+async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagent_and_is_answered_in_that_turn() {
+    let mut working = reply("Working")[..2].to_vec();
+    working.extend([
+        json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a",
+            "name": "Agent", "input": {"description": "Count slowly", "prompt": "Count to sixty"}}]}})
+        .to_string(),
+        json!({"type": "system", "subtype": "task_started", "task_id": "task-a", "tool_use_id": "toolu_a",
+            "description": "Count slowly", "prompt": "Count to sixty", "task_type": "local_agent"})
+        .to_string(),
+    ]);
     let ended_before_reading = json!({
         "type": "result", "subtype": "success", "is_error": false, "result": "Working",
         "user_message_uuids": [EARLIER_UUID], "session_id": "s"
@@ -820,7 +863,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
     let steered = [vec![ended_before_reading.to_string()], reply("Steered")].concat();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![working[..2].to_vec(), steered]], given.clone()));
+    start_daemon(&path, scripted(vec![vec![working, Vec::new(), steered]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
     let id = thread.id;
@@ -832,6 +875,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
         pasted: false,
     };
     let send = |text: &str, steer, attachments| request::Send {
+        agent: None,
         thread: id,
         text: text.to_owned(),
         send_id: SendId::new().unwrap(),
@@ -840,7 +884,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
         steer,
     };
     client.send(send("First", None, Vec::new())).await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+    client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
     client.send(send("Second", thread.running_turn, vec![shot])).await;
     tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
 
@@ -854,7 +898,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
         ]
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    let content = launches[0][2]["message"]["content"].clone();
+    let content = launches[0][3]["message"]["content"].clone();
     let source = json!({"type": "base64", "media_type": "image/png", "data": Bytes(pixels).base64()});
     assert_eq!(content[0], json!({"type": "image", "source": source}));
     let pointed = content[1]["text"].as_str().unwrap();
@@ -863,7 +907,8 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
     let mut steer = user("Second");
     steer["message"]["content"] = content;
     steer["priority"] = json!("next");
-    assert_eq!(launches, [vec![options(None), user("First"), steer]]);
+    let background = json!({"type": "background_task", "id": 1, "tool_use_id": "toolu_a", "fields": []});
+    assert_eq!(launches, [vec![options(None), user("First"), background, steer]]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1680,6 +1725,7 @@ async fn requests_open_after_claude_ends_its_turn_keep_it_open_for_their_answers
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let id = thread.id;
     let send = |text: &str, steer| request::Send {
+        agent: None,
         steer,
         thread: id,
         text: text.to_owned(),
@@ -1728,6 +1774,7 @@ async fn a_recorded_request_of_a_background_agent_between_turns_opens_a_turn_and
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = request::Send {
+        agent: None,
         steer: None,
         thread: thread.id,
         text: prompt.clone(),
@@ -2168,6 +2215,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = |text: &String| request::Send {
+        agent: None,
         steer: None,
         thread: thread.id,
         text: text.clone(),
@@ -2345,6 +2393,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
         programs: &[],
         hears_limits: false,
         takes_arguments: true,
+        standard_speed: None,
         agent: Arc::new(move |launching| {
             let claude = claude.on(launching);
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
@@ -3127,7 +3176,9 @@ async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         let (text, send_id) = ("Count".to_owned(), SendId::new().unwrap());
         let (steer, attachments, selection) = (None, Vec::new(), None);
-        client.send(request::Send { thread: thread.id, text, send_id, selection, steer, attachments }).await;
+        client
+            .send(request::Send { agent: None, thread: thread.id, text, send_id, selection, steer, attachments })
+            .await;
         client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
 
         let asked = client.send(request::StopSubagent { thread: thread.id, task: thread.tasks[0].id }).await;

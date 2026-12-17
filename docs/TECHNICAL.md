@@ -45,6 +45,8 @@ After changing accounts or subscriptions in a provider’s CLI, open **Settings 
 
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
 
+Fast mode uses up your limits sooner, so a thread an agent starts runs at its provider’s standard speed, even when the agent’s own thread is in fast mode or the provider’s saved settings ask for it. To let agents start others in fast mode, open **Settings > Threads** on the machine they run on and turn on **Fast mode for subagents**. Subagents that Claude and Codex start inside their own programs follow those programs’ rules.
+
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
 
 #### Upgrading from a version without provider switches
@@ -111,7 +113,7 @@ Open **Settings > Updates** to see the running versions and change the channel f
 
 **Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
-Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Confirm with Ctrl+Y. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
+Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Select **Install** and press Enter. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
 A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
 
@@ -161,7 +163,7 @@ lithiumd service (install | restart | uninstall)
 - `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
 - `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
 - The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
-- `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
+- `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages. Both commands clean plain text for terminal display. Pipes, files and `--json` preserve the original message text.
 
 ### A project's setup command
 
@@ -225,7 +227,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on every system. One d
     library-peers/       private revision records and copies of synchronized skills and documents
     library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
-    defaults.json        the permission mode new threads start in
+    defaults.json        the permission mode new threads start in, and whether agents may start others in fast mode
     usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
@@ -335,11 +337,11 @@ When this volume treats two names as the same path, Lithium shows both names as 
 
 ### Removal and recovery
 
-To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path, select **Delete** and press Enter. Esc cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
 
 If you move or remove a shared item outside Lithium, **Restore** puts a copy back in the selected library. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay in that library until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
 
-An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result and confirm with Ctrl+Y.
+An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result, select **Delete** and press Enter.
 
 Lithium keeps a private recovery copy of a removed skill for 30 days on each machine that had the package. On an editable machine, choose **Recover skill** under **Peer updates** to restore and share it again. When several copies are available, they appear newest first. The recovery period applies to skill packages only.
 
@@ -353,17 +355,17 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 ## Tokens and cost
 
-A thread's details show how many tokens it has used and what they would cost at the provider's API prices. With more than one model, each has a line of its own. The cost is an estimate. It is not what a subscription charges.
+A thread's details show its estimated API cost, with a line per model when it uses more than one. The estimate is independent of what a subscription charges. **Context** shows how many tokens currently occupy the model's context window.
 
-Type `/usage` in the message box for the same across all your threads. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
+Press Alt+K and search for **Usage** to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
 
 ![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
 
 Days and weeks follow the clock of the machine you are looking from. Each machine counts by the hour, and a thread that was used on several days counts once. **Cache savings** is how much more the tokens read from the cache would have cost as new input.
 
-- **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
+- **Tokens** add up across model requests. If several requests reuse the same context, it counts each time, even when cached. The total includes new input, cache reads and writes, and output. Reasoning counts once as part of the output.
 - **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, which both places say where it applies.
-- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and a cost that leaves it out says so or ends in a plus, as in "$12.40+".
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows "no price", and a cost that leaves it out says so or ends in a plus, as in "$12.40+".
 - **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
 
 Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
@@ -378,7 +380,7 @@ Links to a specific line and Find (Ctrl+F) open Source so you can see the exact 
 
 ## Thread workspaces
 
-Press Alt+R, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane beside the conversation. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
+Press Alt+R, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane. A new pane splits the focused one across its longer side, or the largest other pane when the focused one is too small. The conversation is split only when no pane is to its right. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
 
 Move to edge gives a pane a whole side of the workspace. Swap exchanges two views. Rotate switches the nearest split between rows and columns. Drag a divider to resize, press Esc to cancel a drag or double-click to balance its two sides. In Resize, arrows move one cell and Shift+arrows move five. Enter finishes and Esc cancels. This also works when the outer terminal takes Ctrl+Alt+arrows. Equalize balances all splits. Undo arrangement restores the previous layout while the same views are open.
 
@@ -390,28 +392,57 @@ Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane me
 
 Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
 
-Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+Use Alt+PageUp and Alt+PageDown to cycle through open threads in the project, or add Ctrl to cycle through listed projects. Alt+- and Alt+= move back and forward through visits. The embedded terminal keeps those two history keys for the shell. The Navigation section of F1 shows all six bindings. In Alt+K, type `>cycle` and move the selection to see where each action goes. If the list changes the destination while search is open, choose again.
 
-Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft or Ctrl+Y when prompted to discard it and return to the previous conversation if available.
+Press Alt+K to search actions, projects, threads and messages. Start with `>` to search only actions. The palette shows the target of the selected action, its shortcut in the current view and any slash command. Actions without shortcuts work here too. When you search, unavailable actions appear below the results with a reason. F1 or Alt+/ shows the controls for this view followed by the full key guide, including conditions on custom shortcuts.
+
+Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
+
+While an agent works, Enter sends your message into its turn and Alt+Enter queues it for the next one. A message sent into the turn shows **waiting to be read** until the agent takes it in. Claude reads between steps, once a running command has finished. It doesn’t wait for its subagents: they continue in the background. If the turn ends before the agent reads your message, the message goes back in the queue. After you stop a turn the queue is paused, and Enter in an empty message box resumes it.
+
+| Type | What happens |
+| --- | --- |
+| `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in Alt+K. |
+| `/goal Fix the failing test` | Sets the agent’s goal. Open **Manage agent goal** in search to edit, pause, resume or clear it. The editor warns when an action will stop the current turn. |
+| `/compact` | Asks the agent to summarize an idle conversation when the provider offers it. |
+| `/handoff` | Asks the agent for an editable briefing for a fresh thread. Open Agents to move between the two threads. |
+| `/side Which file is this?` | Opens a side chat and sends the question with the attached files. `/btw` also works. |
+
+Opening a side chat from Alt+K or Ctrl+Alt+A leaves the draft and its attachments in the parent. Search also lets you rename the current thread, view usage or work on a goal while keeping the draft. The typed forms `/rename My title` and `/usage` still work. Compact, Goal and Handoff leave files and references in the tray.
+
+Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft, or select **Discard** and press Enter to discard it and return to the previous conversation if available.
 
 In the model picker, press F on a model to add it to favorites or remove it.
 
-Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.
+In a started thread the picker offers the models of every enabled provider on its machine. Choosing another provider takes effect with your next message. Its agent is given a written copy of the conversation ahead of that message, with long conversations shortened to fit, and the conversation marks the change. The thread keeps its session with each provider it has used, so going back continues that session and gives it only what it missed. A message for another provider waits for a running turn to end. Rewind reaches back as far as the last change of provider.
 
 Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
-Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and it answers what is asked: Ctrl+Y says yes, Ctrl+N no, Ctrl+S yes for the session, and Ctrl+W yes with the worktree or the files as well. Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+Confirmations start on the safe choice. Use the arrows to select an action and Enter to apply it. Esc backs out. You can also click a choice to select it and click it again to act. For **Edit from here**, choose the message and press Enter first. **Rewind chat** keeps your files. **Revert files too** also undoes local edits in a worktree.
 
-For Claude, Ctrl+S applies all the changes shown for this session. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. Ctrl+Y allows only the current call. An explicit ask rule or a request without an available session grant leaves Ctrl+S off.
+Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, even in another thread or a side chat, **Keep working** is selected first. Choose **Discard and quit** to leave. The shell keeps Ctrl+C in a live terminal.
+
+Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+
+An approval or question leaves the message box active in the thread or side chat. Enter still sends your message. It may steer the turn or wait in the queue while the agent needs an answer. The waiting notice stays in place until the request is resolved.
+
+Press Tab, click the notice or choose **Review approval or question** in search. An open completion menu keeps Tab. Each review starts with nothing selected. Esc returns to your draft without answering. Partial answers stay with the request while you switch threads, as long as the request has not changed.
+
+- For an approval, use the arrows or a highlighted letter to select a response, then press Enter. **Deny with feedback** opens its own input. Enter there sends the reason. When all details fit on screen, Ctrl+Y allows once, Ctrl+N denies and Ctrl+S allows for the session if offered. These shortcuts only act inside Review.
+- For a question, use the arrows or a number to mark a row. Enter picks that answer or opens **Type your own answer**. For a single question with one choice, Enter sends the answer. For several choices, Enter toggles each one. Use Tab to move through the questions and review your answers before submitting them together. To stop the asking turn, press Ctrl+X while choosing an answer.
+
+For Claude, **Allow for session** applies all the changes shown. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. An explicit ask rule or a request without an available session grant leaves this option off.
 
 When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its details. If the prompt shows a preview, Ctrl+PageDown first loads the full request from the thread’s daemon.
 
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
+The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `apps/tui/src/keys.rs`, so a change to a command there changes its row here.
 
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
+| Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page and the list |
+| Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
@@ -422,6 +453,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
+| Show usage and limits | `usage.show` | None | The page and the list |
+| Rename this thread | `thread.renameCurrent` | None | A thread's page |
+| Manage agent goal | `thread.goal` | None | The page |
+| Ask agent to compact context | `thread.compact` | None | An idle conversation |
+| Ask agent for a handoff | `thread.handoff` | None | An idle conversation |
 | Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
 | Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
 | Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |
@@ -459,10 +495,10 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
-| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
 | Previous or next open thread in this project | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
-| Go back | `navigation.back` | Alt+- | The page and the list |
-| Go forward | `navigation.forward` | Alt+= | The page and the list |
+| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
+| Go back | `navigation.back` | Alt+- | The page, the list and panes except terminals |
+| Go forward | `navigation.forward` | Alt+= | The page, the list and panes except terminals |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page, and the panes beside it but the terminal |
@@ -642,13 +678,13 @@ Alongside group membership, paired daemons share changes in live connections ove
 
 ### Layout
 
-The repository is one Cargo workspace with six crates, and one adapter.
+The repository is one Cargo workspace with seven crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
+- `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol crate and on nothing of a terminal's.
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
-- `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
 - `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.

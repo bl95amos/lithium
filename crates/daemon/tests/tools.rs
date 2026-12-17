@@ -8,10 +8,10 @@ use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
-    Attachment, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project, RemoteChild, RuntimeMode, Selection,
-    SendId, TaskStatus, Thread, ThreadId, encode, request,
+    AccountChange, Attachment, CommandList, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList, ModelOption,
+    OptionValue, Project, RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode, request,
 };
-use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, Provider, ProviderParts, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -118,6 +118,10 @@ fn options_file(path: &SocketPath) -> PathBuf {
     path.folder().join("options")
 }
 
+fn effort(id: &str) -> OptionValue {
+    OptionValue { id: id.to_owned(), label: id.to_owned(), description: String::new(), default: false }
+}
+
 fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
@@ -125,9 +129,12 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let claude = Claude::spawning(move || Ok(command()), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
     let listed: lithiumd::Lister = Arc::new(|| {
+        let values = vec![effort("low"), effort("high")];
+        let offered = ModelOption { id: "effort".to_owned(), label: "Reasoning".to_owned(), values };
+        let model = Model { id: LISTED_AS.to_owned(), name: LISTED_AS.to_owned(), description: String::new() };
         Box::pin(std::future::ready(ModelList::Listed {
-            models: Vec::new(),
-            options: Default::default(),
+            models: vec![model],
+            options: [(LISTED_AS.to_owned(), vec![offered])].into(),
             default: None,
             resolved: [(LISTED_AS.to_owned(), vec![RUNS_ON.to_owned()])].into(),
         }))
@@ -191,6 +198,7 @@ async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Op
     let send_id = SendId::new().unwrap();
     client
         .send(request::Send {
+            agent: None,
             steer: None,
             attachments: Vec::new(),
             thread: thread.id,
@@ -292,7 +300,6 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let server = &options["mcpServers"]["lithium"];
 
     assert_eq!(options["mcpServers"].as_object().map(|servers| servers.len()), Some(1), "{options}");
-    assert_eq!(options["mcpServersDelivery"], "argv", "{options}");
     assert_eq!(server["type"], "stdio");
     assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])));
     assert_eq!(server["env"]["LITHIUM_SOCKET"].as_str(), path.0.to_str());
@@ -323,6 +330,7 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
         "thread": thread.id.0,
         "agent": "claude",
         "model": null,
+        "options": {},
         "runtimeMode": "full-access",
         "interactionMode": "default",
     });
@@ -841,8 +849,16 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(request::Send { steer: None, attachments: Vec::new(), thread: child, text, send_id, selection: None })
-        .await;
+    user.send(request::Send {
+        agent: None,
+        steer: None,
+        attachments: Vec::new(),
+        thread: child,
+        text,
+        send_id,
+        selection: None,
+    })
+    .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
@@ -887,6 +903,91 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     assert_eq!(inherited["structuredContent"]["runtimeMode"], "approval-required", "{inherited}");
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
     assert_eq!(thread.tasks.len(), 1, "the refused child was started: {:?}", thread.tasks);
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child in fast mode answers all the same, and only the account's limits show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_of_a_thread_in_fast_mode_runs_at_standard_speed_until_the_user_lets_agents_start_others_fast() {
+    let path = SocketPath::new();
+    let (registered, claude) = agents(&path, Duration::from_millis(5));
+    let provider = Provider {
+        name: "Claude".to_owned(),
+        programs: &[],
+        hears_limits: false,
+        takes_arguments: false,
+        standard_speed: Some(Claude::standard_speed()),
+        agent: Arc::new(move |_| {
+            let claude = claude.clone();
+            let constructor = Arc::new(move |folder: &Path, kept| Box::new(claude.agent(folder, kept)) as _);
+            let unlisted = || ModelList::Unavailable { reason: "-".to_owned() };
+            let uncommanded = || CommandList::Unavailable { reason: "-".to_owned() };
+            ProviderParts {
+                constructor,
+                lister: Arc::new(move || Box::pin(std::future::ready(unlisted()))),
+                commander: Arc::new(move |_: &Path| Box::pin(std::future::ready(uncommanded()))),
+                asker: None,
+                changed: None,
+                live: false,
+                writer: None,
+            }
+        }),
+    };
+    client::start_daemon(&path, registered.provide("anthropic", provider));
+    let mut client = Client::join(&path.0).await;
+    let change = AccountChange::SetProviderEnabled { provider: "anthropic".to_owned(), enabled: true };
+    client.call(request::ChangeAccount { change }).await.unwrap_or_else(|failure| panic!("{}", failure.message));
+    let mut thread = client.start("anthropic", &temp_folder()).await;
+    let options = [("fastMode".to_owned(), effort("on"))].into();
+    let held = Selection { model: Some(LISTED_AS.to_owned()), options, ..Selection::default() };
+    send_on(&mut client, &thread, HOLD, Some(held)).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let runs_fast = async |fast: bool| {
+        let started = async || (self::options(&path).await["settings"]["fastMode"] == fast).then_some(());
+        until("started a child at the speed", started).await;
+    };
+    runs_fast(true).await;
+
+    let refused = bridge.delegate(json!({"task": "Hi.", "target": {"options": {"fastMode": "on"}}})).await;
+    started(&bridge.delegate(json!({"task": "Say hello."})).await);
+    runs_fast(false).await;
+    client.call(request::LetAgentsStartFast { allowed: true }).await.unwrap_or_else(|failure| panic!("{failure:?}"));
+    started(&bridge.delegate(json!({"task": "Say hello."})).await);
+    runs_fast(true).await;
+
+    assert!(refused.to_string().contains("fast_mode_off"), "{refused}");
+    client.follow_until(&mut thread, |thread| thread.tasks.len() == 2).await;
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child on another effort than the one meant answers all the same, so nothing else would tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_runs_at_the_effort_asked_for_or_else_its_parents_on_the_same_model_and_one_not_offered_is_refused() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let options = [("effort".to_owned(), effort("high"))].into();
+    let held = Selection { model: Some(LISTED_AS.to_owned()), options, ..Selection::default() };
+    send_on(&mut client, &thread, HOLD, Some(held)).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let on = |target: Value| json!({"task": "Say hello.", "target": target});
+    let runs_at = async |level: &str| {
+        let started = async || self::options(&path).await["effort"].as_str().filter(|on| *on == level).map(drop);
+        until("started a child at the effort", started).await;
+    };
+
+    started(&bridge.delegate(on(json!({"options": {"effort": "low"}}))).await);
+    runs_at("low").await;
+    // As an agent names its own model, which its provider tells it by another name than the one listed.
+    started(&bridge.delegate(on(json!({"model": RUNS_ON}))).await);
+    runs_at("high").await;
+    let refused = bridge.delegate(on(json!({"options": {"effort": "lots"}}))).await;
+
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("effort (low, high)"), "{refused}");
+    client.follow_until(&mut thread, |thread| thread.tasks.len() == 2).await;
     interrupt(&mut client, &mut thread).await;
 }
 

@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
-    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, OrganizeAction, Project, ProjectId,
+    ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -202,8 +202,8 @@ impl RemoteDaemon {
         Ok(self.subscribe(request::Open { thread }).await?.ok())
     }
 
-    /// The workspace as it stands, read from its stream, which is left at once.
-    pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
+    /// As it stands, read from its stream, which is left at once.
+    pub(crate) async fn workspace(&mut self) -> io::Result<Workspace> {
         let stream = self.send(request::Workspace {}).await?;
         let read = self.until(None, |line| match line {
             DaemonLine::Stream { stream: of, line } if of == stream => Some(line.read::<WorkspaceUpdate, ()>()),
@@ -212,10 +212,7 @@ impl RemoteDaemon {
         let first = read.await?;
         self.send(request::LeaveStream { stream }).await?;
         match first {
-            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
-                let Workspace { agents, choosing, projects, .. } = *workspace;
-                Ok((agents, choosing, projects))
-            }
+            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => Ok(*workspace),
             Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, failure.message))
             }
@@ -278,7 +275,7 @@ pub(crate) async fn delegate(
 
     let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    let (agents, choosing, projects) = far.list().await.map_err(dropped)?;
+    let Workspace { agents, choosing, projects, accounts, .. } = far.workspace().await.map_err(dropped)?;
     if !agents.contains(&agent) {
         let message = format!("{machine} has no agent named \"{agent}\"; it has {}.", agents.join(", "));
         return Err(Refusal::new("invalid_request", message));
@@ -295,12 +292,12 @@ pub(crate) async fn delegate(
         }
         (None, None) => matching(daemon, &parent, &mut far, &machine, &projects).await?,
     };
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
+    let list = match asked.model.needs_list() {
+        true => far.models(&agent).await.map_err(dropped)?,
+        false => daemon.agents().held_models(&agent),
     };
+    let (same_agent, speed) = ((agent == parent_agent).then_some(&held), super::held_speed(daemon, &accounts, &agent));
+    let (model, options) = asked.model.settle(same_agent, list.as_ref(), speed)?;
     let selection = choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
     let title = title(asked.title.as_deref(), &asked.task);
     let prompt = match asked.role.as_deref() {
@@ -322,6 +319,7 @@ pub(crate) async fn delegate(
     let renaming = request::Organize { thread: child.thread.id, change: OrganizeAction::Rename(title.clone()) };
     let _ = far.call(renaming, Some(&mut child)).await.map_err(dropped)?;
     let send = request::Send {
+        agent: None,
         thread: child.thread.id,
         text: prompt,
         send_id: message,

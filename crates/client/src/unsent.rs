@@ -118,6 +118,8 @@ pub(crate) struct Start {
     pub(crate) first_id: SendId,
     /// As typed, without its contexts.
     pub(crate) first: String,
+    #[serde(skip)]
+    pub(crate) command: bool,
     pub(crate) files: Vec<Upload>,
     pub(crate) contexts: Vec<MessageContext>,
 }
@@ -140,6 +142,10 @@ pub struct Unsent {
 }
 
 impl Unsent {
+    pub(crate) fn has_input(&self) -> bool {
+        !self.new.is_empty() || self.starting() || self.threads().next().is_some()
+    }
+
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
     /// while one is still held copies the draft, so one is read and let go rather than kept.
     pub fn draft(&self, of: DraftOf) -> Arc<Draft> {

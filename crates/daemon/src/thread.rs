@@ -1,7 +1,8 @@
-use crate::account::{Account, LimitsFollower};
-use crate::agent::{
-    self, Agent, CANNOT_REWIND, EndedFuture, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart,
-};
+#[cfg(test)]
+use crate::account::Account;
+#[cfg(test)]
+use crate::agent::Agent;
+use crate::agent::{self, CANNOT_REWIND, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
@@ -9,9 +10,9 @@ use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
-    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
-    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, OrganizeAction,
+    Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection, SendId, Settings,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
 };
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -27,6 +28,7 @@ mod commands;
 mod fork;
 mod links;
 mod log;
+mod seats;
 mod setup;
 mod tasks;
 mod terminals;
@@ -36,10 +38,12 @@ mod turn;
 pub(crate) use branch::FirstMessage;
 use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
-pub(crate) use fork::{ForkAt, ForkPoint, Forks, Remake};
+pub(crate) use fork::{ForkAt, ForkPoint, Forks};
 use fork::{ForkSource, InheritedItems};
 pub(crate) use links::{Issues, PullRequests};
 use log::{Log, Shown};
+use seats::{Attendance, Heard, Seats};
+pub(crate) use seats::{Seated, Seating};
 use setup::{Setup, SetupState};
 pub(crate) use tasks::{TaskStart, Tasks};
 use terminals::{Terminals, TerminalsState};
@@ -155,6 +159,7 @@ pub(crate) enum ListChange {
     /// The agent's name and the folder.
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
+    AgentsStartFast(bool),
     Accounts,
     Models(String, lithium_protocol::ModelList),
     Writer(Writer),
@@ -188,7 +193,6 @@ struct Rewind {
 /// of it directly is here; each other role that changes it has a view of its own, as [`Self::tasks`], and the agent
 /// has [`TurnRecord`].
 pub(crate) struct Thread {
-    enabled: watch::Receiver<bool>,
     standing: watch::Receiver<Standing>,
     id: ThreadId,
     /// `None` for a thread kept before starts were named.
@@ -196,14 +200,16 @@ pub(crate) struct Thread {
     record: Arc<Record>,
     waiting: mpsc::UnboundedSender<()>,
     rewinds: mpsc::UnboundedSender<RewindRequest>,
-    /// Held until the thread is deleted; the future returns once nothing the agent started still runs.
-    ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
-    limits: Mutex<Option<LimitsFollower>>,
+    /// Held until the thread is deleted.
+    answering: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    attendance: Attendance,
 }
 
 pub struct SentMessage {
     pub text: String,
     pub send_id: SendId,
+    /// As [`WaitingMessage::agent`] says; one the daemon has.
+    pub agent: Option<String>,
     pub selection: Option<Selection>,
     /// The item that opened the running turn this message steers.
     pub steer: Option<ItemId>,
@@ -215,8 +221,8 @@ pub struct SentMessage {
 #[cfg(test)]
 impl SentMessage {
     pub(crate) fn typed(text: impl Into<String>) -> Self {
-        let send_id = SendId::new().unwrap();
-        Self { text: text.into(), send_id, selection: None, steer: None, attachments: Vec::new(), unattended: false }
+        let (text, send_id) = (text.into(), SendId::new().unwrap());
+        Self { text, send_id, agent: None, selection: None, steer: None, attachments: Vec::new(), unattended: false }
     }
 }
 
@@ -231,17 +237,13 @@ impl Thread {
         list: ListSender,
         account: Account,
     ) -> Self {
-        Self::start_with(
-            stored,
-            store,
-            agent,
-            list,
-            account,
-            None,
-            Natives::none(),
-            watch::channel(Standing::default()).1,
-            false,
-        )
+        Self::seated(stored, store, Seated { agent, account, chooses: false }, Arc::new(|_, _| None), list)
+    }
+
+    #[cfg(test)]
+    fn seated(stored: StoredThread, store: Store, seated: Seated, seating: Seating, list: ListSender) -> Self {
+        let standing = watch::channel(Standing::default()).1;
+        Self::start_with(stored, store, seated, seating, list, None, Natives::none(), standing, false)
     }
 
     /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
@@ -250,9 +252,9 @@ impl Thread {
     pub(crate) fn start_with(
         stored: StoredThread,
         store: Store,
-        agent: Box<dyn Agent>,
+        seated: Seated,
+        seating: Seating,
         list: ListSender,
-        account: Account,
         checkpoints: Option<Checkpoints>,
         natives: Natives,
         standing: watch::Receiver<Standing>,
@@ -265,17 +267,7 @@ impl Thread {
             let state = &mut *record.peek();
             state.setup.cut_short(&mut state.log, setting_up);
         }
-        let limits = account.follow({
-            let record = record.clone();
-            // Not recorded in the thread's file: limits are the account's, which the daemon does not keep.
-            move |limits: &Limits| {
-                let mut state = record.peek();
-                if state.log.thread().limits != *limits {
-                    state.log.show(Shown::Limits(limits.clone()));
-                }
-            }
-        });
-        let turn_record = TurnRecord(record.clone());
+        let (turn_record, account) = (TurnRecord(record.clone()), seated.account.clone());
         if let Some(turn) = Turn::left_running(turn_record.clone(), store.clone(), account.clone()) {
             // A subagent's child says it was cut short, as its task does once its parent is served.
             turn.finish(match native_child {
@@ -285,7 +277,7 @@ impl Thread {
         }
         let handed = record.peek().log.thread().next_waiting().filter(|message| Some(message.id) == handed).cloned();
         if let Some((turn, _)) = handed.and_then(|message| {
-            Turn::begin(turn_record.clone(), store.clone(), account.clone(), &TurnOpener::Message(message))
+            Turn::begin(turn_record.clone(), store.clone(), account, &TurnOpener::Message(message), None)
         }) {
             turn.finish(TurnOutcome::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
@@ -293,21 +285,10 @@ impl Thread {
         // the wake.
         tasks::wake_unless_settled(&record);
         let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-        let ended = agent.ended(id);
-        let enabled = account.enabled();
-        let answering = Answering { standing: standing.clone(), record: turn_record, store, account, checkpoints };
-        let answering = tokio::spawn(answer(answering, agent, waits, rewound));
-        Self {
-            id,
-            started_by,
-            enabled,
-            standing,
-            record,
-            waiting,
-            rewinds,
-            ending: Mutex::new(Some((answering, ended))),
-            limits: Mutex::new(Some(limits)),
-        }
+        let (seats, attendance) = Seats::new(turn_record.clone(), seated, seating);
+        let answering = Answering { standing: standing.clone(), record: turn_record, store, checkpoints };
+        let answering = Mutex::new(Some(tokio::spawn(answer(answering, seats, waits, rewound))));
+        Self { id, started_by, standing, record, waiting, rewinds, answering, attendance }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -367,15 +348,19 @@ impl Thread {
     /// effect.
     pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
         self.standing.borrow().require_work()?;
-        require_enabled(&self.enabled)?;
-        let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
+        // Another agent than the thread's may run where the thread's may not.
+        if sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
+            require_enabled(&self.attendance.lock().enabled)?;
+        }
+        let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
         let (added, at, stopping) = {
             let mut state = self.record.lock();
             let thread = state.log.thread();
             let command = goal::command(&text).filter(|_| attachments.is_empty());
-            let stops = command.is_some_and(|command| command.stops(thread.goal.as_ref()));
+            let here = agent.as_ref().is_none_or(|agent| *agent == thread.agent);
+            let stops = here && command.is_some_and(|command| command.stops(thread.goal.as_ref()));
             let stopping = thread.running_turn.filter(|_| stops);
-            let Some(added) = state.wait(text, send_id, selection, attachments, unattended)? else {
+            let Some(added) = state.wait(text, send_id, agent, selection, attachments, unattended)? else {
                 return Ok(None);
             };
             (added, state.log.at(), stopping)
@@ -412,18 +397,18 @@ impl Thread {
         let record = self.record.clone();
         let deleting = tokio::task::spawn_blocking(move || record.peek().delete(&store));
         let at = deleting.await.map_err(io::Error::other)??;
-        self.limits.lock().expect("the thread's place is taken once").take();
+        self.attendance.leave();
         Ok(at)
     }
 
     /// For a deleted thread. Returns once nothing the agent started still runs, with whether that is known.
     pub async fn stop(&self) -> bool {
-        let ending = self.ending.lock().expect("the thread's ending is taken once").take();
-        let Some((answering, ended)) = ending else { return true };
+        let answering = self.answering.lock().expect("the thread's ending is taken once").take();
+        let Some(answering) = answering else { return true };
         answering.abort();
-        // Once the task has ended, the agent has been dropped, and starts nothing more.
+        // Once the task has ended, its agents have been dropped, and start nothing more.
         let _ = answering.await;
-        ended.await
+        self.attendance.ended().await
     }
 
     /// On error, in words for the user, the thread, its folder, and the provider's conversation are as they were,
@@ -670,21 +655,17 @@ struct Answering {
     standing: watch::Receiver<Standing>,
     record: TurnRecord,
     store: Store,
-    account: Account,
     checkpoints: Option<Checkpoints>,
 }
 
 async fn answer(
     answering: Answering,
-    mut agent: Box<dyn Agent>,
+    mut seats: Seats,
     mut waits: mpsc::UnboundedReceiver<()>,
     mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
-    let Answering { mut standing, record, store, account, checkpoints } = answering;
-    let mut enabled = account.enabled();
+    let Answering { mut standing, record, store, checkpoints } = answering;
     let folder = record.0.folder();
-    // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
-    let mut listening = true;
     // How many turns the thread had when the last turn here ended and its checkpoint was made, or found not makeable,
     // as it would be again before the next turn.
     let mut checkpointed = None;
@@ -692,51 +673,55 @@ async fn answer(
     // thread has this one from the daemon's start.
     loop {
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
-        let can_run = standing.borrow_and_update().takes_work() && *enabled.borrow_and_update();
-        let opening = tokio::select! {
-            // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
+        let works = standing.borrow_and_update().takes_work();
+        let next = record.first_to_answer().map(|message| (seats.wanted(&message), message));
+        let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
+        let (wanted, opening) = tokio::select! {
+            // A rewind comes first, since a turn would otherwise be rewound with the rest; then what an agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
             Ok(()) = standing.changed() => continue,
-            Ok(()) = enabled.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(&enabled)) {
+                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(seats.enabled())) {
                     let _ = said.send(Err(reason));
                     continue;
                 }
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
-                let rewound = rewind(&record, &mut agent, checkpoints, folder, asked);
+                let rewound = rewind(&record, &mut seats, checkpoints, folder, asked);
                 let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
-            woke = agent::wake(agent.as_mut()), if can_run && listening => match woke {
-                Some(why) => TurnOpener::Woke(why),
-                None => {
-                    listening = false;
-                    continue;
-                }
+            heard = seats.heard(works) => match heard {
+                Heard::Enabled => continue,
+                Heard::Woke(wanted, why) => (wanted, TurnOpener::Woke(why)),
             },
-            message = waiting(&record, &mut waits), if can_run => match message {
-                Some(message) => TurnOpener::Message(message),
+            (wanted, message) = async { next.expect("a message waits") }, if ready => {
+                (wanted, TurnOpener::Message(message))
+            }
+            // Outside the task's budget, so that an agent whose wake spends all of it each time, reading without pause,
+            // cannot hold off a message that has been sent: Tokio's channels wait while no budget is left.
+            sent = tokio::task::unconstrained(waits.recv()) => match sent {
+                Some(()) => continue,
                 None => return,
             },
         };
         // Read before the turn begins, since a turn the agent started counts from then.
         let turns = record.turns();
+        let gone = match seats.go_on(wanted, &opening) {
+            Ok(true) => None,
+            Ok(false) => return,
+            Err(why) => Some(TurnOutcome::Failed(TurnFailed(why))),
+        };
         // As T3 Code settles a fork's conversation as its first message goes, so that it carries on from where the
         // thread forked from stands then, and a side chat hears all that thread has done since its starting point.
-        if turns == 0
-            && matches!(opening, TurnOpener::Message(_))
-            && let Some(reforked) = record.reforked()
-        {
-            agent = reforked;
+        if turns == 0 && matches!(opening, TurnOpener::Message(_)) {
+            seats.refork();
         }
+        let handoff = matches!(opening, TurnOpener::Message(_)).then(|| record.handoff()).flatten();
         // The turn begins before its checkpoint is made, so that a stop or a change of the message while the checkpoint
         // is made meets a running turn, and not a message chosen before it.
-        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
-        else {
-            return;
-        };
+        let begun = Turn::begin(record.clone(), store.clone(), seats.account(), &opening, handoff);
+        let Some((mut turn, interrupted)) = begun else { return };
         if let Some(checkpoints) = &checkpoints
             && checkpointed != Some(turns)
         {
@@ -744,15 +729,17 @@ async fn answer(
         }
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.
-        let ending = match (opening.start(), record.refusal(&folder)) {
+        let ending = match (opening.start(), gone.or_else(|| record.refusal(&folder))) {
             (TurnStart::Message(_), Some(refused)) => refused,
-            (start, _) => Box::pin(run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted)).await,
+            (start, _) => Box::pin(run(agent::run_turn(seats.agent(), start, &mut turn), interrupted)).await,
         };
-        listening = true;
         if turn.is_set_aside() {
             continue;
         }
         turn.finish(ending);
+        if !seats.come_back() {
+            return;
+        }
         if let Some(checkpoints) = &checkpoints {
             let turns = record.turns();
             Box::pin(checkpoints.after_turn(Path::new(&folder), turns)).await;
@@ -763,13 +750,13 @@ async fn answer(
 
 async fn rewind(
     record: &TurnRecord,
-    agent: &mut Box<dyn Agent>,
+    seats: &mut Seats,
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
     Rewind { message, files }: Rewind,
 ) -> Result<At, String> {
     let (kept, conversed, turns) = record.rewindable(message)?;
-    if !agent.rewinds() {
+    if !seats.agent().rewinds() {
         return Err(CANNOT_REWIND.to_owned());
     }
     let restoring = match checkpoints {
@@ -780,12 +767,9 @@ async fn rewind(
     // The provider goes first, so that one that refuses leaves the folder and its index as they are. A fork rewound to
     // its first turn of its own is again one yet to take it, and carries on from where it was forked, not from a
     // conversation of its own cut back to nothing.
-    let rolled_back = match (kept == 0).then(|| record.reforked()).flatten() {
-        Some(reforked) => {
-            *agent = reforked;
-            Ok(())
-        }
-        None => agent::rewind(agent.as_mut(), message, conversed).await,
+    let rolled_back = match kept == 0 && seats.refork() {
+        true => Ok(()),
+        false => agent::rewind(seats.agent(), message, conversed).await,
     };
     if let Err(not) = rolled_back {
         let (why, advice) = match not {
@@ -823,17 +807,6 @@ async fn rewind(
 
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
-
-async fn waiting(record: &TurnRecord, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
-    loop {
-        if let Some(message) = record.first_to_answer() {
-            return Some(message);
-        }
-        // Outside the task's budget, so that an agent whose wake spends all of it each time, reading without pause,
-        // cannot hold off a message that has been sent: Tokio's channels wait while no budget is left.
-        tokio::task::unconstrained(waits.recv()).await?;
-    }
-}
 
 async fn run(
     running: impl Future<Output = Result<(), TurnFailed>>,
@@ -1018,6 +991,7 @@ impl State {
         &mut self,
         text: String,
         send_id: SendId,
+        agent: Option<String>,
         selection: Option<Selection>,
         attachments: Vec<Attachment>,
         unattended: bool,
@@ -1034,10 +1008,13 @@ impl State {
             self.turn.wake(&mut self.log);
         }
         // Only a choice the agent takes is kept.
-        let selection = selection.filter(|_| self.log.thread().selection.is_some());
+        let thread = self.log.thread();
+        let another = agent.as_ref().is_some_and(|agent| *agent != thread.agent);
+        let selection = selection.filter(|_| another || thread.selection.is_some());
         let (item, held, send_id) = (self.log.upcoming_id(), self.turn.arrives_held(&self.log), Some(send_id));
         let first = self.branch.wants_first().then(|| (text.clone(), attachments.clone()));
-        let waiting = ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended };
+        let waiting =
+            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
         match self.log.publish_whole(waiting) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Ok(None),
@@ -1188,7 +1165,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Question, Setting, TerminalNumber, UsedPercent, Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Limits, Question, Setting, TerminalNumber, UsedPercent, Window,
     };
 
     fn unlisted() -> ListSender {
@@ -1260,16 +1237,17 @@ mod tests {
         let stored = store
             .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
             .unwrap();
-        let fork = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
         let given = Arc::new(Mutex::new(None));
-        let remake: Remake = Box::new({
+        let seated = || Seated { agent: Box::new(Keeps), account: Account::new(false), chooses: false };
+        let seating: Seating = Arc::new({
             let given = given.clone();
-            move |conversation| {
+            move |_, conversation| {
                 *given.lock().unwrap() = Some(conversation);
-                Box::new(Keeps)
+                Some(seated())
             }
         });
-        fork.fork().carry_on_from(&point, remake);
+        let fork = Thread::seated(stored, store.clone(), seated(), seating, unlisted());
+        fork.fork().carry_on_from(&point);
 
         exchange(&source, "After the fork").await;
         exchange(&fork, "The fork's own").await;
@@ -1563,13 +1541,14 @@ mod tests {
                         (
                             record
                                 .lock()
-                                .wait("First".to_owned(), first, None, Vec::new(), false)
+                                .wait("First".to_owned(), first, None, None, Vec::new(), false)
                                 .map(|added| added.is_some()),
                             events.try_recv().is_ok(),
                         )
                     }
                     None => {
                         let waiting = ThreadEvent::MessageWaiting {
+                            agent: None,
                             item: ItemId(0),
                             text: "First".to_owned(),
                             send_id: Some(first),
@@ -1587,8 +1566,10 @@ mod tests {
             let cut_short = !std::fs::read(directory.thread_file(1)).unwrap().ends_with(b"\n");
             let store = Store::open(&directory.0).unwrap();
             let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
-            let again =
-                record.lock().wait("First".to_owned(), first, None, Vec::new(), false).map(|added| added.is_some());
+            let again = record
+                .lock()
+                .wait("First".to_owned(), first, None, None, Vec::new(), false)
+                .map(|added| added.is_some());
             let waiting: Vec<_> = record.subscribe().unwrap().0.waiting.iter().map(|message| message.send_id).collect();
             let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
 
@@ -1721,10 +1702,13 @@ mod tests {
         assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
     }
 
-    /// Takes a message into the turn as soon as it is offered one; its turns run until the user interrupts them.
+    /// Takes a message into the turn as soon as it is offered one, unless it is [`UNREAD`], which its program never takes
+    /// in; its turns run until the user interrupts them.
     struct Steered {
         given: Arc<Mutex<Vec<String>>>,
     }
+
+    const UNREAD: &str = "Unread";
 
     impl Agent for Steered {
         fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
@@ -1738,8 +1722,11 @@ mod tests {
                     match turn.from_user().await {
                         FromUser::Interrupt => break,
                         FromUser::Steer(message) => {
-                            if let Some(message) = turn.steer(message) {
-                                self.given.lock().unwrap().push(format!("steered {}", message.text));
+                            if let Some(steer) = turn.steer(message) {
+                                self.given.lock().unwrap().push(format!("steered {}", steer.text));
+                                if steer.text != UNREAD {
+                                    turn.steered(message);
+                                }
                             }
                         }
                         _ => {}
@@ -1858,6 +1845,35 @@ mod tests {
         );
         assert!(thread.subscribe().unwrap().0.waiting.is_empty());
         assert!(ended && closed && thread.stop().await);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_had_yet_to_take_in_as_the_daemon_stopped_is_answered_once_it_comes_back() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed(UNREAD.to_owned()) }).unwrap();
+        let unread = loop {
+            if let ThreadEvent::Steering { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+        assert!(thread.edit_waiting(unread, "Changed".to_owned()).is_err(), "the agent's program has it as it was");
+        assert!(thread.stop().await && store.close());
+        drop((thread, store, events));
+
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.resume(store.load(ThreadId(1)).unwrap());
+        let agent = Steered { given: Arc::clone(&given) };
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let mut events = thread.subscribe().unwrap().1;
+        while thread.subscribe().unwrap().0.running_turn != Some(unread) {
+            events.recv().await.unwrap();
+        }
+
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Unread", "Unread"]);
+        assert!(thread.subscribe().unwrap().0.waiting.is_empty());
+        assert!(thread.stop().await && store.close());
     }
 
     struct Listening {
@@ -2532,13 +2548,16 @@ mod tests {
         deleted.delete(store.clone()).await.unwrap();
 
         assert_eq!(account.followers(), 1, "the account still holds a thread that went");
-        let started = std::time::Instant::now();
-        while record.upgrade().is_some() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "something still holds the thread");
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let until = async |gone: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !gone() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "something still holds the thread");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        until(&|| record.upgrade().is_none()).await;
         drop(kept);
-        assert_eq!(account.followers(), 0);
+        until(&|| account.followers() == 0).await;
     }
 
     #[test]
@@ -2548,7 +2567,7 @@ mod tests {
         let record =
             Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), unlisted());
         let sent = SendId::new().unwrap();
-        record.lock().wait("Fix the flaky test".to_owned(), sent, None, Vec::new(), false).unwrap();
+        record.lock().wait("Fix the flaky test".to_owned(), sent, None, None, Vec::new(), false).unwrap();
 
         let titling = {
             let state = &mut *record.lock();

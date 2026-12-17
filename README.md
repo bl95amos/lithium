@@ -109,11 +109,17 @@ If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/
 
 Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux) and `Ctrl+Alt+X` to stop the agent.
 
-Use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` to switch between projects shown in the sidebar and `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
+Use `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Add `Ctrl` to switch projects. Use `Alt+-` to go back and `Alt+=` to go forward outside the embedded terminal. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
 
-`Alt+K` searches thread titles across machines and shows available commands. `Alt+/` or `F1` shows [all keys](docs/TECHNICAL.md#keys).
+Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
 
-`Ctrl+C` closes the interface. Your agents keep working, but unsent drafts are discarded. Run `lithium` again and press `Alt+L` to return to a conversation.
+On a Mac laptop, `Fn+↑` and `Fn+↓` give you Page Up and Page Down. In Terminal, enable **Use Option as Meta key** in the profile’s Keyboard settings. If a shortcut is hard to reach, try `>cycle` in search or [change the binding](docs/TECHNICAL.md#keys).
+
+In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Alt+M`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+Alt+A` or choose **Start a side chat** in search.
+
+When an agent asks a question or needs approval, keep typing. Press `Tab` to review the request. Use the arrows to pick an answer and Enter to send it. Esc returns to your draft. Each request opens with nothing selected.
+
+`Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Alt+L` to return to a conversation.
 
 ## Connect your machines
 
@@ -131,7 +137,8 @@ On the laptop, press `Alt+L` and open the desktop's project.
 
 - Start without a project and turn the conversation's folder into one later.
 - Fork from a reply or open a side chat while your agent works.
-- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost), by thread or across all your machines.
+- Change model or provider partway through a thread. The new agent is given the conversation so far.
+- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and each thread’s estimated API cost. Use `/usage` to see [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost) across all your machines.
 - Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
 - Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.

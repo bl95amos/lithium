@@ -8,7 +8,7 @@ mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, required_program};
+use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed, required_program};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
@@ -108,6 +108,10 @@ pub struct Codex {
 }
 
 impl Codex {
+    pub fn standard_speed() -> StandardSpeed {
+        options::standard_speed()
+    }
+
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // With no process of its own, it has nothing to hold a token for, so any it is handed is dead at once.
         let launch = move |_, _, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
@@ -430,8 +434,13 @@ impl Server {
         Ok((RequestId::Number(id), owed))
     }
 
-    fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
-        let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
+    fn steer(&mut self, turn: &str, message: ItemId, input: Vec<UserInput>) -> RequestId {
+        let params = TurnSteerParams {
+            thread_id: self.conversation.clone(),
+            expected_turn_id: turn.to_owned(),
+            client_user_message_id: message.0.to_string(),
+            input,
+        };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
         RequestId::Number(id)
@@ -866,6 +875,10 @@ impl CodexAgent {
             Ok(Changed::Done(notice)) => notice,
             Ok(Changed::Started(text)) => {
                 self.server = Some(server);
+                let text = match (turn.ahead(self.history.as_deref()), text) {
+                    (Some(ahead), Some(text)) => Some(handoff::with_history(&ahead, &text)),
+                    (ahead, text) => ahead.or(text),
+                };
                 let begin = text.as_deref().map_or(TurnInput::Resume, TurnInput::Message);
                 return self.run(turn, begin, true).await;
             }
@@ -1194,13 +1207,8 @@ impl Following<'_> {
             }
             Incoming::Response { id, outcome } if self.steering.contains(&id) => {
                 self.steering.retain(|steer| *steer != id);
-                if let Err(error) = outcome {
-                    let why = format!(
-                        "Codex did not take the message sent into this turn, so it has not read it. Send it again to \
-                         have it answered. Codex said: {}",
-                        error.message
-                    );
-                    self.turn.say(ItemKind::Notice, &why);
+                if outcome.is_err() {
+                    eprintln!("lithiumd: Codex refused a message sent into a turn, so it waits for a turn of its own");
                 }
                 None
             }
@@ -1428,19 +1436,19 @@ impl Following<'_> {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
                     && self.ended.is_none()
-                    && let Some(message) = self.turn.steer(message)
+                    && let Some(steer) = self.turn.steer(message)
                 {
-                    let attached = self.turn.attached(&message.attachments);
-                    let input = match input(&message.text, &attached).await {
+                    let attached = self.turn.attached(&steer.attachments);
+                    let input = match input(&steer.text, &attached).await {
                         Ok(input) => input,
-                        // The message is the turn's now, so it goes without the image inline, pointing Codex to every
+                        // The message is Codex's now, so it goes without the image inline, pointing Codex to every
                         // file.
                         Err(TurnFailed(_)) => {
                             eprintln!("lithiumd: steered Codex without an image inline, which could not be read");
-                            vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
+                            vec![UserInput::Text { text: attachments::with_paths(&steer.text, &attached) }]
                         }
                     };
-                    self.steering.push(self.server.steer(&turn, input));
+                    self.steering.push(self.server.steer(&turn, message, input));
                 }
             }
         }
@@ -1464,6 +1472,11 @@ impl Following<'_> {
             Step::Settled(settings) => self.turn.settings(settings),
             Step::Context(context) => self.turn.context(context),
             Step::Todos(todos) => self.turn.todos(todos),
+            Step::Steered(message) => {
+                if let Ok(message) = message.parse() {
+                    self.turn.steered(ItemId(message));
+                }
+            }
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
                     self.server.commands.left(translator.running_commands());
@@ -1560,7 +1573,7 @@ impl Agent for CodexAgent {
             if let Some(command) = goal::command(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
-            let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
+            let carried = turn.ahead(self.history.as_deref()).map(|ahead| handoff::with_history(&ahead, text));
             let text = carried.as_deref().unwrap_or(text);
             let begin = if bare && commands::compacts(text) { TurnInput::Compact } else { TurnInput::Message(text) };
             self.run(turn, begin, false).await
@@ -1595,6 +1608,10 @@ impl Agent for CodexAgent {
                 }
             }
         })
+    }
+
+    fn rest(&mut self) {
+        self.server = self.server.take().filter(|server| !server.commands.running.is_empty() || server.natives.run());
     }
 
     /// Codex drops a conversation's history from any turn on.
