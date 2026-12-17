@@ -258,19 +258,34 @@ mod tests {
         assert_eq!(restarted(), 1, "the next update did not restart the daemon left running the older version");
     }
 
-    /// Windows has no install script, which keeps the version in use behind a link.
-    #[cfg(unix)]
     #[test]
     fn an_update_by_the_install_script_removes_an_older_version_only_once_no_daemon_runs_it() {
         let places = TestDirectory::new("update-script");
-        let (home, socket) = (places.0.canonicalize().unwrap().join("home"), places.socket("lithiumd.sock"));
+        let (home, socket) =
+            (lithium_protocol::canonical(&places.0).unwrap().join("home"), places.socket("lithiumd.sock"));
         let versions = home.join("versions");
         for folder in [versions.join("1/bin"), versions.join("2/bin"), home.join("userdata")] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        std::os::unix::fs::symlink("1", versions.join(lithium_update::CURRENT)).unwrap();
         let link = versions.join(lithium_update::CURRENT);
-        program(&versions.join("1"), "install.sh", &format!("ln -sfn 2 '{}'\n", link.display()));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("1", &link).unwrap();
+            program(&versions.join("1"), "install.sh", &format!("ln -sfn 2 '{}'\n", link.display()));
+        }
+        // A junction, as install.ps1 makes, since a link to a folder needs an administrator.
+        #[cfg(windows)]
+        {
+            let junction = |to: &str| {
+                let (at, to) = (link.display(), versions.join(to));
+                format!("New-Item -ItemType Junction -Path '{at}' -Target '{}' | Out-Null", to.display())
+            };
+            let made =
+                std::process::Command::new("powershell").args(["-NoProfile", "-Command", &junction("1")]).status();
+            assert!(made.unwrap().success());
+            let moved = format!("[IO.Directory]::Delete('{}')\n{}\n", link.display(), junction("2"));
+            std::fs::write(versions.join("1").join(lithium_update::SCRIPT), moved).unwrap();
+        }
         let installer = Installer::of(Path::new("mise"), &versions.join("1/bin/lithium")).unwrap();
         let daemon = link.join("bin/lithiumd");
         let update = Update { installer, daemon, state: home.join("userdata"), consent: Consent::Withheld };

@@ -4,6 +4,7 @@ use lithiumd::{
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
     service, take_login_environment,
 };
+use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -176,9 +177,9 @@ fn clear_restart_pending(marker: &Path) {
     // Only a service actually running the requested script install can retire its predecessor.
     if awaited.trim() == current
         && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = versions.join("current/bin/lithiumd").canonicalize()
+        && let Ok(binary) = versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")).canonicalize()
         && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
-        && let Ok(selected) = versions.join("current/bin/lithium").canonicalize()
+        && let Ok(selected) = versions.join(format!("current/bin/lithium{EXE_SUFFIX}")).canonicalize()
         && let Ok(script @ lithium_update::Installer::Script { .. }) =
             lithium_update::Installer::of(Path::new("mise"), &selected)
         && script.version().as_deref() == Ok(current)

@@ -71,7 +71,7 @@ pub enum Installer {
         /// As mise lists it.
         tool: String,
     },
-    /// Lithium's own install.sh.
+    /// Lithium's own install script.
     Script {
         /// Holds a folder for each version unpacked, and [`CURRENT`].
         versions: PathBuf,
@@ -80,8 +80,11 @@ pub enum Installer {
     },
 }
 
-/// install.sh's link, in the folder of its versions, to the one in use.
+/// The install script's link, in the folder of its versions, to the one in use.
 pub const CURRENT: &str = "current";
+
+/// The install script that comes with each version.
+pub const SCRIPT: &str = if cfg!(windows) { "install.ps1" } else { "install.sh" };
 
 #[derive(Deserialize)]
 struct InstalledVersion {
@@ -97,7 +100,7 @@ impl Installer {
             && let Some(versions) = version.parent()
             && versions.join(CURRENT).is_symlink()
         {
-            return Ok(Self::Script { versions: versions.to_owned(), script: version.join("install.sh") });
+            return Ok(Self::Script { versions: versions.to_owned(), script: version.join(SCRIPT) });
         }
         // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
@@ -156,7 +159,10 @@ impl Installer {
                 (command, "mise")
             }
             Self::Script { versions, script } => {
-                let mut command = Command::new("sh");
+                let mut command = Command::new(if cfg!(windows) { "powershell" } else { "sh" });
+                if cfg!(windows) {
+                    command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+                }
                 command.arg(script).arg("upgrade");
                 if let Some(version) = target {
                     command.env("LITHIUM_VERSION", version.to_string());
