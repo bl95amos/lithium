@@ -192,6 +192,8 @@ Use `pull_request_read` with `"include":["diff"]` to confirm `baseBranch` and re
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
+In Issues, press `l` to link or unlink the selected issue for the current thread. The details column shows up to three linked issues, newest link first, with the keys and titles saved when you or the agent linked them. Click an issue or select it with the arrow keys and press Enter to open it in your browser.
+
 Agents are offered the issue and Linear tools only in a project with a team chosen. A thread already open gets them at once if its agent's program follows changes to its tool list, as Claude Code does, and otherwise when Lithium next starts that program, as in a new thread.
 
 `read_issue` returns up to 50 comments and replies, newest first. Pass `nextCommentsCursor` as `commentsCursor` on the same issue to read older comments until the cursor is null. A reply's `parentId` identifies the first comment in its discussion. An inline comment's `quotedText` shows which passage it refers to. Archived issues have an `archivedAt` date and are read-only. A null `commentCount` in `list_issues`, pull request state or `closesIssue` means unknown.
