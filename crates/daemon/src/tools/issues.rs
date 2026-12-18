@@ -3,7 +3,7 @@
 use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::daemon::Daemon;
-use crate::linear::issues::{self, HOST, TRACKER};
+use crate::linear::issues::{self, Assignment, HOST, TRACKER};
 use crate::linear::{Api, Linear, LinearConnection, Reason, Refusal};
 use lithium_protocol::{IssueLink, IssueLinkSource, IssueListState, ProjectId, ProjectRepository, ThreadId};
 use serde_json::{Map, Value, json};
@@ -72,8 +72,9 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const READ: Tool = Tool {
     name: "read_issue",
     title: "Read issue",
-    description: "Read an issue by URL or key, including its body, priority, project, state, labels, assignees, \
-                  comments and linked pull requests. Pass nextCommentsCursor as commentsCursor for older comments.",
+    description: "Read an issue by URL or key, including its parent, whether it has children in selected teams, \
+                  body, priority, project, state, labels, assignees, comments and linked pull requests. \
+                  Pass nextCommentsCursor as commentsCursor for older comments.",
     input: || {
         let mut properties = target_properties();
         properties.insert("commentsCursor".into(), json!({"type":"string","minLength":1}));
@@ -94,6 +95,7 @@ fn issue_fields() -> Map<String, Value> {
         "assignees":{"type":"array","items":{"type":"string","minLength":1},"maxItems":ASSIGNEES_LIMIT,"description":"One team member ID from list_linear_issue_fields or an empty array to unassign."},
         "priority":{"type":"string","enum":PRIORITIES},
         "linearProjectId":{"type":"string","minLength":1,"description":"Linear project UUID from list_linear_projects, distinct from the local projectId."},
+        "parentKey":{"type":"string","minLength":1,"description":"Issue key of the parent, such as ENG-3. Both teams must be selected for this project."},
     }).as_object().unwrap().clone()
 }
 
@@ -170,6 +172,10 @@ pub(super) const UPDATE: Tool = Tool {
         properties.insert(
             "clearProject".to_owned(),
             json!({"type":"boolean","description":"Remove the Linear project assignment and its milestone."}),
+        );
+        properties.insert(
+            "clearParent".to_owned(),
+            json!({"type":"boolean","description":"Make this a top-level issue. Omit parentKey when clearing."}),
         );
         object(properties, &[])
     },
@@ -442,11 +448,13 @@ impl Target {
 fn fetch_issue(
     linear: &Linear,
     connection: &LinearConnection,
+    project: ProjectId,
     key: &str,
     args: &Map<String, Value>,
 ) -> Result<Value, Failure> {
     let after = trimmed(args, "commentsCursor", usize::MAX)?;
-    issues::read(&linear.api(&connection.key), key, after.as_deref()).map_err(|refusal| refused("detail", refusal))
+    issues::read(&linear.api(&connection.key), key, connection.teams_of(project), after.as_deref())
+        .map_err(|refusal| refused("detail", refusal))
 }
 
 /// Blocks on Linear.
@@ -465,7 +473,7 @@ fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -
             own.or_else(|| connected.bindings.iter().map(|binding| binding.project).find(|project| bound(*project)));
         let lender = own.or(preferred).or_else(|| connected.bindings.first().map(|binding| binding.project));
         let Some(project) = lender else { return Err(unsupported()) };
-        let issue = fetch_issue(linear, connected, &key, arguments)?;
+        let issue = fetch_issue(linear, connected, project, &key, arguments)?;
         let canonical = issue["url"].as_str().and_then(issues::parse_url);
         if canonical.is_none_or(|(theirs, _, _)| theirs != workspace) {
             let detail = "This issue URL does not belong to the connected workspace.";
@@ -591,7 +599,7 @@ fn read_target(linear: &Linear, context: &Context, arguments: &Map<String, Value
     let mut target = resolve(linear, context, arguments)?;
     let issue = match target.issue.take() {
         Some(issue) => issue,
-        None => fetch_issue(linear, context.connected()?, &target.key, arguments)?,
+        None => fetch_issue(linear, context.connected()?, target.project, &target.key, arguments)?,
     };
     // An old identifier still resolves after a team change, but writes check the current team.
     target.writable &= issue["team"]["key"].as_str().is_some_and(|key| key.eq_ignore_ascii_case(&target.team));
@@ -629,16 +637,23 @@ fn parent_id(context: &Context, api: &Api, key: &str) -> Result<String, Failure>
     issues::issue_id(api, &team, key).map_err(|r| refused("parent", r))
 }
 
-fn fields(args: &Map<String, Value>) -> Result<issues::Fields, Failure> {
+fn fields(args: &Map<String, Value>, context: &Context, api: &Api) -> Result<issues::Fields, Failure> {
     let list = |name: &str, limit| match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         _ => names(args, name, limit).map(Some),
     };
-    let id = trimmed(args, "linearProjectId", 128)?;
-    let project = match args.get("clearProject") {
-        None | Some(Value::Bool(false)) => id.map(issues::ProjectChange::Assign),
-        Some(Value::Bool(true)) if id.is_none() => Some(issues::ProjectChange::Clear),
-        _ => return Err(invalid("Use clearProject: true alone to remove a project assignment.")),
+    let assignment = |name: &str, clear: &str| {
+        let value = trimmed(args, name, 128)?;
+        match args.get(clear) {
+            None | Some(Value::Bool(false)) => Ok(value.map(Assignment::Assign)),
+            Some(Value::Bool(true)) if value.is_none() => Ok(Some(Assignment::Clear)),
+            _ => Err(invalid(format!("Use {clear}: true without {name} to clear the assignment."))),
+        }
+    };
+    let project = assignment("linearProjectId", "clearProject")?;
+    let parent = match assignment("parentKey", "clearParent")? {
+        Some(Assignment::Assign(key)) => Some(Assignment::Assign(parent_id(context, api, &key)?)),
+        change => change,
     };
     Ok(issues::Fields {
         title: trimmed(args, "title", TITLE_LIMIT)?,
@@ -647,33 +662,39 @@ fn fields(args: &Map<String, Value>) -> Result<issues::Fields, Failure> {
         assignees: list("assignees", ASSIGNEES_LIMIT)?,
         priority: priority(args)?,
         project,
+        parent,
     })
 }
 
 fn update(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let fields = fields(arguments)?;
         let target = resolve(linear, context, arguments)?;
-        if !target.writable {
+        let connected = context.connected()?;
+        let api = linear.api(&connected.key);
+        let fields = fields(arguments, context, &api)?;
+        if !target.writable || (fields.parent.is_some() && Some(target.project) != context.project) {
             return Err(read_only("update"));
         }
-        let api = linear.api(&context.connected()?.key);
-        issues::update(&api, &target.team, &target.key, fields).map_err(|r| refused("update", r))?;
+        issues::update(&api, &target.team, &target.key, fields, connected.teams_of(target.project))
+            .map_err(|r| refused("update", r))?;
         Ok(target.identity())
     })
 }
 
 fn create(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let mut fields = fields(arguments)?;
+        let scope = trimmed(arguments, "scope", usize::MAX)?;
+        let (project, team) = context.scope(scope.as_deref(), None)?;
+        let api = linear.api(&context.connected()?.key);
+        let mut fields = fields(arguments, context, &api)?;
+        if matches!(fields.parent, Some(Assignment::Clear)) {
+            return Err(invalid("Use clearParent only to edit an existing issue."));
+        }
         if fields.title.is_none() {
             return Err(invalid("A title is required."));
         }
         fields.body.get_or_insert_default();
         fields.labels.get_or_insert_default();
-        let scope = trimmed(arguments, "scope", usize::MAX)?;
-        let (project, team) = context.scope(scope.as_deref(), None)?;
-        let api = linear.api(&context.connected()?.key);
         let (key, url) = issues::create(&api, &team, fields).map_err(|refusal| refused("create", refusal))?;
         Ok(json!({
             "projectId": project.0,

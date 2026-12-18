@@ -81,7 +81,8 @@ const TEAM: &str = "query Team($key: String!, $states: Boolean!, $labels: Boolea
 
 const USER: &str = "id name displayName email";
 const STATE: &str = "id name type position";
-const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt archivedAt \
+const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } parent { key: identifier title url } \
+                     createdAt updatedAt completedAt canceledAt archivedAt \
                      state { id name type position } team { key } creator { id name displayName email } \
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
@@ -155,16 +156,23 @@ impl Api<'_> {
     }
 
     /// `None` where Linear has no issue by it that the key can see.
-    pub(crate) fn issue(&self, identifier: &str, comments: u32, after: Option<&str>) -> Result<Option<Value>, Refusal> {
+    pub(crate) fn issue(
+        &self,
+        identifier: &str,
+        teams: &[String],
+        after: Option<&str>,
+    ) -> Result<Option<Value>, Refusal> {
         let query = format!(
-            "query Issue($id: String!, $comments: Int!, $after: String) {{ issue(id: $id) {{ {ISSUE} description \
+            "query Issue($id: String!, $children: IssueFilter!, $after: String) {{ issue(id: $id) {{ {ISSUE} description \
              team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} \
-             comments(first: $comments, after: $after, orderBy: createdAt) {{ \
+             children(first: 1, filter: $children, includeArchived: true) {{ nodes {{ id }} }} \
+             comments(first: 50, after: $after, orderBy: createdAt) {{ \
              nodes {{ id parentId body quotedText createdAt user {{ id displayName }} botActor {{ name userDisplayName }} }} \
              pageInfo {{ hasNextPage endCursor }} }} \
              attachments(first: 50) {{ nodes {{ url title metadata }} }} }} }}"
         );
-        match self.call(&query, json!({"id": identifier, "comments": comments, "after": after})) {
+        let children = json!({"team":{"key":{"in":teams}}});
+        match self.call(&query, json!({"id": identifier, "children": children, "after": after})) {
             Ok(mut data) => Ok(Some(data["issue"].take()).filter(|issue| issue.is_object())),
             // Linear answers an identifier it does not know with an error and no data.
             Err(refusal) if refusal.reason == Reason::Failed && refusal.detail.to_lowercase().contains("not found") => {

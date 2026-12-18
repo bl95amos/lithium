@@ -1443,10 +1443,18 @@ fn linear_answer(body: &Value) -> Value {
             };
             json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
         }
+        "TopLevel" => {
+            let id = &variables["id"];
+            let nodes = if id == "issue-ops-8" { json!([]) } else { json!([{"id": id}]) };
+            json!({"issues": {"nodes": nodes}})
+        }
         "Issue" | "IssueComment" | "IssueId" => {
             let identifier = variables["id"].as_str().unwrap();
             let (team, number) = identifier.split_once('-').unwrap();
             let mut issue = linear_issue(team, number.parse().unwrap(), "2026-11-03T00:00:00.000Z");
+            if identifier == "OPS-2" {
+                issue["parent"] = json!({"key":"ENG-7", "team":{"key":"ENG"}});
+            }
             if operation == "IssueComment" {
                 let comment = match variables["commentId"].as_str() {
                     Some("eng-comment") => json!({"issue":{"id":"issue-eng-7"},"parentId":"root-1"}),
@@ -1778,16 +1786,8 @@ async fn planning_tools_keep_team_projects_and_workspace_initiatives_distinct_an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exact_workflow_state_combines_with_issue_filters_even_if_the_state_is_closed() {
-    let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
-    let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
-    let (mut client, thread) = sent(&path.0, HOLD).await;
-    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
-    let teams = vec!["OPS".into(), "ENG".into()];
-    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams }).await;
-    let mut bridge = Bridged::start(&server(&path).await);
-    bridge.initialize().await;
+    let (mut bridge, asked) = linear_tools(&path).await;
     let filters = json!({"scope":"ENG", "stateName":"Done", "parentKey":"OPS-1", "linearProjectId":"atlas-id",
         "priority":"high", "assigneeId":"user-2", "label":"Audit", "query":"timeout"});
     issue_tool(&mut bridge, "list_issues", filters).await;
@@ -1814,16 +1814,8 @@ async fn an_exact_workflow_state_combines_with_issue_filters_even_if_the_state_i
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_label_and_a_member_on_a_later_page_can_be_used_together_in_an_edit() {
-    let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
-    let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
-    let (mut client, mut thread) = sent(&path.0, HOLD).await;
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
-    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
-    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into()] }).await;
-    let mut bridge = Bridged::start(&server(&path).await);
-    bridge.initialize().await;
+    let (mut bridge, asked) = linear_tools(&path).await;
     let choices = issue_tool(&mut bridge, "list_linear_issue_fields", json!({})).await;
     let label = choices["labels"].as_array().unwrap().iter().find(|name| **name == "Audit").unwrap();
     let member = choices["members"].as_array().unwrap().iter().find(|user| user["displayName"] == "sam").unwrap();
@@ -2001,6 +1993,41 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     assert_eq!(connected(&mut there).await.unwrap()[0].teams, ["OPS"]);
     Client::ask_machines(&away.0, &switch(true)).await;
     until("cleared the old binding", async || connected(&mut there).await.filter(Vec::is_empty)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_a_parent_requires_the_old_and_new_parents_teams() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let bind = |teams| LinearAsk::Bind { project: thread.project, teams };
+    linear_ask(&mut client, bind(vec!["OPS".into()])).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let change = json!({"key":"OPS-2","parentKey":"OPS-1","priority":"high"});
+    for args in [
+        change.clone(),
+        json!({"key":"OPS-1","parentKey":"ENG-7","priority":"high"}),
+        // OPS-8 has a parent Linear hides from this account.
+        json!({"key":"OPS-8","parentKey":"OPS-1","priority":"high"}),
+    ] {
+        let call = json!({"name":"update_issue","arguments":args});
+        assert_eq!(bridge.ask("tools/call", call).await["result"]["isError"], true);
+    }
+    linear_ask(&mut client, bind(vec!["OPS".into(), "ENG".into()])).await;
+    issue_tool(&mut bridge, "update_issue", change).await;
+    let requests = asked.lock().unwrap();
+    let updates: Vec<_> = requests
+        .iter()
+        .filter(|(_, body)| body["query"].as_str().unwrap().contains("issueUpdate("))
+        .map(|(_, body)| &body["variables"])
+        .collect();
+    assert_eq!(updates, [&json!({"id":"issue-ops-2","input":{"parentId":"issue-ops-1","priority":2}})]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
