@@ -9,6 +9,9 @@ pub use lithium_protocol::configuration::{
     NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice, Resolve,
     SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
+pub use lithium_protocol::environment::{
+    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
+};
 pub use lithium_protocol::machines::{
     Availability, Channel, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
     TailnetDevice, UnusedCode,
@@ -32,6 +35,7 @@ pub use lithium_protocol::{
     checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
+pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the
 /// list above, since a schedule's [`RunStatus`] has the same name.

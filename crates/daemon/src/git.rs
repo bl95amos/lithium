@@ -7,6 +7,7 @@ mod branches;
 pub(crate) mod checkout;
 mod checkpoint;
 pub(crate) mod diff;
+pub(crate) mod private_files;
 mod upstream;
 
 use crate::child::group::{CapturedOutput, Groups, OutputLimits};

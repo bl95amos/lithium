@@ -29,6 +29,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::StopSubagent(_) => 10,
         M::Resume(_) => 11,
         M::Answer(_) => 12,
+        M::PrivateReply(_) => 66,
         M::Delete(_) => 13,
         M::Rewind(_) => 14,
         M::Worktree(_) => 15,
@@ -84,7 +85,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 66;
+const KINDS: usize = 67;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -134,6 +135,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::StopSubagent { thread, task: 1 }.into(),
         request::Resume { thread }.into(),
         request::Answer { thread, item, answer: Answer::Allow }.into(),
+        request::PrivateReply { thread, request: send_id(), value: None }.into(),
         request::Delete { thread, remove_worktree: false }.into(),
         request::Rewind { thread, message: item, files: false }.into(),
         request::Worktree { thread }.into(),

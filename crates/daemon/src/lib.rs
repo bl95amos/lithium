@@ -66,12 +66,14 @@ pub use claude::{Claude, ClaudeAgent, adapter as claude_adapter, takes_up as cla
 pub use codex::{Codex, CodexAgent};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
+use git::private_files;
 pub use machines::{ListenAddress, listen_addresses};
 pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
+pub(crate) use thread::private_prompt;
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
 pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 
@@ -109,6 +111,7 @@ pub async fn serve(
     listening.spawn(daemon.machines.keep_exchanging());
     listening.spawn(daemon.machines.clone().watch_catalogue(Arc::downgrade(&daemon)));
     let mut watching = tokio::task::JoinSet::new();
+    watching.spawn(daemon.machines.clone().watch_environments());
     watching.spawn(daemon.machines.clone().watch_native_skills());
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
