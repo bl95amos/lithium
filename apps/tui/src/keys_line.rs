@@ -105,6 +105,20 @@ impl KeysLine {
         lines
     }
 
+    /// A view's own rows above the keys that work them, each clicked as its [`Line`] says.
+    pub fn under(
+        &self,
+        app: &App,
+        above: Vec<(Vec<Span<'static>>, Line)>,
+        hints: &[Hint],
+        room: usize,
+    ) -> Vec<Span<'static>> {
+        let keys = self.asked(app, hints, room);
+        let (rows, lines): (Vec<_>, Vec<_>) = above.into_iter().unzip();
+        self.shown.lines.borrow_mut().splice(0..0, lines);
+        stacked(rows.into_iter().chain([keys]).collect())
+    }
+
     pub fn rows(&self) -> usize {
         self.shown.lines.borrow().len()
     }
@@ -230,9 +244,7 @@ fn fitting<'a>(app: &App, hints: &'a [Hint], room: usize) -> Vec<&'a Hint> {
 fn broken<'a>(app: &App, hints: &'a [Hint], room: usize, rows: usize) -> Vec<Vec<&'a Hint>> {
     let mut lines: Vec<Vec<&Hint>> = Vec::new();
     for hint in hints {
-        if let Some(last) = lines.last_mut()
-            && last.last().is_none_or(|before| before.click.is_some() == hint.click.is_some())
-        {
+        if let Some(last) = lines.last_mut() {
             last.push(hint);
             if columns(app, &cut(app, last, usize::MAX)) < room {
                 continue;

@@ -1,10 +1,15 @@
 //! Temporary controls for the focused pane. A layout change never reopens a
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
-use crate::confirm::Confirm;
 use crate::panes::Divider;
 use opentui::input::KeyCode;
 use std::time::Instant;
+use workspace::Adjustment;
+
+const WIDEST: u16 = 70;
+
+/// The two columns either side of a line.
+const SIDES: usize = 4;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -12,17 +17,14 @@ enum Action {
     Move,
     Swap,
     Resize,
-    Rotate,
-    Equalize,
+    Arrange(Adjustment),
     Undo,
     Choose,
     Destination(Companion),
     Replace(Companion, Companion),
     Keep(Companion, Companion),
     End(Companion, Companion),
-    Exchange(Pane),
     Hide(Companion),
-    Edge(PaneDirection),
 }
 
 type Row = (String, Action);
@@ -38,12 +40,6 @@ enum Mode {
         mark: usize,
     },
     Resize,
-    Confirm(Confirm, Decision),
-}
-
-enum Decision {
-    Replace(Companion, Companion),
-    Quit(Option<AnyWidget>),
 }
 
 pub(super) struct Controls {
@@ -51,8 +47,6 @@ pub(super) struct Controls {
     mode: Mode,
     visible: Vec<Action>,
     area: Area,
-    choices_start: u16,
-    pub(super) undo: Option<Panes>,
     pub(super) drag: Option<Divider>,
     click: Option<(Instant, (u16, u16))>,
 }
@@ -61,20 +55,7 @@ impl Controls {
     pub(super) fn new(app: &App, clicks: &Clicks) -> Self {
         let popup = dialog::AnchoredPopup::new(app, clicks);
         app.root().add(&popup.view);
-        Self {
-            popup,
-            mode: Mode::Off,
-            visible: Vec::new(),
-            area: Area::default(),
-            choices_start: 0,
-            undo: None,
-            drag: None,
-            click: None,
-        }
-    }
-
-    pub(super) fn confirming(&self) -> bool {
-        matches!(self.mode, Mode::Confirm(..))
+        Self { popup, mode: Mode::Off, visible: Vec::new(), area: Area::default(), drag: None, click: None }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -83,7 +64,6 @@ impl Controls {
 
     pub(super) fn reset(&mut self) {
         self.dismiss();
-        self.undo = None;
         self.drag = None;
         self.click = None;
     }
@@ -97,9 +77,6 @@ impl Controls {
     fn draw(&mut self, app: &App, anchor: Area) {
         let theme = app.theme();
         let (width, height) = app.size();
-        let confirming = self.confirming();
-        let shade = if confirming { crate::theme::SCRIM_ALPHA } else { 0 };
-        self.popup.view.bg(theme.background.with_alpha(shade));
         let panel = &self.popup.panel;
         panel.clear().padding_y(0).bg(theme.surface);
         self.visible.clear();
@@ -108,23 +85,6 @@ impl Controls {
         match &mut self.mode {
             Mode::Off => return,
             Mode::Resize => lines.push("Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel".to_owned()),
-            Mode::Confirm(choice, decision) => {
-                let title = match decision {
-                    Decision::Replace(old, _) => {
-                        format!("End {} and discard its history?", name(Pane::Companion(*old)))
-                    }
-                    Decision::Quit(_) => "Discard all unsent work and quit?".to_owned(),
-                };
-                lines.extend(crate::fit::wrapped(app, &title, usize::from(width.saturating_sub(4))));
-                lines.push(String::new());
-                self.choices_start = lines.len() as u16;
-                selected = Some(choice.selected() + lines.len());
-                for (index, label) in choice.labels().iter().enumerate() {
-                    lines.push(format!("{} {label}", if choice.selected() == index { "›" } else { " " }));
-                }
-                lines.push(String::new());
-                lines.push("↑↓ move · enter choose · esc back".to_owned());
-            }
             Mode::List { title, rows, filter, mark } => {
                 lines.push(if filter.is_empty() {
                     format!("{title}   ·   type to filter")
@@ -147,31 +107,20 @@ impl Controls {
                 }
             }
         }
-        let w =
-            width.min(lines.iter().map(|l| crate::fit::columns(app, l) + 4).max().unwrap_or(0).clamp(32, 70) as u16);
+        let widest = lines.iter().map(|l| crate::fit::columns(app, l) + SIDES).max().unwrap_or(0);
+        let w = width.min(widest.clamp(32, usize::from(WIDEST)) as u16);
         let h = height.min(lines.len() as u16);
-        if let Mode::Confirm(choice, _) = &self.mode {
-            choice.visible(
-                h >= self.choices_start + choice.labels().len() as u16
-                    && choice.labels().iter().all(|label| crate::fit::columns(app, label) + 4 <= usize::from(w)),
-            );
-        }
-        let (x, y) = if confirming {
-            ((width - w) / 2, (height - h) / 3)
-        } else {
-            (anchor.x.min(width - w), anchor.y.min(height - h))
-        };
+        let (x, y) = (anchor.x.min(width - w), anchor.y.min(height - h));
         self.area = Area { x, y, width: w, height: h };
         for (index, line) in lines.iter().take(usize::from(h)).enumerate() {
-            let highlighted = selected == Some(index);
-            let (bg, fg) = if highlighted {
-                (theme.highlight_bg, theme.highlight_fg)
-            } else {
-                let muted = if confirming { index + 1 == lines.len() } else { index == 0 };
-                (theme.surface, if muted { theme.muted } else { theme.foreground })
+            let (bg, fg) = match (selected == Some(index), index) {
+                (true, _) => (theme.highlight_bg, theme.highlight_fg),
+                (false, 0) => (theme.surface, theme.muted),
+                (false, _) => (theme.surface, theme.foreground),
             };
-            let line = cut_end(app, &format!("  {line}"), usize::from(w));
-            panel.add(&Text::new(app, line).height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None));
+            let drawn = Text::new(app, "").height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None);
+            drawn.set_text(cut_end(app, &format!("  {line}"), usize::from(w)));
+            panel.add(&drawn);
         }
         self.popup.place(x, y, w, h);
         self.popup.view.visible(true);
@@ -179,7 +128,7 @@ impl Controls {
     }
 }
 
-fn name(pane: Pane) -> String {
+pub(super) fn name(pane: Pane) -> String {
     match pane {
         Pane::Thread => "Conversation".into(),
         Pane::Companion(companion) => match companion {
@@ -206,18 +155,18 @@ impl Screen {
             rows.extend([Command::SplitRight, Command::SplitDown, Command::SplitLeft, Command::SplitUp].map(command));
             rows.push(("Open in…".into(), Choose));
         }
-        if !self.panes.companions().is_empty() {
+        if self.panes.has_companions() {
             rows.extend([("Move to edge…".into(), Move), ("Swap with…".into(), Swap)]);
             if self.works(app, Command::ResizePane(PaneDirection::Right)) {
                 rows.push(("Resize".into(), Resize));
             }
             rows.extend([
-                ("Rotate split".into(), Rotate),
-                ("Equalize panes".into(), Equalize),
+                ("Rotate split".into(), Arrange(Adjustment::Rotate)),
+                ("Equalize panes".into(), Arrange(Adjustment::Equalize)),
                 command(Command::ZoomPane),
             ]);
         }
-        if self.controls.undo.is_some() {
+        if self.panes.can_undo() {
             rows.push(("Undo arrangement".into(), Undo));
         }
         if let Pane::Companion(old) = self.panes.keys() {
@@ -251,43 +200,25 @@ impl Screen {
         self.controls.draw(app, area);
     }
 
-    fn restore_layout(&mut self, app: &App) {
-        if let Some(before) = self.controls.undo.take() {
-            let now = self.panes.companions();
-            let was = before.companions();
-            for c in now.iter().filter(|c| !was.contains(c)) {
-                self.release_companion(app, *c);
-            }
-            for c in was.iter().filter(|c| !now.contains(c)) {
-                self.engage(app, *c);
-            }
-            self.panes = before;
-        }
-        self.reveal(app);
-    }
-
     fn pane_action(&mut self, app: &App, action: Action) {
         use Action::*;
         self.controls.dismiss();
         self.give_keys(app);
-        let (w, h) = self.panes_room(app);
-        let before = self.panes.clone();
         match action {
             Run(cmd) => {
                 if self.works(app, cmd) {
                     self.run(app, cmd);
                 }
-                return;
             }
             Move => {
-                return self.pane_list(
+                self.pane_list(
                     app,
                     "Move to edge",
                     vec![
-                        ("Left".into(), Edge(PaneDirection::Left)),
-                        ("Right".into(), Edge(PaneDirection::Right)),
-                        ("Top".into(), Edge(PaneDirection::Up)),
-                        ("Bottom".into(), Edge(PaneDirection::Down)),
+                        ("Left".into(), Arrange(Adjustment::Edge(PaneDirection::Left))),
+                        ("Right".into(), Arrange(Adjustment::Edge(PaneDirection::Right))),
+                        ("Top".into(), Arrange(Adjustment::Edge(PaneDirection::Up))),
+                        ("Bottom".into(), Arrange(Adjustment::Edge(PaneDirection::Down))),
                     ],
                 );
             }
@@ -300,7 +231,7 @@ impl Screen {
                     .enumerate()
                     .filter_map(|(index, pane)| {
                         let act = match (action, pane) {
-                            (Swap, _) if pane != self.panes.keys() => Exchange(pane),
+                            (Swap, _) if pane != self.panes.keys() => Arrange(Adjustment::Exchange(pane)),
                             (Choose, Pane::Companion(old)) => Destination(old),
                             _ => return None,
                         };
@@ -311,11 +242,10 @@ impl Screen {
                     rows.push(("New pane to the right".into(), Run(Command::SplitRight)));
                     rows.push(("New pane below".into(), Run(Command::SplitDown)));
                 }
-                return self.pane_list(app, if matches!(action, Swap) { "Swap with" } else { "Open in" }, rows);
+                self.pane_list(app, if matches!(action, Swap) { "Swap with" } else { "Open in" }, rows);
             }
             Destination(old) => {
-                let mut offers = self.offers(app);
-                self.offer_files(app, &mut offers);
+                let offers = self.chooser_offers(app);
                 let rows = offers
                     .into_iter()
                     .map(|o| {
@@ -328,97 +258,31 @@ impl Screen {
                         )
                     })
                     .collect();
-                return self.pane_list(app, "Show in this pane", rows);
+                self.pane_list(app, "Show in this pane", rows);
             }
             Replace(old @ Companion::Terminal(n), new)
                 if self.companions.terminals().get(&n).is_some_and(TerminalPage::may_run) =>
             {
-                return self.pane_list(
+                self.pane_list(
                     app,
                     "Replace terminal",
                     vec![("Keep running".into(), Keep(old, new)), ("End terminal…".into(), End(old, new))],
                 );
             }
-            End(old, new) => {
-                self.controls.mode = Mode::Confirm(Confirm::new("Cancel", "End terminal"), Decision::Replace(old, new));
-                return self.draw_controls(app);
-            }
-            Replace(old, new) | Keep(old, new) => return self.replace_view(app, old, new, false),
-            Hide(old) => return self.close_companion(app, old),
-            Edge(dir) => self.panes.move_to(dir, w, h),
-            Exchange(target) => self.panes.swap(target),
-            Rotate => self.panes.rotate(),
-            Equalize => self.panes.equalize(),
-            Undo => return self.restore_layout(app),
+            End(old, new) => self.confirm_replace(app, old, new),
+            Replace(old, new) | Keep(old, new) => self.replace_view(app, old, new, false),
+            Hide(old) => self.close_companion(app, old),
+            Arrange(change) => self.arrange_panes(app, change),
+            Undo => self.restore_layout(app),
             Resize => {
-                self.controls.undo = Some(before);
+                self.panes.begin_resize();
                 self.controls.mode = Mode::Resize;
-                return self.draw_controls(app);
+                self.draw_controls(app);
             }
         }
-        if !frame::fits(self.panes.tree(), self.panes_room(app).0, h) && !matches!(action, Exchange(_)) {
-            self.panes = before;
-            return self.refuse_layout(app, "Not enough room for this arrangement.");
-        }
-        self.controls.undo = Some(before);
-        self.reveal(app);
-    }
-
-    fn replace_view(&mut self, app: &App, old: Companion, new: Companion, end: bool) {
-        if !self.has_views() || !self.panes.shows(old) || self.panes.shows(new) {
-            return;
-        }
-        if end && let Companion::Terminal(number) = old {
-            let Some(id) = self.shown_id() else { return };
-            if self.daemons.close_terminal(lithium_client::commands::terminal::TerminalAt::new(id, number)).is_err() {
-                return self.refuse_layout(app, "Could not close this terminal.");
-            }
-        }
-        self.controls.reset();
-        self.engage(app, new);
-        self.panes.replace(old, new);
-        self.release_replaced(app, old);
-        self.reveal(app);
-    }
-
-    pub(super) fn confirm_quit(&mut self, app: &App) {
-        if self.controls.drag.is_some() {
-            self.cancel_drag(app);
-        }
-        self.controls.mode =
-            Mode::Confirm(Confirm::new("Keep working", "Discard and quit"), Decision::Quit(app.focused()));
-        self.draw_controls(app);
     }
 
     pub(super) fn control_key(&mut self, app: &App, key: &KeyEvent) {
-        if let Mode::Confirm(choice, decision) = &mut self.controls.mode {
-            let Some(answer) = choice.key(key) else {
-                self.draw_controls(app);
-                return;
-            };
-            match decision {
-                Decision::Quit(_) if answer != 0 => app.quit(),
-                Decision::Quit(focused) => {
-                    let focused = focused.take();
-                    self.controls.dismiss();
-                    if let Some(focused) = focused {
-                        app.focus(&focused);
-                    } else if !self.stack().covered() {
-                        self.give_keys(app);
-                    }
-                }
-                Decision::Replace(old, new) => {
-                    let (old, new) = (*old, *new);
-                    self.controls.dismiss();
-                    self.give_keys(app);
-                    if answer != 0 {
-                        self.replace_view(app, old, new, true);
-                    }
-                }
-            }
-            return;
-        }
-
         if key.matches("escape")
             || self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
                 == KeyResolution::Runs(Command::PaneMenu)
@@ -449,13 +313,12 @@ impl Screen {
                 };
                 let (w, h) = self.panes_room(app);
                 let step = if key.modifiers.contains(Modifiers::SHIFT) { RESIZE_STEP } else { 1 };
-                if frame::fits(self.panes.tree(), w, h) && self.panes.resize(dir, step, w, h) {
+                if self.panes.resize(dir, step, w, h) {
                     self.frame(app);
                     self.marks.panes(app);
                     self.marks.page(app);
                 }
             }
-            Mode::Confirm(..) => unreachable!(),
             Mode::List { rows, filter, mark, .. } => {
                 let query = filter.to_lowercase();
                 let mut found = rows.iter().filter(|(s, _)| s.to_lowercase().contains(&query));
@@ -489,7 +352,7 @@ impl Screen {
     pub(super) fn cancel_drag(&mut self, app: &App) {
         if let Some(drag) = self.controls.drag.take() {
             self.controls.dismiss();
-            self.panes = drag.original;
+            self.panes.cancel_drag(drag.original);
             self.redraw(app);
         }
     }
@@ -498,25 +361,7 @@ impl Screen {
         if self.controls.active() {
             let area = self.controls.area;
             let inside = (area.x..area.x + area.width).contains(&event.x);
-            if let Mode::Confirm(choice, _) = &self.controls.mode {
-                let row = event.y.checked_sub(area.y + self.controls.choices_start).map(usize::from);
-                let clicked = row.filter(|i| inside && *i < choice.labels().len());
-                let key = match clicked {
-                    Some(i) if i == choice.selected() => "enter",
-                    Some(0) => "home",
-                    Some(_) => "end",
-                    None => "escape",
-                };
-                let key = keys::key_named(key).unwrap();
-                let press = (MouseButton::Left, Some(Click::Key(key)), (event.x, event.y));
-                match event.kind {
-                    MouseEventKind::Down(MouseButton::Left) => self.pressed = Some(press),
-                    MouseEventKind::Up(MouseButton::Left) if self.pressed.take() == Some(press) => {
-                        self.control_key(app, &key)
-                    }
-                    _ => {}
-                }
-            } else if event.kind == MouseEventKind::Up(MouseButton::Left) {
+            if event.kind == MouseEventKind::Up(MouseButton::Left) {
                 let row = event.y.checked_sub(area.y + 1).map(usize::from);
                 if inside && let Some(action) = row.and_then(|i| self.controls.visible.get(i)).copied() {
                     self.pane_action(app, action);
@@ -561,10 +406,7 @@ impl Screen {
                     self.controls.click = (!twice && pos == drag.start).then_some((app.now(), pos));
                 }
                 if let Some(layout) = drag.adjust((!twice).then_some(pos)) {
-                    self.panes = layout;
-                    if done && self.panes != drag.original {
-                        self.controls.undo = Some(drag.original);
-                    }
+                    self.panes.drag(layout, done.then_some(drag.original));
                     self.frame(app);
                     self.marks.page(app);
                     self.marks.panes(app);

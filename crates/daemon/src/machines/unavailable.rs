@@ -16,10 +16,18 @@ pub(super) mod configuration {
     pub(in crate::machines) mod peers {
         use super::super::super::noise::PublicKey;
         use serde::{Deserialize, Serialize};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        pub(in crate::machines) type Selection = BTreeSet<String>;
 
         /// Never sent, since a Windows daemon never takes part. One a member sends anyway is read and refused.
         #[derive(Serialize, Deserialize)]
-        pub(in crate::machines) struct Packet {}
+        pub(in crate::machines) struct Packet {
+            #[serde(default)]
+            pub(in crate::machines) routes: BTreeMap<PublicKey, Selection>,
+            #[serde(default)]
+            pub(in crate::machines) direct: Selection,
+        }
 
         impl Packet {
             pub(in crate::machines) fn complete(&self, _: &Self) -> bool {
@@ -34,6 +42,10 @@ pub(super) mod configuration {
             pub(in crate::machines) fn offline(&self, _: PublicKey) {}
 
             pub(in crate::machines) fn disabled(&self, _: PublicKey) {}
+
+            pub(in crate::machines) fn participating(&self, _: PublicKey) -> bool {
+                false
+            }
         }
     }
 
@@ -86,6 +98,8 @@ pub(super) mod configuration {
         ) -> Result<peers::Packet, String> {
             Err(super::UNAVAILABLE.into())
         }
+
+        pub(in crate::machines) fn library_disconnected(&self, _: PublicKey) {}
 
         pub(in crate::machines) async fn watch_library(self: Arc<Self>) {
             std::future::pending().await

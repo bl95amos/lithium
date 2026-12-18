@@ -341,15 +341,15 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::PANES, first(entry(Command::NextPane, Owner::Shell, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
     reaching(Reach::PANES, first(entry(Command::PreviousPane, Owner::Shell, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
     reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"])))),
-    takes_keys(after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
+    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"])))),
     first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
     first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]))),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Open attached image large", &["image", "picture", "attached", "large", "expand", "preview", "view"]))),
     reaching(Reach::FILE, takes_keys(first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
     first(entry(Command::SettleCurrent, Owner::List, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"])),
-    reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread in project", &["cycle", "switch", "thread", "previous"]))),
-    reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread in project", &["cycle", "switch", "thread", "next"]))),
+    reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread", &["cycle", "switch", "thread", "previous"]))),
+    reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread", &["cycle", "switch", "thread", "next"]))),
     reaching(Reach::PANES, first(entry(Command::PreviousProject, Owner::Shell, "navigation.previousProject", &["ctrl+alt+pageup"], CommandPlace::PageOrList, "previous project", "Previous project", &["cycle", "switch", "project", "previous"]))),
     reaching(Reach::PANES, first(entry(Command::NextProject, Owner::Shell, "navigation.nextProject", &["ctrl+alt+pagedown"], CommandPlace::PageOrList, "next project", "Next project", &["cycle", "switch", "project", "next"]))),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Back, Owner::Shell, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]))),
@@ -533,17 +533,6 @@ pub struct Hint {
 impl Hint {
     pub const fn own(key: &'static str, does: &'static str) -> Self {
         Self { key: Cow::Borrowed(key), does, command: None, click: None }
-    }
-
-    pub fn choice(selected: usize, index: usize, label: &'static str) -> Self {
-        let click = match index.cmp(&selected) {
-            std::cmp::Ordering::Equal => "enter",
-            std::cmp::Ordering::Less if index == 0 => "home",
-            std::cmp::Ordering::Greater if index == 2 => "end",
-            std::cmp::Ordering::Less => "left",
-            std::cmp::Ordering::Greater => "right",
-        };
-        Self { click: Some(click), ..Self::own(if selected == index { "›" } else { " " }, label) }
     }
 
     pub fn pressed(&self) -> Option<KeyEvent> {
