@@ -10,7 +10,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::signal::unix::{SignalKind, signal};
+
+#[cfg_attr(unix, path = "stop/unix.rs")]
+mod stop;
 
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
@@ -97,8 +99,7 @@ async fn daemon() -> ExitCode {
     };
     eprintln!("lithiumd: listening at {}", path.display());
     clear_restart_pending(&home.userdata().join(RESTART_PENDING));
-    let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-    else {
+    let Ok(stop) = stop::asked() else {
         eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
     };
@@ -122,8 +123,7 @@ async fn daemon() -> ExitCode {
             eprintln!("lithiumd: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
         }
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+        () = stop => {}
     }
     // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is
     // recorded; only then are the agents ended, so that a turn cut off reads back as cut off by the stop, and every
