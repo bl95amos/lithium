@@ -253,6 +253,14 @@ jobs:
       PREVIOUS: ${{ needs.version.outputs.previous }}
       COMMIT: ${{ needs.version.outputs.commit }}
     steps:
+      # A Windows upload cut short leaves part of its files, which the check below refuses.
+      - name: Drop an incomplete Windows upload
+        if: needs.sign.result == 'success'
+        run: |
+          ids=$(gh api "repos/$GH_REPO/releases/$DRAFT/assets" --jq '[.[] | select(.name | contains("-windows-x64."))] |
+            select(map(select(.state == "uploaded")) | length < 2) | .[].id')
+          for id in $ids; do gh api --method DELETE "repos/$GH_REPO/releases/assets/$id"; done
+
       # Complete with or without Windows' archive and checksum, as Windows is experimental.
       - name: Publish only the complete release
         if: needs.sign.result == 'success'
