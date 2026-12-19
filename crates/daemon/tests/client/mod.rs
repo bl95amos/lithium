@@ -67,6 +67,13 @@ impl SocketPath {
         self.folder().join("lithium")
     }
 
+    pub fn set_daemon_paths(&self, command: &mut std::process::Command) {
+        command.env("LITHIUM_HOME", self.home()).env("LITHIUM_SOCKET", &self.0);
+        // A Windows runner's temporary folder can be outside its profile, where the daemon refuses a home.
+        #[cfg(windows)]
+        command.env("USERPROFILE", self.folder());
+    }
+
     pub fn state(&self) -> PathBuf {
         Home::at(self.home()).userdata()
     }

@@ -552,9 +552,8 @@ impl Spawned {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
         lithium_testing::stoppable(&mut command);
         setting(&mut command);
+        path.set_daemon_paths(&mut command);
         let process = command
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
             .env("PATH", path.without_providers())
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)

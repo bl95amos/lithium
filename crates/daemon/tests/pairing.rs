@@ -34,6 +34,7 @@ impl<'a> Daemon<'a> {
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
         lithium_testing::stoppable(&mut command);
+        path.set_daemon_paths(&mut command);
         let rest = path.without_providers();
         command.env(
             "PATH",
@@ -44,8 +45,6 @@ impl<'a> Daemon<'a> {
             .env("HOME", path.home())
             .env_remove("XDG_CONFIG_HOME")
             .env("LITHIUM_SERVICE", "lithium-test")
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
             .env("LITHIUM_LISTEN", listen)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
