@@ -177,29 +177,20 @@ jobs:
     permissions:
       actions: read
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      DRAFT: ${{ needs.version.outputs.draft }}
-      VERSION: ${{ needs.version.outputs.version }}
-      PLATFORM: ${{ matrix.platform }}
     steps:
       - name: Add the verified files to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRAFT: ${{ needs.version.outputs.draft }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
           archive="lithium-$VERSION-$PLATFORM.tar.gz"
           (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
           gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
-
-      # The two uploads are separate requests. A failed one can leave its companion on the draft.
-      - name: Remove an incomplete experimental upload
-        if: failure() && matrix.experimental
-        run: |
-          archive="lithium-$VERSION-$PLATFORM.tar.gz"
-          for file in "$archive" "$archive.sha256"; do
-            gh release delete-asset "v$VERSION" "$file" --yes || true
-          done
 
   sign:
     needs: [version, upload]
@@ -262,6 +253,16 @@ jobs:
       PREVIOUS: ${{ needs.version.outputs.previous }}
       COMMIT: ${{ needs.version.outputs.commit }}
     steps:
+      # The two uploads are separate requests. Clean up a partial pair only on this draft.
+      - name: Drop an incomplete Windows upload
+        if: needs.sign.result == 'success'
+        continue-on-error: true
+        run: |
+          ids=$(gh api "repos/$GH_REPO/releases/$DRAFT" | jq -r --arg file "lithium-$VERSION-windows-x64.tar.gz" '
+            select(.draft) | [.assets[] | select(.name == $file or .name == ($file + ".sha256"))] |
+            select(map(select(.state == "uploaded")) | length < 2) | .[].id')
+          for id in $ids; do gh api --method DELETE "repos/$GH_REPO/releases/assets/$id"; done
+
       # Even an interrupted Windows upload must leave the three supported platforms free to publish.
       - name: Publish only the complete release
         if: needs.sign.result == 'success'
