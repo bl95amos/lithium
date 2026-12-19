@@ -107,7 +107,7 @@ Known gaps:
 - Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup. Turning startup off disables the whole task, including restarts.
 - A terminal's ConPTY blocks on writes, and its output is polled.
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
-- There is no local [agent configuration](#agent-configuration) library. You can manage a linked Linux or macOS machine's library, but use one of those machines to change group sharing.
+- Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
 - The Windows CI job runs Clippy and the tests. It skips notices, packaging, the install script, the service's life, and the adapter's Node tests.
 - Signed-in providers and pairing a Windows machine are untried.

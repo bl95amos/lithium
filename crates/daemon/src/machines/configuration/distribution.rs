@@ -66,15 +66,13 @@ impl Configuration {
         machines: &Machines,
         folder: Option<&AgentFolder>,
     ) -> io::Result<Box<LibraryReport>> {
-        let member = read_key(&machines.directory)?.map(|key| key.public().member_id());
-        let distribution = roster.authority.as_ref().map(|authority| authority.distribution.clone());
+        let group = machines.library_report(roster)?;
         Ok(Box::new(LibraryReport {
-            member,
-            distribution,
             providers: self.providers(),
             following: settings.following,
             observed: settings.observed(folder, self.home.path()),
             problem: lock(&self.distribution_error).clone(),
+            ..group
         }))
     }
 }

@@ -3,7 +3,7 @@
 
 use super::{LocalLibrary, Packet, Pending, Reports};
 use crate::machines::{Machines, noise::PublicKey, roster::Roster};
-use lithium_protocol::configuration::{Configuration as Status, Configure, PersonalSkills};
+use lithium_protocol::configuration::{Configuration as Status, Configure, LibraryReport, PersonalSkills};
 use std::io;
 use std::sync::Arc;
 
@@ -13,6 +13,10 @@ const NO_LIBRARY: &str = "Agent configuration is not available on this machine."
 pub(in crate::machines) struct NoLocalLibrary(Reports);
 
 impl LocalLibrary for NoLocalLibrary {
+    fn allow_setup(&self) -> Result<(), &'static str> {
+        Err(NO_LIBRARY)
+    }
+
     fn peer_status(&self) -> &Reports {
         &self.0
     }
@@ -62,8 +66,12 @@ impl LocalLibrary for NoLocalLibrary {
         false
     }
 
-    fn configure(self: Arc<Self>, _: Arc<Machines>, _: Configure) -> Pending<Result<Box<Status>, String>> {
-        Box::pin(async { Err(NO_LIBRARY.into()) })
+    fn configure(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)> {
+        if !matches!(action, Configure::Inspect | Configure::Status) {
+            return Err(io::Error::other(NO_LIBRARY));
+        }
+        let report = LibraryReport { problem: Some(NO_LIBRARY.into()), ..machines.library_report(roster)? };
+        Ok((Status { report: Some(Box::new(report)), ..Status::default() }, false))
     }
 
     fn personal_skills(&self) -> Pending<Result<PersonalSkills, String>> {

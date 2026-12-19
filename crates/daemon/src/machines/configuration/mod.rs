@@ -117,8 +117,8 @@ impl LocalLibrary for Configuration {
         self.holds_merge(folder)
     }
 
-    fn configure(self: Arc<Self>, machines: Arc<Machines>, action: Configure) -> Pending<Result<Box<Status>, String>> {
-        Box::pin(machines.configure_here(self, action))
+    fn configure(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)> {
+        self.apply(action, roster, machines)
     }
 
     fn personal_skills(&self) -> Pending<Result<PersonalSkills, String>> {
@@ -131,41 +131,6 @@ impl LocalLibrary for Configuration {
 
     fn watch_native_skills(self: Arc<Self>, machines: Arc<Machines>) -> Pending<()> {
         Box::pin(machines.watch_native(self))
-    }
-}
-
-impl Machines {
-    async fn configure_here(
-        self: Arc<Self>,
-        config: Arc<Configuration>,
-        action: Configure,
-    ) -> Result<Box<Status>, String> {
-        let action = match action {
-            Configure::Distribute(change) => {
-                self.distribute(change).await?;
-                Configure::Inspect
-            }
-            action => action,
-        };
-        let inspect = matches!(action, Configure::Inspect);
-        let machines = self.clone();
-        let (status, exchange) = tokio::task::spawn_blocking(move || {
-            if matches!(action, Configure::Peers { plan: Some(_), .. }) {
-                machines.key()?;
-            }
-            let _guard = lock(&machines.writing);
-            let roster = machines.roster()?;
-            config.apply(action, &roster, &machines).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|_| "Agent configuration interrupted")??;
-        if exchange {
-            self.library_changed();
-        }
-        if !inspect {
-            self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        }
-        Ok(Box::new(status))
     }
 }
 
