@@ -95,6 +95,10 @@ pub async fn connect(path: &Path) -> io::Result<NamedPipeClient> {
     }
 }
 
+pub async fn connect_bridge(path: &Path) -> io::Result<NamedPipeClient> {
+    super::checked(connect(path).await?)
+}
+
 pub fn split(pipe: NamedPipeClient) -> (Reader, Writer) {
     tokio::io::split(pipe)
 }

@@ -2,7 +2,6 @@
 //! waiting, on a runtime of its own.
 
 use super::{REFUSED, SOCKET, TOKEN, UNREACHED, failed};
-use lithium_local::LocalUser;
 use lithium_protocol::tools::{ToolsAnswer, ToolsHello};
 use lithium_protocol::{decode, encode};
 use std::process::ExitCode;
@@ -21,13 +20,10 @@ async fn bridged() -> ExitCode {
     };
     // A token that is no token is sent as none, which the daemon refuses as it does any wrong one.
     let token = std::env::var(TOKEN).ok().and_then(|token| token.parse().ok());
-    // Checked before anything is sent: what answers at a pipe's name is not known to be the daemon until then, and it
-    // would read the token.
-    let owned = |pipe| LocalUser::current().check_peer(&LocalUser::of_peer(&pipe)?).map(|()| pipe);
-    let Ok(pipe) = lithium_local::connect(socket.as_ref()).await.and_then(owned) else {
+    let Ok(pipe) = lithium_local::connect_bridge(socket.as_ref()).await else {
         return failed(UNREACHED);
     };
-    let (reading, mut writing) = tokio::io::split(pipe);
+    let (reading, mut writing) = lithium_local::split(pipe);
     let mut reading = BufReader::new(reading);
     let mut line = String::new();
     // The daemon's hello, which is of the thread protocol, and so not read.

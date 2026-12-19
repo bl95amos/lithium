@@ -7,7 +7,7 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::pipe;
-pub use platform::{LocalSocket, Reader, Writer, connect, split};
+pub use platform::{LocalSocket, Reader, Writer, connect, connect_bridge, split};
 
 use std::io;
 use std::path::PathBuf;
@@ -22,6 +22,12 @@ pub fn local_socket_path() -> PathBuf {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalUser(pub platform::UserId);
+
+/// The bridge must verify who answered before it sends the tool token.
+fn checked<T: platform::Connection>(stream: T) -> io::Result<T> {
+    LocalUser::current().check_peer(&LocalUser::of_peer(&stream)?)?;
+    Ok(stream)
+}
 
 impl LocalUser {
     pub fn current() -> Self {

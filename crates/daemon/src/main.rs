@@ -31,7 +31,7 @@ Run the daemon in the foreground.
 
 Run 'lithiumd service --help' to manage the login service.";
 
-/// `lithiumd tools` starts no runtime.
+/// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();

@@ -1,10 +1,8 @@
 use super::{REFUSED, SOCKET, TOKEN, UNREACHED, failed};
-use lithium_local::LocalUser;
 use lithium_protocol::tools::{ToolsAnswer, ToolsHello};
 use lithium_protocol::{decode, encode};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 pub fn bridge() -> ExitCode {
@@ -13,7 +11,7 @@ pub fn bridge() -> ExitCode {
     };
     // A token that is no token is sent as none, which the daemon refuses as it does any wrong one.
     let token = std::env::var(TOKEN).ok().and_then(|token| token.parse().ok());
-    let Ok(stream) = UnixStream::connect(socket).and_then(|stream| own(&stream).map(|()| stream)) else {
+    let Ok(stream) = lithium_local::connect_bridge(socket.as_ref()) else {
         return failed(UNREACHED);
     };
     let Ok(mut reading) = stream.try_clone().map(BufReader::new) else { return failed(UNREACHED) };
@@ -55,10 +53,4 @@ fn copy_flushed(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
         to.write_all(&buffer[..read])?;
         to.flush()?;
     }
-}
-
-/// Checked before anything is sent: what answers at a socket's path is not known to be the daemon until then, and it
-/// would read the token.
-fn own(stream: &UnixStream) -> io::Result<()> {
-    LocalUser::current().check_peer(&LocalUser::of_peer(stream)?)
 }

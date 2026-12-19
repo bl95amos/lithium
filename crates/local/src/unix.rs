@@ -77,6 +77,11 @@ pub async fn connect(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path).await
 }
 
+/// The tool bridge runs without a runtime and closes only its write half at the end of input.
+pub fn connect_bridge(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    super::checked(std::os::unix::net::UnixStream::connect(path)?)
+}
+
 pub fn split(stream: UnixStream) -> (Reader, Writer) {
     stream.into_split()
 }
