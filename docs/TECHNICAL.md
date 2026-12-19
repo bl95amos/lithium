@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon), and for [Windows](#windows) (x86-64) when its experimental build succeeds.
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
@@ -79,6 +79,40 @@ The script leaves interactive setup to the first launch. For an unattended first
 | `LITHIUM_RELEASE_BASE_URL` | Where a release's files are downloaded from, in place of GitHub. |
 
 Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`.
+
+### Windows
+
+Windows (x86-64) is experimental. It is tested on Windows 11 and may lag behind Linux and macOS.
+
+`install.ps1` needs PowerShell 5.1 or later and Windows' own `tar`. It downloads and checks the archive as `install.sh` does, and unpacks it into the same home:
+
+```
+~\.lithium\versions\
+  <version>\          each version, in a folder of its own
+  current             a junction to the version in use
+```
+
+A junction stands in for the link because a link to a folder needs an administrator. The script adds `current\bin` to your user `PATH`, keeping its other entries as written, and to the `PATH` of the PowerShell that ran it. Other terminals see it once opened again. It takes `LITHIUM_VERSION`, `LITHIUM_HOME`, and `LITHIUM_RELEASE_BASE_URL` as `install.sh` does. Lithium refuses a `LITHIUM_HOME` outside your profile, as it sets no file's access on Windows and the home would keep whatever its folder gives.
+
+For an unattended first install, run it as a script block with `--service` or `--no-service`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1))) --service
+```
+
+Known gaps:
+
+- Stopping, restarting and updating the service kill the daemon and its processes rather than stop them in order. A group of processes is killed with no time to end, and a child can escape its job in the moment before it is put in it.
+- Turning startup at login off disables the whole task, so the service cannot be run again until startup is turned back on.
+- A terminal's ConPTY blocks on writes, and its output is polled.
+- Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
+- There is no local [agent configuration](#agent-configuration) library. A Windows machine can still manage a linked Linux or macOS machine's.
+- The Windows CI job runs Clippy and the tests. It skips notices, packaging, the install script, the service's life, and the adapter's Node tests.
+- Signed-in providers and pairing a Windows machine are untried.
+- The service sees no tool that only a PowerShell profile puts on `PATH`.
+- After an update, the old interface waits on the new one.
+- `install.ps1` replaces `current` in two steps, so for a moment there is none.
+- A program whose name already ends in `.exe` is not found on `PATH`, and Claude's adapter looks for `node` without `PATHEXT`, so a `node.cmd` is missed.
 
 ### mise
 
@@ -785,7 +819,7 @@ To run Claude from a source checkout, use npm to install the locked Agent SDK on
 
 The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
 
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
@@ -817,7 +851,7 @@ Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, 
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A Windows job beside it runs Clippy and the tests on Windows. Windows is experimental, so its failure fails neither the check nor a pull request.
 
 ### Measuring
 
@@ -858,7 +892,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A fourth runner builds the experimental `windows-x64` archive the same way, and the release goes out without it if it fails. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 

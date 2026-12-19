@@ -113,7 +113,16 @@ jobs:
             runner: ubuntu-24.04-arm
           - platform: macos-arm64
             runner: macos-15
+          - platform: windows-x64
+            runner: windows-2025
+            experimental: true
     runs-on: ${{ matrix.runner }}
+    # An experimental platform's failure leaves the others to release without it.
+    continue-on-error: ${{ matrix.experimental == true }}
+    # Git's bash on Windows, as each script here is sh.
+    defaults:
+      run:
+        shell: bash
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
@@ -142,7 +151,8 @@ jobs:
         working-directory: target/dist
         run: |
           name="lithium-$VERSION-$PLATFORM"
-          shasum -a 256 --check "$name.tar.gz.sha256"
+          # Git's bash on Windows has no shasum, and macOS no sha256sum.
+          if command -v sha256sum > /dev/null; then sha256sum --check "$name.tar.gz.sha256"; else shasum -a 256 --check "$name.tar.gz.sha256"; fi
           tar -xzf "$name.tar.gz"
           "$name/bin/lithium" --help
           test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
@@ -162,6 +172,7 @@ jobs:
   upload:
     needs: [version, package]
     strategy: *platforms
+    continue-on-error: ${{ matrix.experimental == true }}
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -242,16 +253,17 @@ jobs:
       PREVIOUS: ${{ needs.version.outputs.previous }}
       COMMIT: ${{ needs.version.outputs.commit }}
     steps:
+      # Complete with or without Windows' archive and checksum, as Windows is experimental.
       - name: Publish only the complete release
         if: needs.sign.result == 'success'
         run: |
           test "$(gh release view --json tagName --jq .tagName)" = "$PREVIOUS"
           gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" '
+            ([.assets[] | select(.state == "uploaded") | .name] | sort) as $uploaded |
             .draft and .prerelease == ($ENV.BRANCH == "dev") and
             .target_commitish == $sha and .tag_name == "v\($v)" and
-            ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
-            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
-              "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
+            any(["linux-x64", "linux-arm64", "macos-arm64"] | ., . + ["windows-x64"];
+              [.[] as $platform | "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort == $uploaded)'
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
           gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url
