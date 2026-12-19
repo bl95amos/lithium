@@ -70,7 +70,11 @@ pub use local::{
     temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
-pub use places::{home, make_private, private_file, private_folder};
+use places::HOME;
+pub use places::{
+    canonical, home, make_private, os_string, private_file, private_folder, program_in, program_named, unfollowed,
+    unwaited,
+};
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,

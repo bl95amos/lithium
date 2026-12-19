@@ -536,7 +536,9 @@ pub fn named(folder: &str, path: &str) -> String {
             other => named.push(other),
         }
     }
-    named.to_string_lossy().into_owned()
+    let named = named.to_string_lossy();
+    // A thread on a Unix machine names its files with `/`, whichever system shows them.
+    if folder.starts_with('/') { named.replace(std::path::MAIN_SEPARATOR, "/") } else { named.into_owned() }
 }
 
 const ROOTS: [&str; 24] = [

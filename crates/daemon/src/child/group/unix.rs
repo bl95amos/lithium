@@ -4,7 +4,11 @@
 use super::{CHUNK, Ends, Entry, Groups, RunningGroup, Stream};
 use lithium_protocol::ThreadId;
 use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use tokio::io::AsyncRead;
+use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -130,6 +134,17 @@ impl Exits {
             }
         }
     }
+}
+
+/// Both of a program's outputs go to the first end, and are read from the second.
+pub(crate) async fn output_pipe() -> io::Result<(OwnedFd, pipe::Receiver)> {
+    let (writer, reader) = pipe::pipe()?;
+    Ok((writer.into_blocking_fd()?, reader))
+}
+
+/// The signal that ended the program, where one did.
+pub(crate) fn ending_signal(status: ExitStatus) -> Option<i32> {
+    status.signal()
 }
 
 /// Without waiting for more: the runtime's own reading may not yet have heard that the pipe holds more.

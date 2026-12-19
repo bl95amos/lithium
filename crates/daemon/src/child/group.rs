@@ -4,9 +4,10 @@
 //! hold them open for ever.
 
 #[cfg_attr(unix, path = "group/unix.rs")]
+#[cfg_attr(windows, path = "group/windows.rs")]
 mod platform;
 
-pub(crate) use platform::{Exits, RawPid, exited};
+pub(crate) use platform::{Exits, RawPid, ending_signal, exited, output_pipe};
 
 use lithium_protocol::ThreadId;
 use platform::{Child, Handle, Pipe, adopted, grouped, in_session, take_waiting};

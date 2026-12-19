@@ -381,8 +381,16 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     });
     app.run()?;
     if let Some(Replace { program, left }) = replaced.take() {
-        use std::os::unix::process::CommandExt;
-        let failed = std::process::Command::new(&program).arg("--resume").arg(&left).exec();
+        let mut command = std::process::Command::new(&program);
+        command.arg("--resume").arg(&left);
+        #[cfg(unix)]
+        let failed = std::os::unix::process::CommandExt::exec(&mut command);
+        // Windows replaces no running program, so this one waits for the new one and ends as it does.
+        #[cfg(windows)]
+        let failed = match command.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => error,
+        };
         return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in(&left)).into());
     }
     Ok(())

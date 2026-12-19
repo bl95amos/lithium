@@ -114,7 +114,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     let store = Store::open(directory)?;
     let state = Home::at(directory).userdata();
     // Canonical, as the daemon names a folder; the store has made the directory by now.
-    let folder = std::fs::canonicalize(directory)?;
+    let folder = lithium_protocol::canonical(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
@@ -418,5 +418,14 @@ mod counter {
         }
         // SAFETY: the call succeeded, so it filled the structure.
         Ok(unsafe { usage.assume_init() }.ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(windows)]
+mod counter {
+    pub const DESCRIPTION: &str = "not counted on Windows";
+
+    pub fn bytes_written() -> std::io::Result<u64> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }

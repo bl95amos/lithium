@@ -14,12 +14,12 @@ use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
     Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
+    unfollowed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -726,8 +726,7 @@ pub(crate) fn incoming(path: &Path) -> PathBuf {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
-        let mut file =
-            private_file().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&incoming)?;
+        let mut file = unfollowed(&mut private_file()).write(true).create(true).truncate(true).open(&incoming)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&incoming, path)?;

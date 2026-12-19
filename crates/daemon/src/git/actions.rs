@@ -349,7 +349,7 @@ impl Git {
         if git.code != Some(0) {
             return false;
         }
-        let Ok(directory) = std::fs::canonicalize(git.value()) else { return false };
+        let Ok(directory) = lithium_protocol::canonical(git.value()) else { return false };
         if directory != common
             && !directory.starts_with(common.join("worktrees"))
             && !directory.starts_with(common.join("modules"))
@@ -523,7 +523,9 @@ impl Git {
         limit: Duration,
         kept: usize,
     ) -> Result<CapturedOutput, String> {
-        let mut command = self.own_program(program);
+        let own = self.environment.iter().flatten().rev().find(|(name, _)| name == "PATH");
+        let mut command =
+            self.own_program(lithium_protocol::program_named(program, own.map(|(_, path)| path.as_os_str())));
         command.current_dir(folder).args(args);
         command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
         let input = input.map_or_else(Stdio::null, Stdio::from);

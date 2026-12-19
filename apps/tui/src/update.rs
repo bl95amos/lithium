@@ -49,7 +49,7 @@ impl Update {
     pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
         let program = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(unnamed)?;
-        let daemon = started_as().map_err(unnamed)?.with_file_name("lithiumd");
+        let daemon = started_as().map_err(unnamed)?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
         let home = Home::of_this_user().map_err(|error| format!("cannot find Lithium's home: {error}"))?;
         let consent = match yes {
             true => Consent::Given,

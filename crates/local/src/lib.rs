@@ -2,8 +2,11 @@
 //! The daemon and every local client must agree on each, which is why they live here.
 
 #[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
 mod platform;
 
+#[cfg(windows)]
+pub use platform::pipe;
 pub use platform::{LocalSocket, Reader, Writer, connect, split};
 
 use std::io;

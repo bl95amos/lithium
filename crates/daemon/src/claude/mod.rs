@@ -32,7 +32,7 @@ use lithium_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -175,7 +175,7 @@ const ADAPTER_DIR: &str = env!(
 
 /// Every link in the program's path is resolved, since a tool manager may start it through a link.
 pub fn adapter() -> io::Result<PathBuf> {
-    let program = std::fs::canonicalize(std::env::current_exe()?)?;
+    let program = lithium_protocol::canonical(std::env::current_exe()?)?;
     // An absolute folder takes the place of the program's in the join.
     Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
 }
@@ -185,7 +185,15 @@ pub fn adapter() -> io::Result<PathBuf> {
 const ADAPTER_ENVIRONMENT: &[&str] = &[
     // By which `node` is found: without it, a `node` outside the system's own folders, as mise installs it, is not.
     "PATH",
+    // Without it `node` cannot start on Windows.
+    #[cfg(windows)]
+    "SystemRoot",
 ];
+
+/// Windows names variables without regard to case, and calls `PATH` `Path`.
+fn same_variable(name: &OsStr, kept: &str) -> bool {
+    if cfg!(windows) { name.eq_ignore_ascii_case(kept) } else { name == kept }
+}
 
 /// How the SDK has an app name itself to Anthropic. It goes beside `claude`'s own label for having been started by the
 /// SDK, which some of what `claude` does depends on.
@@ -247,7 +255,7 @@ impl Claude {
         let environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
         let adapters: Vec<_> = environment
             .iter()
-            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| name == kept))
+            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| same_variable(name, kept)))
             .cloned()
             .collect();
         let groups = Groups::default();

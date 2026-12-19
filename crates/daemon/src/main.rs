@@ -5,6 +5,7 @@ use lithiumd::{
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
     service, take_login_environment,
 };
+use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg_attr(unix, path = "stop/unix.rs")]
+#[cfg_attr(windows, path = "stop/windows.rs")]
 mod stop;
 
 /// A backstop: each agent's ending is bounded on its own, well within this.
@@ -58,6 +60,7 @@ fn main() -> ExitCode {
             if login {
                 take_login_environment();
             }
+            #[cfg(unix)]
             raise_open_files_limit();
             daemon()
         }
@@ -148,6 +151,7 @@ async fn daemon() -> ExitCode {
 
 /// To the hard limit, at most 2^20, as Node does, so that the agents and their builds inherit that room rather than a
 /// login's default, which is 256 on macOS.
+#[cfg(unix)]
 fn raise_open_files_limit() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: getrlimit only writes this process's own limit into `limit`, and setrlimit only changes it, refusing a
@@ -169,9 +173,9 @@ fn clear_restart_pending(marker: &Path) {
     // Only a service actually running the requested script install can retire its predecessor.
     if awaited.trim() == current
         && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = versions.join("current/bin/lithiumd").canonicalize()
+        && let Ok(binary) = versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")).canonicalize()
         && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
-        && let Ok(selected) = versions.join("current/bin/lithium").canonicalize()
+        && let Ok(selected) = versions.join(format!("current/bin/lithium{EXE_SUFFIX}")).canonicalize()
         && let Ok(script @ lithium_update::Installer::Script { .. }) =
             lithium_update::Installer::of(Path::new("mise"), &selected)
         && script.version().as_deref() == Ok(current)

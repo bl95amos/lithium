@@ -164,6 +164,7 @@ impl Reports {
         lock(&self.0).remove(&peer);
     }
 
+    #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
     pub(super) fn members(&self, roster: &Roster, peer_plans: &BTreeMap<PublicKey, PeerPlan>) -> Vec<LibraryMember> {
         let reports = lock(&self.0);
         roster

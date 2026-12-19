@@ -269,12 +269,8 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
 }
 
 fn find_on_path(name: &str) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|folder: PathBuf| folder.join(name))
-        .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })?
+        .find_map(|folder: PathBuf| lithium_protocol::program_in(&folder, name))?
         .into_os_string()
         .into_string()
         .ok()

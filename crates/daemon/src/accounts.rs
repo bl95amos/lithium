@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
@@ -50,9 +49,10 @@ pub(crate) fn required_program(provider: &str, name: &str) -> Result<PathBuf, St
     let mut problem = None;
     if let Some(path) = std::env::var_os("PATH") {
         for folder in std::env::split_paths(&path) {
-            let candidate = folder.join(name);
-            match std::fs::metadata(&candidate) {
-                Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => return Ok(candidate),
+            if let Some(found) = lithium_protocol::program_in(&folder, name) {
+                return Ok(found);
+            }
+            match std::fs::metadata(folder.join(name)) {
                 Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
@@ -376,6 +376,7 @@ impl Accounts {
         self.running().get(name).map(Account::limits)
     }
 
+    #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
     pub(crate) fn enabled_harnesses(&self) -> BTreeSet<lithium_protocol::configuration::Harness> {
         use lithium_protocol::configuration::Harness;
         let held = self.lock();

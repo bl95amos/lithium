@@ -247,6 +247,7 @@ impl Machines {
         Ok(MachinesAnswer::Hub { summary })
     }
 
+    #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
     pub(super) async fn distribute(&self, change: Box<DistributionChange>) -> Result<(), String> {
         self.administer(Change::Distribute(change)).await.map(|_| ())
     }

@@ -158,8 +158,10 @@ impl Updates {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or("Cannot find the service launcher")?;
-        let program =
-            launcher.with_file_name("lithium").canonicalize().map_err(|_| "Cannot find the installed interface")?;
+        let program = launcher
+            .with_file_name(format!("lithium{}", std::env::consts::EXE_SUFFIX))
+            .canonicalize()
+            .map_err(|_| "Cannot find the installed interface")?;
         let installer = Installer::of(Path::new("mise"), &program)?;
         let installed = installer.version()?;
         let current = lithium_update::Version::parse(&installed).map_err(|_| "Unknown installed version")?;

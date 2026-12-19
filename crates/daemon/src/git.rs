@@ -230,7 +230,9 @@ impl Git {
         // A system's Git may keep a settings file of its own beside the one `GIT_CONFIG_SYSTEM` names, as Apple's does,
         // naming a credential helper.
         environment.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
-        environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
+        // Nothing starts on Windows without `SystemRoot`.
+        environment
+            .extend(["PATH", "SystemRoot"].into_iter().filter_map(|name| Some((name.into(), std::env::var_os(name)?))));
         Self { environment: Some(environment), ..Self::default() }
     }
 
@@ -345,7 +347,11 @@ impl Git {
         };
         let made = WorktreeRollback { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };
-        let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
+        let working = if prefix.is_empty() {
+            made.directory.clone()
+        } else {
+            made.directory.join(&prefix).components().collect()
+        };
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
         self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         if let Some(base) = base {
@@ -428,8 +434,9 @@ impl Git {
     async fn take_away(&self, made: &WorktreeRollback, why: String) -> String {
         let repository = made.repository.as_path();
         let mut left = Vec::new();
-        let worktree =
-            [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), made.directory.as_os_str()];
+        // A making Windows killed at once leaves the worktree locked, which a second `--force` overrides.
+        let forced: &[&str] = if cfg!(windows) { &["--force", "--force"] } else { &["--force"] };
+        let worktree = ["worktree", "remove"].iter().chain(forced).map(OsStr::new).chain([made.directory.as_os_str()]);
         let removed = self.run(repository, Purpose::Undo, PRINTED, worktree).await;
         if !removed.is_ok_and(|removed| removed.code == Some(0)) && std::fs::symlink_metadata(&made.directory).is_ok() {
             left.push(format!("the worktree at {}", made.directory.display()));
@@ -763,7 +770,7 @@ fn folder_name(name: &str, otherwise: &str) -> String {
 fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathBuf, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
-    let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
+    let parent = lithium_protocol::canonical(worktrees).map_err(cannot)?.join(repository);
     let named = |number| match number {
         1 => parent.join(name),
         number => parent.join(format!("{name}-{number}")),

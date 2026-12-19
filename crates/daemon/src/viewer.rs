@@ -5,7 +5,6 @@
 use lithium_protocol::{Bytes, home};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// As T3 Code's viewer shows at most.
@@ -77,8 +76,8 @@ fn picture_of(path: &Path, own: &Path) -> Result<Vec<u8>, String> {
 /// The file `path` leads to. `own` is the daemon's state, which T3 Code's server likewise keeps from what its clients
 /// read, with `/dev/fd`, through which macOS would hand back the daemon's own open files.
 fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
-    let real = std::fs::canonicalize(path).map_err(|error| said(&error))?;
-    let own = std::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
+    let real = lithium_protocol::canonical(path).map_err(|error| said(&error))?;
+    let own = lithium_protocol::canonical(own).unwrap_or_else(|_| own.to_owned());
     if real.starts_with(&own) || real.starts_with("/dev/fd") {
         return Err("it is the daemon's own state, which is not shown".to_owned());
     }
@@ -87,7 +86,7 @@ fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
 
 fn whole(real: &Path, most: u64, too_large: &str) -> Result<Vec<u8>, String> {
     // Not blocking, so that a named pipe is refused below rather than waited on.
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(real).map_err(|error| said(&error))?;
+    let file = lithium_protocol::unwaited(OpenOptions::new().read(true)).open(real).map_err(|error| said(&error))?;
     let metadata = file.metadata().map_err(|error| said(&error))?;
     if metadata.is_dir() {
         return Err("it is a folder".to_owned());
