@@ -457,10 +457,8 @@ mod tests {
     use super::super::tests::HUNG;
     use super::super::{Group, GroupEndGuard, OutputLimits, Stage};
     use super::*;
-    use crate::store::tests::TestDirectory;
     use std::pin::pin;
     use std::process::Stdio;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::process::ChildStdout;
 
@@ -733,7 +731,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_process_whose_name_is_not_utf8_is_still_found_in_its_group() {
+        use crate::store::tests::TestDirectory;
         use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+
         let directory = TestDirectory::new();
         let ready = directory.beside("ready");
         // The member renames itself and stops, so that nothing else, named as programs usually are, is in the group.
