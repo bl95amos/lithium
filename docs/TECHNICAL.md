@@ -33,7 +33,7 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-On a new machine, all providers start off. The first time you open `lithium` in an empty, unpaired workspace, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then open a project, start a conversation without a project or connect another machine. A controller needs no local provider. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+On a new machine, all providers start off. A controller skips provider setup and offers [Join a group](#pairing-machines) on its empty home screen. On other machines, press `J` in the first provider picker to join without enabling a local provider. To run agents here, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then connect another machine or, on a machine that can start conversations, open a project or start without one. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
@@ -93,7 +93,11 @@ Each line of the mise settings in the README's steps answers to something:
 
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
-**Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
+**Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface on this machine. The choice stays on this machine. Reopening after an update skips the check.
+
+When updates are available, click the notice or press `Ctrl+Alt+U` to review the results. Checking never downloads a release or restarts a service.
+
+Both the startup check and **Check for updates** ask each machine to check its own channel on GitHub. GitHub receives requests for public release metadata and, when needed, a comparison of two version tags. Machines with unknown availability check in the background. Offline machines are skipped unless their daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
 Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Select **Install** and press Enter. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
@@ -244,14 +248,16 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     machines/            this machine's key, group membership, shared preferences, projects, favorites and catalogue
     keybindings.json     your own keys, if you set any
     tool-calls           how much of the agent's work to show in chat
-    interface.json       the update channel, display choices, pane layouts, last open thread per project and project last used
+    interface.json       the update channel, startup check setting, display choices, pane layouts, last open thread per project and project last used
     left-<id>.json       what an interface replaced by an update had yet to send, until the next one reads it
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
 ```
 
-A terminal's history file holds whatever its shell printed, passwords and secrets that scrolled past included, readable by you alone in `userdata/terminals/<id>/<n>`; it goes when you close the terminal or its shell exits, and with every other of its thread when the thread is archived or deleted.
+A terminal's history file holds its output, including any passwords or secrets printed on screen. Only you can read it in `userdata/terminals/<id>/<n>`. Lithium removes it when you close the terminal, its shell exits or you archive or delete the thread.
+
+Thread shells do not inherit the host terminal's program resume token (`OSC7577_TOKEN`). OSC 7577 reports can include private command arguments, so the daemon discards them before sending output to clients or saving it in history.
 
 Shells with OSC 133 integration can tell Lithium when a foreground command starts and ends. Programs that use OSC 7501 can report progress, an input request or a result. The daemon keeps these reports in memory so another client can see them after reconnecting. A silent terminal has unknown activity. A terminal request is a label from a program. Answer it in that terminal. Only the agent can request a Lithium approval.
 
@@ -505,7 +511,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
-| Show usage and limits | `usage.show` | None | The page and the list |
+| Show usage and limits | `usage.show` | Alt+U | The page and the list |
 | Rename this thread | `thread.renameCurrent` | None | A thread's page |
 | Manage agent goal | `thread.goal` | None | The page |
 | Ask agent to compact context | `thread.compact` | None | An idle conversation |
@@ -540,7 +546,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose messages, steps, and images | `thread.calls` | Alt+V | The page, an agent's or side chat's pane, and the list |
-| Choose links | `thread.links` | Alt+U | The page, an agent's or side chat's pane, and the list |
+| Choose links | `thread.links` | Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
@@ -572,6 +578,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
 | Open settings | `settings.open` | Alt+, | The page and the list |
+| Join a group or add a machine | `machines.pair` | None | The page and the list |
 | Check for updates | `settings.updates` | Ctrl+Alt+U | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
@@ -621,6 +628,12 @@ lithiumd service uninstall
 
 ## Pairing machines
 
+To join an existing group, press Enter on an unpaired controller’s home screen or use `Alt+K` and search for **Join a group**. Select the hub or another listening member on the same Tailscale account. The member needs a connection to the hub. If you haven’t chosen the new machine’s kind yet, choose it when prompted. Once the group appears, press Esc to return to your work.
+
+**If pairing fails**, press `U` in Machines to open [Updates](#upgrading). Compare the running versions on both machines. A new installation defaults to Stable, which can be incompatible with a group running Dev. In that case, switch the new machine to Dev, choose **Check for updates**, install the update and retry. Changing the channel alone leaves the old version running. A code cannot resolve a version mismatch.
+
+**To pair by code**, open **Settings > Environments** on a listening member, press `A` and name the new machine. On the new machine choose **Pair by code** or press `P` in Machines. Paste the pairing link or enter the address and then the code. Give the member a name. Each code works once and expires after five minutes.
+
 You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub.
 
 The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
@@ -646,7 +659,7 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a reachable member, or choose **Pair by code**. Once paired, this page lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. This page offers **Join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.

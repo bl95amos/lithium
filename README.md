@@ -87,7 +87,7 @@ versions_host_exclude = ["john-ezra/lithium"]
 Run `lithium`. On macOS, set your terminal to send Option as Alt.
 
 1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
-2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
+2. To [join an existing group](#connect-your-machines), press `J` in the provider picker, or `Enter` on an unpaired controller. For local agents, press `Space` to select providers and `Enter` to enable them. Sign in through each provider’s CLI. Press `Esc` to skip provider setup.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
@@ -119,6 +119,8 @@ For a private project request, press `Tab` to check the files and machines invol
 
 ## Connect your machines
 
+**Joining an existing group?** On the new machine, press `Alt+K`, search for **Join a group** and select the hub or another listening member on your Tailscale account. You can also [pair by code](docs/TECHNICAL.md#pairing-machines). If the group runs Dev, check the new machine’s version in **Settings > Updates**. A fresh install defaults to Stable. After switching to Dev, check for updates and install the offered build.
+
 For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
 
 Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).
@@ -146,7 +148,8 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - Ask an agent to set up a project on another machine. Review the [private files to share](docs/TECHNICAL.md#project-environments) and enter missing keys in a masked dialog. Adjust the choices under **Settings > Projects**.
 - Schedule agents to run recurring tasks.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
-- [Update Lithium](docs/TECHNICAL.md#upgrading) and choose which reachable machines start Lithium at login, from any member of the group.
+- [Check for Lithium updates on startup](docs/TECHNICAL.md#upgrading) across the group. Update one machine or all that are ready.
+- Choose which reachable machines start Lithium at login from any member of the group.
 
 See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.
 
