@@ -612,6 +612,8 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
 fn lithiumd(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
     command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0).env("PATH", path.without_providers());
+    // Windows refuses a home outside the user's profile, and a runner's temporary folder may be outside it.
+    command.env("USERPROFILE", path.folder());
     command
 }
 
