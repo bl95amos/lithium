@@ -177,20 +177,29 @@ jobs:
     permissions:
       actions: read
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRAFT: ${{ needs.version.outputs.draft }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - name: Add the verified files to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DRAFT: ${{ needs.version.outputs.draft }}
-          VERSION: ${{ needs.version.outputs.version }}
-          PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
           archive="lithium-$VERSION-$PLATFORM.tar.gz"
           (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
           gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
+
+      # The two uploads are separate requests. A failed one can leave its companion on the draft.
+      - name: Remove an incomplete experimental upload
+        if: failure() && matrix.experimental
+        run: |
+          archive="lithium-$VERSION-$PLATFORM.tar.gz"
+          for file in "$archive" "$archive.sha256"; do
+            gh release delete-asset "v$VERSION" "$file" --yes || true
+          done
 
   sign:
     needs: [version, upload]
@@ -253,17 +262,18 @@ jobs:
       PREVIOUS: ${{ needs.version.outputs.previous }}
       COMMIT: ${{ needs.version.outputs.commit }}
     steps:
-      # Complete with or without Windows' archive and checksum, as Windows is experimental.
+      # Even an interrupted Windows upload must leave the three supported platforms free to publish.
       - name: Publish only the complete release
         if: needs.sign.result == 'success'
         run: |
           test "$(gh release view --json tagName --jq .tagName)" = "$PREVIOUS"
           gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" '
-            ([.assets[] | select(.state == "uploaded") | .name] | sort) as $uploaded |
             .draft and .prerelease == ($ENV.BRANCH == "dev") and
             .target_commitish == $sha and .tag_name == "v\($v)" and
-            any(["linux-x64", "linux-arm64", "macos-arm64"] | ., . + ["windows-x64"];
-              [.[] as $platform | "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort == $uploaded)'
+            ([.assets[] | select(.state == "uploaded") | .name] -
+             ["lithium-\($v)-windows-x64.tar.gz" + ("", ".sha256")] | sort) ==
+            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
+              "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
           gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url

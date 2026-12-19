@@ -39,15 +39,14 @@ async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, String> + S
 /// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by. Never
 /// a share or device path such as `\\host\share`, as a reply's picture is read unasked.
 fn named(folder: &Path, path: &str) -> Result<PathBuf, &'static str> {
-    let in_home = path.strip_prefix("~/");
-    if let [b'/' | b'\\', b'/' | b'\\', ..] = in_home.unwrap_or(path).as_bytes() {
-        return Err(ELSEWHERE);
-    }
-    let joined = match in_home {
+    let joined = match path.strip_prefix("~/") {
         Some(rest) => home().ok_or(NO_HOME)?.join(rest),
         None if path == "~" => home().ok_or(NO_HOME)?,
         None => folder.join(path),
     };
+    if lithium_protocol::share_or_device(&joined) {
+        return Err(ELSEWHERE);
+    }
     let mut named = PathBuf::new();
     for component in joined.components() {
         match component {
@@ -133,6 +132,7 @@ fn said(error: &io::Error) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn a_share_or_device_path_is_refused_before_any_file_is_touched() {
         let shares = [r"\\host\share\a.png", r"\\?\UNC\host\share\a.png", "//host/share/a.png", r"/\host\share\a.png"];

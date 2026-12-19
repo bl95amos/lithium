@@ -72,8 +72,8 @@ pub use local::{
 pub use log::log_panics_by_place_only;
 use places::{HOME, private_home};
 pub use places::{
-    canonical, home, make_private, os_string, private_file, private_folder, program_in, program_named, unfollowed,
-    unwaited,
+    canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
+    share_or_device, unfollowed, unwaited,
 };
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,

@@ -4,5 +4,5 @@
 pub use lithium_local::local_socket_path;
 pub use lithium_protocol::{
     Home, LoginService, RESTART_PENDING, edit_interface, home, log_panics_by_place_only, private_folder, program_named,
-    refuse_unread_settings, started_as,
+    refuse_unread_settings, share_or_device, started_as,
 };

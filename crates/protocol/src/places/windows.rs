@@ -57,20 +57,24 @@ pub fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 }
 
 /// Windows runs a program by its name with each extension in `PATHEXT`, as `claude.cmd`.
-pub fn program_in(folder: &Path, name: impl AsRef<OsStr>) -> Option<PathBuf> {
+pub fn check_program(folder: &Path, name: &OsStr) -> io::Result<Option<PathBuf>> {
     let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    extensions.split(';').filter(|extension| !extension.is_empty()).find_map(|extension| {
-        let mut file = name.as_ref().to_owned();
+    for extension in extensions.split(';').filter(|extension| !extension.is_empty()) {
+        let mut file = name.to_owned();
         file.push(extension);
-        Some(folder.join(file)).filter(|path| path.is_file())
-    })
+        let path = folder.join(file);
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    std::fs::metadata(folder.join(name)).map(|_| None)
 }
 
 /// Windows starts a bare name only as an `.exe`, and npm installs `claude` and `codex` as `.cmd`, so the program is
 /// found on `path`, else on this program's own `PATH`.
 pub fn program_named(name: &str, path: Option<&OsStr>) -> PathBuf {
     let path = path.map(OsStr::to_owned).or_else(|| std::env::var_os("PATH"));
-    let found = path.and_then(|path| std::env::split_paths(&path).find_map(|folder| program_in(&folder, name)));
+    let found = path.and_then(|path| std::env::split_paths(&path).find_map(|folder| super::program_in(&folder, name)));
     found.unwrap_or_else(|| name.into())
 }
 

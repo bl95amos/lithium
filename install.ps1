@@ -47,7 +47,11 @@ function Main([string]$Mode) {
     }
     $repository = 'john-ezra/lithium'
     $base = if ($env:LITHIUM_RELEASE_BASE_URL) { $env:LITHIUM_RELEASE_BASE_URL } else { "https://github.com/$repository/releases/download" }
-    $root = if ($env:LITHIUM_HOME) { [IO.Path]::GetFullPath($env:LITHIUM_HOME).TrimEnd('\') } else { Join-Path $HOME '.lithium' }
+    $profileRoot = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+    $root = if ($env:LITHIUM_HOME) { [IO.Path]::GetFullPath($env:LITHIUM_HOME).TrimEnd('\') } else { Join-Path $profileRoot '.lithium' }
+    if ($root -ne $profileRoot -and -not $root.StartsWith("$profileRoot\", [StringComparison]::OrdinalIgnoreCase)) {
+        Fail 'set LITHIUM_HOME to a folder inside your user profile'
+    }
     $versions = Join-Path $root 'versions'
     $current = Join-Path $versions 'current'
     $bin = Join-Path $current 'bin'

@@ -43,9 +43,10 @@ pub fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 }
 
 /// The program `name` names in `folder`, as the system runs one from `PATH`.
-pub fn program_in(folder: &Path, name: impl AsRef<OsStr>) -> Option<PathBuf> {
-    let path = folder.join(name.as_ref());
-    std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0).then_some(path)
+pub fn check_program(folder: &Path, name: &OsStr) -> io::Result<Option<PathBuf>> {
+    let path = folder.join(name);
+    let file = std::fs::metadata(&path)?;
+    Ok((file.is_file() && file.permissions().mode() & 0o111 != 0).then_some(path))
 }
 
 /// The system finds a program by its bare name on the `PATH` it is started with.

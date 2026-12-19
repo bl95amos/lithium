@@ -103,10 +103,12 @@ For an unattended first install, run it as a script block with `--service` or `-
 Known gaps:
 
 - Stopping, restarting and updating the service kill the daemon and its processes rather than stop them in order. A group of processes is killed with no time to end, and a child can escape its job in the moment before it is put in it.
-- Turning startup at login off disables the whole task, so the service cannot be run again until startup is turned back on.
+- An update can report a failed restart or remove the previous version before the new daemon is running. Check the running version after updating.
+- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup. Turning startup off disables the whole task, including restarts.
 - A terminal's ConPTY blocks on writes, and its output is polled.
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
-- There is no local [agent configuration](#agent-configuration) library. A Windows machine can still manage a linked Linux or macOS machine's.
+- There is no local [agent configuration](#agent-configuration) library. You can manage a linked Linux or macOS machine's library, but use one of those machines to change group sharing.
+- Windows checkouts cannot share private project files or save project secrets.
 - The Windows CI job runs Clippy and the tests. It skips notices, packaging, the install script, the service's life, and the adapter's Node tests.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
@@ -825,10 +827,11 @@ The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daem
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
-- `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
+- `lib/opentui/`, OpenTUI's licence notices and, on Linux and macOS, its shared library.
 - `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
-- `install.sh`, the copy of the install script that `lithium update` runs.
+- On Windows, `bin/lithiumdw.exe`, the service supervisor, and `bin/opentui.dll`, the shared library beside the executables.
+- `install.sh` (`install.ps1` on Windows), the copy of the install script that `lithium update` runs.
 
 `bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Both `bin/check` and `bin/package` check for missing notices offline.
 

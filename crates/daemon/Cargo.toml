@@ -1,5 +1,6 @@
 [package]
 name = "lithiumd"
+default-run = "lithiumd"
 description = "The Lithium daemon, which runs one machine's agents and serves their threads to clients"
 version.workspace = true
 edition.workspace = true

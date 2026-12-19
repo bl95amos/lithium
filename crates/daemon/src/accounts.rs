@@ -49,11 +49,9 @@ pub(crate) fn required_program(provider: &str, name: &str) -> Result<PathBuf, St
     let mut problem = None;
     if let Some(path) = std::env::var_os("PATH") {
         for folder in std::env::split_paths(&path) {
-            if let Some(found) = lithium_protocol::program_in(&folder, name) {
-                return Ok(found);
-            }
-            match std::fs::metadata(folder.join(name)) {
-                Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
+            match lithium_protocol::check_program(&folder, name.as_ref()) {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
             }

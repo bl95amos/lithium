@@ -123,7 +123,7 @@ fn paths(text: &str, home: Option<&str>) -> Option<Vec<PathBuf>> {
                     None => PathBuf::from(word),
                 },
             };
-            (path.is_absolute() && path.is_file()).then_some(path)
+            (path.is_absolute() && !lithium_client::local::share_or_device(&path) && path.is_file()).then_some(path)
         })
         .collect()
 }
