@@ -14,12 +14,12 @@ use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
     Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
+    unfollowed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -727,8 +727,7 @@ pub(crate) fn incoming(path: &Path) -> PathBuf {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
-        let mut file =
-            private_file().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&incoming)?;
+        let mut file = unfollowed(&mut private_file()).write(true).create(true).truncate(true).open(&incoming)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&incoming, path)?;
@@ -899,6 +898,7 @@ pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use lithium_testing::TestFolder;
@@ -1279,12 +1279,14 @@ pub(crate) mod tests {
     }
 
     /// A child held between its fork and its exec, holding a copy of every descriptor the process had as it forked.
+    #[cfg(unix)]
     struct Starting {
         forked: [libc::c_int; 2],
         go: [libc::c_int; 2],
         status: std::thread::JoinHandle<io::Result<std::process::ExitStatus>>,
     }
 
+    #[cfg(unix)]
     impl Starting {
         fn new() -> Self {
             use std::os::unix::process::CommandExt;
@@ -1320,6 +1322,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
         let first = Store::open(directory).unwrap();
         let starting = Starting::new();
@@ -1330,6 +1333,7 @@ pub(crate) mod tests {
         reopened
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
@@ -1347,6 +1351,7 @@ pub(crate) mod tests {
         assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
         let directory = TestDirectory::new();

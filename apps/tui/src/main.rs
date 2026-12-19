@@ -93,7 +93,9 @@ use interface::Interface;
 use lithium_client::data::{MachineKind, Project, ThreadId};
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links};
-use lithium_client::local::{Home, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::local::{
+    Home, canonical, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
+};
 use lithium_client::machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
@@ -380,7 +382,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         report(&format!("Cannot remove {}: {error}", file.display()));
     }
     // An upgrade can remove the folder of this interface before it is replaced.
-    let running = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(|error| error.to_string());
+    let running = std::env::current_exe().and_then(canonical).map_err(|error| error.to_string());
     app.on_message(move |cx, _: &Wanted| reopen::find(running.clone(), cx.app().proxy()));
     let replaced = Rc::new(RefCell::new(None));
     app.on_message({
@@ -392,8 +394,16 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     });
     app.run()?;
     if let Some(Replace { program, left }) = replaced.take() {
-        use std::os::unix::process::CommandExt;
-        let failed = std::process::Command::new(&program).arg("--resume").arg(&left).exec();
+        let mut command = std::process::Command::new(&program);
+        command.arg("--resume").arg(&left);
+        #[cfg(unix)]
+        let failed = std::os::unix::process::CommandExt::exec(&mut command);
+        // Windows replaces no running program, so this one waits for the new one and ends as it does.
+        #[cfg(windows)]
+        let failed = match command.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => error,
+        };
         return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in(&left)).into());
     }
     Ok(())

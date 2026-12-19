@@ -64,7 +64,7 @@ fn install(runtime: &Runtime, socket: &Path) -> Result<Link, Box<dyn std::error:
         Err(error) if absent(&error) && unconfigured()? => {}
         result => return Ok(result?),
     }
-    let daemon = started_as()?.with_file_name("lithiumd");
+    let daemon = started_as()?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
     let output = Command::new(daemon).args(["service", "install"]).output()?;
     if !output.status.success() {
         return Err(format!(

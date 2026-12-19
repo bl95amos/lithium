@@ -20,8 +20,11 @@ impl LoginService {
                 "LITHIUM_SERVICE holds {name:?}, where a name of letters, digits, '.', '-', and '_' is due"
             ));
         }
-        let home = crate::home().ok_or("HOME is not set, so the user's own folders are not known")?;
-        let file = if cfg!(target_os = "macos") {
+        let home =
+            crate::home().ok_or(format!("{} is not set, so the user's own folders are not known", crate::HOME))?;
+        let file = if cfg!(windows) {
+            home.join(r"AppData\Local\Lithium").join(format!("{name}.xml"))
+        } else if cfg!(target_os = "macos") {
             home.join("Library/LaunchAgents").join(format!("{name}.plist"))
         } else {
             let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|config| config.is_absolute());
@@ -43,7 +46,7 @@ pub fn temporary_path_for_sockets(name: &str, room: usize) -> io::Result<PathBuf
 fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<PathBuf> {
     let fits = |path: &Path| path.as_os_str().len() + room <= LONGEST_SOCKET_PATH;
     for place in places {
-        let path = std::fs::canonicalize(place)?.join(name);
+        let path = crate::canonical(place)?.join(name);
         if fits(&path) {
             return Ok(path);
         }
@@ -63,11 +66,11 @@ pub struct Home(PathBuf);
 impl Home {
     pub fn of_this_user() -> io::Result<Self> {
         let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-        let home = variable("LITHIUM_HOME")
-            .map(PathBuf::from)
-            .or_else(|| Some(crate::home()?.join(".lithium")))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_HOME nor HOME is set"))?;
-        Ok(Self(std::path::absolute(home)?))
+        let home =
+            variable("LITHIUM_HOME").map(PathBuf::from).or_else(|| Some(crate::home()?.join(".lithium"))).ok_or_else(
+                || io::Error::new(io::ErrorKind::NotFound, format!("neither LITHIUM_HOME nor {} is set", crate::HOME)),
+            )?;
+        Ok(Self(crate::private_home(std::path::absolute(home)?)?))
     }
 
     pub fn at(path: impl Into<PathBuf>) -> Self {
@@ -109,22 +112,15 @@ pub fn refuse_unread_settings() -> Result<(), String> {
 /// The path as the shell found it, links and all, while it still leads to this program. Once an upgrade moves a link in
 /// it, as mise does for a version, this program's own path is returned instead.
 pub fn started_as() -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-    };
-    let this = std::env::current_exe()?.canonicalize()?;
+    let this = crate::canonical(std::env::current_exe()?)?;
     let given = std::env::args_os().next().map(PathBuf::from).and_then(|given| {
-        if given.as_os_str().as_bytes().contains(&b'/') {
+        if given.as_os_str().as_encoded_bytes().iter().any(|&byte| std::path::is_separator(byte.into())) {
             std::path::absolute(given).ok()
         } else {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|folder| folder.join(&given))
-                .find(|path| executable(path))
+            std::env::split_paths(&std::env::var_os("PATH")?).find_map(|folder| crate::program_in(&folder, &given))
         }
     });
-    Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
+    Ok(given.filter(|given| crate::canonical(given).is_ok_and(|given| given == this)).unwrap_or(this))
 }
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
@@ -137,7 +133,12 @@ where
     use std::io::Write;
 
     crate::private_folder().recursive(true).create(state)?;
-    let guard = File::open(state)?;
+    // Windows opens no folder as a file, so a file in it is locked in its place.
+    let guard = if cfg!(windows) {
+        crate::private_file().create(true).truncate(false).write(true).open(state.join("interface.lock"))?
+    } else {
+        File::open(state)?
+    };
     guard.lock()?;
     let path = state.join("interface.json");
     let mut settings = match std::fs::read(&path) {
@@ -154,7 +155,7 @@ where
     std::fs::rename(incoming, path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -6,10 +6,9 @@
 //! deleted.
 
 use crate::store::{incoming, replace};
-use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId};
+use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId, unfollowed};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -99,7 +98,7 @@ impl HistoryFile {
         if *removed || printed.is_empty() {
             return Ok(());
         }
-        OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW).open(&self.path)?.write_all(printed)
+        unfollowed(OpenOptions::new().append(true)).open(&self.path)?.write_all(printed)
     }
 
     pub(crate) fn remove(&self) {

@@ -11,6 +11,7 @@ license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
+getrandom = { version = "0.4.4", features = ["std"] }
 jiff = "1.0.3"
 # Watches the folder Omarchy keeps its current theme in, on Linux, the only system Omarchy runs on.
 inotify = { version = "0.11.5", default-features = false }
@@ -55,6 +56,7 @@ unicode-segmentation = "1.13.3"
 # Without the default `std` feature, the emulator's parser keeps a string yet to end, such as a window's title, in a
 # buffer of fixed size. With it that buffer grows with all a terminal writes until the string ends, and is never freed.
 vt100 = { version = "=0.18.1", default-features = false }
+windows-sys = "0.61.2"
 
 # The build of an install, which bin/package makes, kept apart from target/release, whose programs find their parts in
 # the repository.

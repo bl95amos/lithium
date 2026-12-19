@@ -201,7 +201,11 @@ fn file_name(sha256: &ContentHash, name: &str) -> String {
     }
 }
 
+/// Windows opens no folder to sync, and keeps a folder's entries in its own journal.
 pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
     File::open(directory)?.sync_all()
 }
 
@@ -229,6 +233,7 @@ pub(super) mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use lithium_protocol::SendId;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {
@@ -299,12 +304,15 @@ pub(super) mod tests {
 
         let first = store.keep(thread, "image/png", image.clone()).unwrap();
         let [file] = &stored_files(&directory)[..] else { panic!("not one file") };
+        #[cfg(unix)]
         let written = std::fs::metadata(file).unwrap();
         let second = store.keep(thread, "image/png", image).unwrap();
 
         assert_eq!(first, second);
         assert_eq!(stored_files(&directory), std::slice::from_ref(file));
+        #[cfg(unix)]
         let after = std::fs::metadata(file).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             (after.ino(), after.mtime_nsec()),
             (written.ino(), written.mtime_nsec()),

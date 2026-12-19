@@ -60,13 +60,12 @@ impl Places {
     fn terminals(&self) -> Terminals {
         let home = self.directory.0.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let home = format!("HOME={}", home.display());
-        Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
+        Terminals::with_shell(lithium_testing::shell(&home, "$ "))
     }
 
     /// Canonical, as the daemon names it.
     fn folder(&self) -> String {
-        let folder = std::fs::canonicalize(self.directory.0.join("folder")).unwrap();
+        let folder = lithium_protocol::canonical(self.directory.0.join("folder")).unwrap();
         folder.into_os_string().into_string().unwrap()
     }
 }
@@ -345,16 +344,21 @@ enum Told {
 
 struct Held {
     line: String,
+    #[cfg_attr(windows, expect(dead_code, reason = "read only where a connection can be half closed"))]
     lines: Lines<BufReader<Reader>>,
     writer: Writer,
 }
 
 impl Held {
-    /// Returns only once the daemon has read the whole message and closed the connection.
+    /// Returns only once the daemon has read the whole message and closed the connection. Windows closes no pipe by
+    /// halves, so there the daemon reads it from the pipe closed as this returns.
     async fn release(mut self) {
         self.writer.write_all(format!("{}\n", self.line).as_bytes()).await.unwrap();
-        self.writer.shutdown().await.unwrap();
-        while let Ok(Some(_)) = self.lines.next_line().await {}
+        #[cfg(unix)]
+        {
+            self.writer.shutdown().await.unwrap();
+            while let Ok(Some(_)) = self.lines.next_line().await {}
+        }
     }
 }
 
@@ -845,9 +849,10 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     interface.stands("idle", 1);
     interface.open_terminal();
     interface.once("the shell's prompt", |frame| rows(frame).iter().any(|row| row == "$"));
-    interface.app.type_text("echo \"in $(pwd).\"; sleep 1; echo later.");
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    interface.app.type_text(&format!("echo \"in $({pwd}).\"; sleep 1; echo later."));
     interface.app.press("enter");
-    let ran = format!("in {}.", places.folder());
+    let ran = format!("in {}.", lithium_testing::slashed(&places.folder()));
     interface.once("the command's output", |frame| rows(frame).contains(&ran));
     let thread = ThreadId(1);
     drop(interface);

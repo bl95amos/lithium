@@ -741,12 +741,14 @@ dependencies = [
  "lithium-protocol",
  "lithium-testing",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lithium-protocol"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "serde",
  "serde_json",
@@ -767,9 +769,11 @@ dependencies = [
 name = "lithium-testing"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "lithium-protocol",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -805,6 +809,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,9 +1,13 @@
+// Windows keeps no agent library yet.
+#[cfg(unix)]
 mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
 use lithium_protocol::machines::{MachineKind, Member};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 
 struct Daemon {
@@ -21,6 +25,7 @@ impl Daemon {
         Self { machines, listening: None, store, directory }
     }
 
+    #[cfg(unix)]
     fn without_library() -> Self {
         let mut daemon = Self::new();
         daemon.machines = Arc::new(Machines {
@@ -157,7 +162,7 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
         let store = crate::store::tests::started(&directory);
         let folder = directory.beside("project");
         std::fs::create_dir(&folder).unwrap();
-        let folder = std::fs::canonicalize(folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
         let stored = store
             .create("test", folder.to_str().unwrap(), &crate::store::Origin::default(), SendId::new().unwrap())
             .unwrap();
@@ -261,6 +266,7 @@ async fn removing_a_machine_takes_it_out_of_the_group() {
     assert!(matches!(target.ask(forget("Framework")).await, MachinesAnswer::Refused { .. }));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
     let (hub, laptop, address) = paired().await;
@@ -276,6 +282,7 @@ async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
     assert_eq!(laptop.list().await, [member("Mac mini", &[address])]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_machines_files_are_the_users_alone() {
     let (target, caller, _) = paired().await;
@@ -324,6 +331,7 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     assert!(!member.connected && member.last_connected.is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_files() {
     use lithium_protocol::configuration::Configure;
@@ -349,6 +357,7 @@ async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_fil
     assert_eq!(fs::read_to_string(home.join("userdata/AGENTS.md")).unwrap(), "private");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     use lithium_protocol::configuration::Configure;
@@ -362,6 +371,7 @@ async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_redirected_library_cannot_expose_private_instructions() {
     use lithium_protocol::configuration::Configure;
@@ -383,6 +393,7 @@ async fn a_redirected_library_cannot_expose_private_instructions() {
     assert!(status.unavailable && status.documents.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     use lithium_protocol::configuration::Configure;
