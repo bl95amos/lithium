@@ -218,6 +218,27 @@ async fn a_member_can_receive_a_selected_skill_that_the_hub_cannot_take() {
 }
 
 #[tokio::test]
+async fn a_machine_without_a_library_can_manage_sharing_between_other_members() {
+    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+
+    let (hub, receiver, address) = paired().await;
+    let manager = Daemon::without_library();
+    assert_eq!(manager.pair("hub", address, &hub.allow("manager").await).await, MachinesAnswer::Done);
+    let library = hub.create_library().await;
+    let source = hub.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
+    let other = receiver.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
+    let desired = SkillDistribution { source: Some(source.clone()), enabled: [source, other].into() };
+    let expected = manager.configure(Configure::Inspect).await.report.unwrap().distribution.unwrap();
+    let change = DistributionChange { expected, desired: desired.clone() };
+    manager.configure(Configure::Distribute(Box::new(change))).await;
+    fs::write(library.join("AGENTS.md"), "shared").unwrap();
+    receiver.sync("Mac mini").await;
+    assert_eq!(manager.configure(Configure::Status).await.report.unwrap().distribution, Some(desired));
+    assert_eq!(fs::read_to_string(receiver.store.home().path().join("AGENTS.md")).unwrap(), "shared");
+    assert!(!manager.store.home().path().join("AGENTS.md").exists());
+}
+
+#[tokio::test]
 async fn a_machine_without_a_library_completes_an_exchange_as_one_with_it_turned_off() {
     let (_hub, member, _) = paired_to(Daemon::without_library()).await;
     member.create_library().await;

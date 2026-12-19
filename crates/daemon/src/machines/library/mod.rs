@@ -6,10 +6,10 @@ pub(super) mod absent;
 mod routes;
 
 use super::exchange::{Answer, ExchangeFailure, Request};
-use super::{Machines, lock, noise::PublicKey, roster::Roster};
+use super::{Machines, files, lock, noise::PublicKey, roster::Roster};
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{
-    Configuration as Status, Configure, LibraryMember, PeerPlan, PersonalSkills, SkillDistribution,
+    Configuration as Status, Configure, LibraryMember, LibraryReport, PeerPlan, PersonalSkills, SkillDistribution,
 };
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Bytes, ContentHash};
@@ -26,6 +26,9 @@ pub(super) type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The library this machine keeps of its own, where its system lets it. Nothing else reads or writes the user's files.
 pub(super) trait LocalLibrary: Send + Sync {
+    fn allow_setup(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
     fn peer_status(&self) -> &Reports;
     fn participating(&self) -> bool;
     fn forget_peer(&self, peer: PublicKey) -> io::Result<()>;
@@ -41,7 +44,7 @@ pub(super) trait LocalLibrary: Send + Sync {
         remote: Option<Packet>,
     ) -> io::Result<(Packet, bool)>;
     fn is_library_merge(&self, folder: &str) -> bool;
-    fn configure(self: Arc<Self>, machines: Arc<Machines>, action: Configure) -> Pending<Result<Box<Status>, String>>;
+    fn configure(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)>;
     fn personal_skills(&self) -> Pending<Result<PersonalSkills, String>>;
     fn watch_library(self: Arc<Self>, machines: Arc<Machines>) -> Pending<()>;
     fn watch_native_skills(self: Arc<Self>, machines: Arc<Machines>) -> Pending<()>;
@@ -223,8 +226,42 @@ impl Machines {
         }
     }
 
+    pub(super) fn library_report(&self, roster: &Roster) -> io::Result<LibraryReport> {
+        Ok(LibraryReport {
+            member: files::read_key(&self.directory)?.map(|key| key.public().member_id()),
+            distribution: roster.authority.as_ref().map(|authority| authority.distribution.clone()),
+            ..LibraryReport::default()
+        })
+    }
+
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<Box<Status>, String> {
-        self.configuration.clone().configure(self.clone(), action).await
+        let action = match action {
+            Configure::Distribute(change) => {
+                self.distribute(change).await?;
+                Configure::Inspect
+            }
+            action => action,
+        };
+        let inspect = matches!(action, Configure::Inspect);
+        let machines = self.clone();
+        let (status, exchange) = tokio::task::spawn_blocking(move || {
+            if matches!(action, Configure::Peers { plan: Some(_), .. }) {
+                machines.configuration.allow_setup()?;
+                machines.key()?;
+            }
+            let _guard = lock(&machines.writing);
+            let roster = machines.roster()?;
+            machines.configuration.configure(action, &roster, &machines).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "Agent configuration interrupted")??;
+        if exchange {
+            self.library_changed();
+        }
+        if !inspect {
+            self.list.send(ListChange::ConfigurationChanged);
+        }
+        Ok(Box::new(status))
     }
 
     pub(crate) fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>) {
