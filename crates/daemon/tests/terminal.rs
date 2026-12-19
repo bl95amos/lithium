@@ -347,7 +347,8 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
         follower.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-        let started = "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' \"$(pid $!)\"\r";
+        // Interactive sh on macOS reads `!)` as a history reference.
+        let started = "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' \"$(pid $! )\"\r";
         type_in(&mut follower, thread.id, &format!("{}{started}", lithium_testing::NAMING)).await;
         let job = |shown: &TerminalScreen| {
             let contents = shown.contents();
