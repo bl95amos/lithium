@@ -36,9 +36,14 @@ impl SocketPath {
         Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
+    /// Where the socket is on Unix, and everything else a test keeps.
+    pub fn folder(&self) -> &Path {
+        self.2.path()
+    }
+
     /// Beside the socket, so that no test makes or reads the user's own.
     pub fn home(&self) -> PathBuf {
-        self.0.parent().unwrap().join("lithium")
+        self.folder().join("lithium")
     }
 
     pub fn state(&self) -> PathBuf {
@@ -49,13 +54,11 @@ impl SocketPath {
     /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
     /// programs, signed in as the user.
     pub fn without_providers(&self) -> std::ffi::OsString {
-        use std::os::unix::fs::PermissionsExt;
-        let stand_ins = self.0.parent().unwrap().join("providers");
+        let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
             for program in ["node", "codex", "agy"] {
-                std::fs::write(stand_ins.join(program), "#!/bin/sh\nexit 1\n").unwrap();
-                std::fs::set_permissions(stand_ins.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+                lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }
         let rest = std::env::var_os("PATH").unwrap_or_default();
@@ -96,9 +99,9 @@ pub fn start_daemon_listening_with(path: &SocketPath, agents: Agents, listen: So
 
 /// `sh` with its home beside the socket.
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
-    let home = path.0.parent().unwrap().join("home");
+    let home = path.folder().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    Terminals::with_shell(lithium_testing::shell(&home))
+    Terminals::with_shell(lithium_testing::shell(&home, ""))
 }
 
 /// Given [`HUNG`] for each read, diff, and cleanup of a start, so that no test fails only because the machine is slow.
@@ -207,7 +210,7 @@ pub fn ending(task: &Task) -> (TaskStatus, &str) {
 }
 
 pub fn temp_folder() -> String {
-    std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
+    lithium_protocol::canonical(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
 }
 
 /// Replies are kept until asked for, and what came meanwhile until read, so that a test reads the replies it waits

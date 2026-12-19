@@ -827,7 +827,7 @@ async fn receive(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use lithium_testing::TestFolder;

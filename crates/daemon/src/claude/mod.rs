@@ -1597,12 +1597,15 @@ mod tests {
 
     /// From a daemon whose environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
     fn printing_its_environment() -> Claude {
-        let environment = [
+        #[cfg_attr(unix, expect(unused_mut, reason = "only Windows adds one"))]
+        let mut environment = vec![
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
             ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
             ("DEBUG_CLAUDE_AGENT_SDK".into(), "1".into()),
         ];
-        Claude::spawning(|| Ok(Command::new("env")), environment, None)
+        #[cfg(windows)]
+        environment.push(("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()));
+        Claude::spawning(|| Ok(Command::new(lithium_testing::tool("env"))), environment, None)
     }
 
     #[tokio::test]
@@ -1614,7 +1617,12 @@ mod tests {
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
         }
-        assert_eq!(names, ADAPTER_ENVIRONMENT);
+        // Git's env sets these itself, and writes each name the system gave it in capitals.
+        #[cfg(windows)]
+        names.retain(|name| !["TERM", "HOME"].contains(&name.as_str()));
+        let expected =
+            ADAPTER_ENVIRONMENT.iter().map(|name| if cfg!(windows) { name.to_uppercase() } else { name.to_string() });
+        assert_eq!(names, expected.collect::<Vec<_>>());
 
         let options =
             claude.agent(Path::new("/"), Conversation::New).options(&SessionSettings::default(), None).unwrap();

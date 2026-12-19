@@ -179,6 +179,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shell_is_shells_then_the_accounts_then_sh() {
         let account = || Some(PathBuf::from("/usr/bin/zsh"));

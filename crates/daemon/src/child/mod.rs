@@ -690,7 +690,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", "exit 3"]);
         let mut adapter =
             Adapter::spawn(&mut command, "Some program", Some(ThreadId(1)), &Groups::default(), ()).await.unwrap();
@@ -699,7 +699,7 @@ pub(crate) mod tests {
         let why = adapter.stopped(None).await;
 
         assert!(ended.expect("the output never ended").unwrap().is_none());
-        assert_eq!(why, "Some program stopped (exit status: 3) before the turn finished.");
+        assert_eq!(why, format!("Some program stopped ({}) before the turn finished.", lithium_testing::exit(3)));
     }
 
     fn kept(written: &[u8]) -> Option<String> {

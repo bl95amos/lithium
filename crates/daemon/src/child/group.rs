@@ -109,7 +109,7 @@ enum Stage {
 }
 
 impl Groups {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn asked_to_end_within(asked_to_end: Duration) -> Self {
         Self(Arc::new(Shared { asked_to_end, ..Shared::default() }))
     }
@@ -595,7 +595,7 @@ pub(crate) mod tests {
     async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> RunningGroup {
         let ready = done.with_extension("ready");
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#)).arg(done).arg(&ready);
         let child = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
         while !ready.exists() {
@@ -605,6 +605,8 @@ pub(crate) mod tests {
         child
     }
 
+    /// Windows has nothing to ask a group by, so gives it no time.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_group_is_given_its_time_to_end_even_when_whoever_ended_it_stops_waiting() {
         let directory = TestDirectory::new();
@@ -718,7 +720,7 @@ pub(crate) mod tests {
     async fn what_a_program_wrote_is_read_until_its_ending_gives_up_and_no_longer() {
         let directory = TestDirectory::new();
         let written = directory.beside("written");
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(r#"echo out; echo err >&2; : > "$0"; exec sleep 60"#).arg(&written);
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -743,7 +745,7 @@ pub(crate) mod tests {
 
     async fn written(script: &str, kept: OutputLimits) -> CapturedOutput {
         let groups = Groups::default();
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = groups.start_session("a test's command", &mut command).unwrap();
         let ran = child.output_when(std::future::pending::<()>(), kept);
@@ -781,7 +783,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_program_is_let_go_once_its_group_is_ended_by_anyone_though_the_ending_gave_up() {
         let groups = Groups::default();
-        let mut command = Command::new("sleep");
+        let mut command = Command::new(lithium_testing::tool("sleep"));
         let child = groups.start(ThreadId(1), "a test's command", command.arg("60")).await.unwrap();
         let entry = child.entry;
         groups.lock().groups.get_mut(&entry).unwrap().stage = Stage::Ending;
@@ -811,7 +813,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_threads_next_adapter_starts_only_once_the_last_ones_leader_is_reaped() {
         let groups = Groups::default();
-        let (mut last, mut next) = (Command::new("sleep"), Command::new("sleep"));
+        let (mut last, mut next) =
+            (Command::new(lithium_testing::tool("sleep")), Command::new(lithium_testing::tool("sleep")));
         let last = groups.start(ThreadId(1), "a test's command", last.arg("60")).await.unwrap();
         let entry = last.entry;
         let mut starting = pin!(groups.start(ThreadId(1), "a test's command", next.arg("60")));
