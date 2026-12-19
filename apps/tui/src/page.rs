@@ -204,6 +204,7 @@ pub struct Page {
     session_room: Cell<bool>,
     refusal: Text,
     refusal_row: View,
+    updates: Text,
     asks: Text,
     /// A click on the project the page names chooses another.
     asks_keys: keys_line::NamedKeys,
@@ -248,6 +249,7 @@ pub struct PageFacts {
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
+    pub updates: usize,
     /// Whether the details column says all the session row would.
     pub detailed: bool,
 }
@@ -481,7 +483,9 @@ impl Page {
         session.visible(false);
         // Broken into rows by hand before it is shown.
         let refusal = Text::new(app, "").wrap(WrapMode::None);
-        let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
+        let updates = Text::new(app, "").wrap(WrapMode::None).visible(false);
+        clicks.on(&updates, Click::Command(Command::Updates));
+        let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates).visible(false);
         // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
         // OpenTUI's default of submitting.
         let message = Textarea::new(app)
@@ -584,6 +588,7 @@ impl Page {
             session_room: Cell::new(false),
             refusal,
             refusal_row,
+            updates,
             asks,
             asks_keys,
             aside,
@@ -804,13 +809,19 @@ impl Page {
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
+        let pair = self.unplaced(unsent) && model.controller_setup().is_some();
         // As T3 Code offers its project picker below the headline of a thread without one.
         let aside = match () {
+            () if pair => Some(Hint::own("enter", "connect via Tailscale or a code")),
             () if alone => facts.hint(Command::Project, "choose a project"),
             () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
             () => None,
         };
-        let project_key = facts.key(Command::Project).and_then(|key| keys::key_named(&key));
+        let headline_key = if pair {
+            keys::key_named("enter")
+        } else {
+            facts.key(Command::Project).and_then(|key| keys::key_named(&key))
+        };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && matches!(*self.shown, PageContents::Thread(_));
@@ -839,7 +850,7 @@ impl Page {
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(project_key.map(Click::Key));
+        let chooses = chooses.zip(headline_key.map(Click::Key));
         self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
@@ -1120,7 +1131,7 @@ impl Page {
             request: conversation
                 .filter(|_| menu == 0)
                 .and_then(|conversation| conversation.borrow_mut().wants(app, facts.hint(Command::Review, "review"))),
-            refusal: rows(about.len()),
+            refusal: rows(about.len() + usize::from(facts.updates > 0)),
             notice,
             goal,
             cue: cue && !conversation.is_some_and(|shown| shown.borrow().reviewing_approval()),
@@ -1137,7 +1148,19 @@ impl Page {
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
-        self.refusal.set_text(about_shown(app, about, room, usize::from(given.refusal)));
+        let show_updates = usize::from(given.refusal) > about.len();
+        self.refusal.visible(!about.is_empty()).set_text(about_shown(app, about, room, usize::from(given.refusal)));
+        self.updates.visible(show_updates);
+        if show_updates {
+            let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
+            let notice = match facts.updates {
+                1 => format!("Update available for 1 machine · {key}"),
+                n => format!("Updates available for {n} machines · {key}"),
+            };
+            let notice =
+                if columns(app, &notice) <= room { notice } else { format!("Updates ({}) · {key}", facts.updates) };
+            self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
+        }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         let unplaced = self.unplaced(unsent);
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
@@ -1203,7 +1226,9 @@ impl Page {
             _ if model.alone() => "What should we work on?",
             _ if new.folder.is_empty() && facts.awaiting_projects => "",
             _ if new.folder.is_empty() => {
-                let asks = cut_end(app, "Add a project to start", room);
+                let label =
+                    model.controller_setup().map_or("Add a project to start", crate::machines_page::pairing_title);
+                let asks = cut_end(app, label, room);
                 let chooses = 0..columns(app, &asks);
                 return (vec![asks.into()], Some(chooses));
             }
@@ -1326,6 +1351,10 @@ impl Page {
 
     fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
         let cx = around.by(Part::MessageBox);
+        if key.matches("enter") && self.unplaced(cx.model().unsent()) && cx.model().controller_setup().is_some() {
+            cx.queue(Ask::Run(Command::Pair));
+            return feature::Keyed::Took;
+        }
         let taken = || crate::slash::typed(&self.message_box.text(), &cx.model()).taken();
         if key.matches("enter") && self.editing().is_none() && taken() {
             self.message_box.send(SendMode::Steering, cx);

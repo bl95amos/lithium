@@ -42,7 +42,7 @@ use question::Question;
 pub use removal::REMOVE_DROPPED;
 use removal::Removal;
 use rows::Rows;
-pub(crate) use rows::Spot;
+pub(crate) use rows::{Spot, listed_thread};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -933,6 +933,7 @@ impl Feature for List {
                 cx.queue(Ask::New { machine, folder, text: None });
             }
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
             (Command::AddProject, _) => self.ask_to_add(),
             (Command::Rename, Some(Spot::Project(key))) => {
                 let list = self.copy.read();

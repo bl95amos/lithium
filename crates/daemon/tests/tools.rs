@@ -4,8 +4,8 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
+use client::{Client, HUNG, Run, SocketPath, code_from, temp_folder, until};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     AccountChange, Attachment, CommandList, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList, ModelOption,
@@ -150,18 +150,6 @@ fn start_daemon(path: &SocketPath) -> Claude {
     let (agents, claude) = agents(path, Duration::from_millis(5));
     client::start_daemon(path, agents);
     claude
-}
-
-async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
-    let waited = async {
-        loop {
-            if let Some(found) = ready().await {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(HUNG, waited).await.unwrap_or_else(|_| panic!("never {what}"))
 }
 
 async fn options(path: &SocketPath) -> Value {
@@ -637,28 +625,13 @@ async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Proje
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
     client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
-    let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
-    let (code, address) =
-        until("listened for other machines", async || match Client::ask_machines(&far.0, &allow).await {
-            MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
-            other => panic!("no code: {other:?}"),
-        })
-        .await;
+    let (code, address) = code_from(far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
     let project = Client::project(&far.0, project).await;
     (claude, there, project)
-}
-
-async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
-    let allow = MachinesRequest::Allow { name: name.to_owned() };
-    until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
-        MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
-        other => panic!("no code: {other:?}"),
-    })
-    .await
 }
 
 async fn checkout(path: &SocketPath, source: &Path, folder: &Path) -> Value {
@@ -803,6 +776,17 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
     assert_eq!(taken["isError"], false, "{taken}");
 }
 
+async fn wait_for_address(path: &SocketPath, name: &str) {
+    until("learned where to send work", async || {
+        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&path.0, &MachinesRequest::List).await
+        else {
+            return None;
+        };
+        members.iter().any(|member| member.name == name && member.can_be_dialed()).then_some(())
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -824,6 +808,7 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
         members.iter().any(|m| m.name == "Framework").then_some(())
     })
     .await;
+    wait_for_address(&path, "Mac mini").await;
     drop(hub);
     let mut there = Client::join(&far.0).await;
     let added = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
@@ -1925,14 +1910,7 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
     let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
     assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
-    until("learned where to send work", async || {
-        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&home.0, &MachinesRequest::List).await
-        else {
-            return None;
-        };
-        members.iter().any(|member| member.can_be_dialed()).then_some(())
-    })
-    .await;
+    wait_for_address(&home, "worker").await;
     let task = request::StartTask(request::Start {
         agent: Some("claude".into()),
         folder: clone(&worker),

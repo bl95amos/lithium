@@ -526,11 +526,15 @@ pub struct MachinesListed {
     pub codes: Vec<machines::UnusedCode>,
 }
 
-/// A member's last confirmed list. It carries no live activity details or authority to act on a thread.
+/// A member's last listing. It can identify an open request but carries no request text or authority to act.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedListing {
     pub machine: String,
     pub confirmed: u64,
+    /// The owner has confirmed this listing over the current hub subscription. Older daemons
+    /// provide only cached contents. Even a current listing cannot authorize a thread action.
+    #[serde(default)]
+    pub current: bool,
     pub projects: Vec<Project>,
     pub repositories: Vec<ProjectRepository>,
     pub scratch: Option<String>,
@@ -736,9 +740,9 @@ pub struct ThreadSummary {
     /// As [`Thread::remote_children`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChild>,
-    /// Milliseconds since the Unix epoch by the daemon's clock: the later of when the thread started and when the user
-    /// last sent it a message. The daemon's to say, since no [`Thread`] holds it; absent from a daemon that does not,
-    /// and for a thread whose file keeps neither.
+    /// Milliseconds since the Unix epoch by the daemon's clock: the latest of when the thread started, when the user
+    /// last sent it a message, and when its last turn ended. The daemon's to say, since no [`Thread`] holds when the
+    /// user last sent; absent from a daemon that does not, and for a thread whose file keeps none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
     /// Of [`Action::LISTED`], those [`Thread::allows`], in that order.
@@ -2881,7 +2885,7 @@ impl Thread {
             issue_keys: self.issues.iter().map(|issue| issue.display_key.clone()).collect(),
             tasks_running: self.tasks_running(),
             commands_running: self.commands_running(),
-            activity: Box::new(self.activity()),
+            activity: Box::new(self.listed_activity()),
             remote_children: self
                 .tasks
                 .iter()
