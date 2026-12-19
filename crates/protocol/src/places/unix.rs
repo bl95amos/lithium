@@ -13,6 +13,11 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os(HOME).filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
+/// What Lithium makes in its home is private wherever the home is.
+pub(crate) fn private_home(lithium: PathBuf) -> io::Result<PathBuf> {
+    Ok(lithium)
+}
+
 /// A folder it creates is one only this user may enter.
 pub fn private_folder() -> DirBuilder {
     let mut folder = DirBuilder::new();

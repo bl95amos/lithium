@@ -22,24 +22,30 @@ const PICTURE_MOST_SAID: &str = "it is larger than the 64 MB a picture may be";
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
 
 pub(crate) async fn read(folder: String, path: String, own: PathBuf) -> Result<String, String> {
-    reading(move || text_of(&named(Path::new(&folder), &path).ok_or(NO_HOME)?, &own)).await
+    reading(move || text_of(&named(Path::new(&folder), &path)?, &own)).await
 }
 
 pub(crate) async fn picture(folder: String, path: String, own: PathBuf) -> Result<Bytes, String> {
-    reading(move || picture_of(&named(Path::new(&folder), &path).ok_or(NO_HOME)?, &own).map(Bytes)).await
+    reading(move || picture_of(&named(Path::new(&folder), &path)?, &own).map(Bytes)).await
 }
 
 const NO_HOME: &str = "the home folder is not known";
+const ELSEWHERE: &str = "it is on another machine or a device, which is not read";
 
 async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(read).await.unwrap_or_else(|_| Err("the daemon failed in reading it".to_owned()))
 }
 
-/// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by.
-fn named(folder: &Path, path: &str) -> Option<PathBuf> {
-    let joined = match path.strip_prefix("~/") {
-        Some(rest) => home()?.join(rest),
-        None if path == "~" => home()?,
+/// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by. Never
+/// a share or device path such as `\\host\share`, as a reply's picture is read unasked.
+fn named(folder: &Path, path: &str) -> Result<PathBuf, &'static str> {
+    let in_home = path.strip_prefix("~/");
+    if let [b'/' | b'\\', b'/' | b'\\', ..] = in_home.unwrap_or(path).as_bytes() {
+        return Err(ELSEWHERE);
+    }
+    let joined = match in_home {
+        Some(rest) => home().ok_or(NO_HOME)?.join(rest),
+        None if path == "~" => home().ok_or(NO_HOME)?,
         None => folder.join(path),
     };
     let mut named = PathBuf::new();
@@ -52,7 +58,7 @@ fn named(folder: &Path, path: &str) -> Option<PathBuf> {
             other => named.push(other),
         }
     }
-    Some(named)
+    Ok(named)
 }
 
 fn text_of(path: &Path, own: &Path) -> Result<String, String> {
@@ -123,16 +129,25 @@ fn said(error: &io::Error) -> String {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_testing::TestFolder;
+
+    #[test]
+    fn a_share_or_device_path_is_refused_before_any_file_is_touched() {
+        let shares = [r"\\host\share\a.png", r"\\?\UNC\host\share\a.png", "//host/share/a.png", r"/\host\share\a.png"];
+        for path in shares.into_iter().chain(["~///host/share/a.png", r"\\.\pipe\lithium"]) {
+            assert_eq!(named(Path::new("project"), path), Err(ELSEWHERE), "{path}");
+        }
+        assert_eq!(named(Path::new("project"), "shot.png"), Ok(Path::new("project").join("shot.png")));
+    }
 
     /// It holds every thread's words and the machines the daemon trusts, which T3 Code likewise keeps from what its
     /// viewer reads; a link is the way a file elsewhere would lead into it.
+    #[cfg(unix)]
     #[test]
     fn the_daemons_own_state_is_never_shown_even_through_a_link() {
-        let folder = TestFolder::new("lithiumd-viewer-test", 32);
+        let folder = lithium_testing::TestFolder::new("lithiumd-viewer-test", 32);
         let own = folder.path().join("userdata");
         std::fs::create_dir(&own).unwrap();
         std::fs::write(own.join("thread.jsonl"), "private").unwrap();

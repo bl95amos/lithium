@@ -70,7 +70,7 @@ impl Home {
             variable("LITHIUM_HOME").map(PathBuf::from).or_else(|| Some(crate::home()?.join(".lithium"))).ok_or_else(
                 || io::Error::new(io::ErrorKind::NotFound, format!("neither LITHIUM_HOME nor {} is set", crate::HOME)),
             )?;
-        Ok(Self(std::path::absolute(home)?))
+        Ok(Self(crate::private_home(std::path::absolute(home)?)?))
     }
 
     pub fn at(path: impl Into<PathBuf>) -> Self {

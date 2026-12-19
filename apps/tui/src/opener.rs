@@ -28,8 +28,8 @@ pub fn browse(address: &str) -> Result<(), String> {
 }
 
 /// In the user's `VISUAL`, else `EDITOR`, else `vi`, or Notepad on Windows, as Git chooses one, given `+line` before the
-/// path, as `less` gives it. The shell reads the setting, so that it may carry words of its own, as Git lets it. The
-/// editor has the terminal until it ends.
+/// path, as `less` gives it. The shell reads the setting, or Windows splits it at spaces, so that it may carry words of
+/// its own, as Git lets it. The editor has the terminal until it ends.
 pub fn edit(app: &App, path: PathBuf, line: u32) {
     app.release_terminal(move |cx| {
         let variable = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
@@ -43,6 +43,7 @@ pub fn edit(app: &App, path: PathBuf, line: u32) {
                 Some(code) => format!("{editor} ended with exit code {code}."),
                 None => format!("{editor} was stopped by a signal."),
             },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!("{editor} was not found."),
             Err(error) => format!("The shell could not be started to run {editor}: {error}"),
         };
         let _ = cx.app().proxy().send(EditorFailure(failed));

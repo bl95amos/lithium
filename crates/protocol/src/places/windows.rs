@@ -11,6 +11,24 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os(HOME).filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
+/// Nothing here sets a file's access, so a home outside the user's profile, which would keep whatever its folder gives,
+/// is refused.
+pub(crate) fn private_home(lithium: PathBuf) -> io::Result<PathBuf> {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let profile = home().map(std::path::absolute).transpose()?;
+    if profile.is_some_and(|profile| lower(&lithium).starts_with(lower(&profile))) {
+        return Ok(lithium);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "Lithium's home {} is outside {HOME}, where Windows would not keep it private: set LITHIUM_HOME to a folder \
+             inside it",
+            lithium.display()
+        ),
+    ))
+}
+
 /// A folder in the user's own profile is one only this user may enter already.
 pub fn private_folder() -> DirBuilder {
     DirBuilder::new()

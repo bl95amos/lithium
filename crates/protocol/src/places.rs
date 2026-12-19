@@ -4,7 +4,7 @@
 #[cfg_attr(windows, path = "places/windows.rs")]
 mod platform;
 
-pub(crate) use platform::HOME;
+pub(crate) use platform::{HOME, private_home};
 pub use platform::{
     canonical, home, make_private, os_string, private_file, private_folder, program_in, program_named, unfollowed,
     unwaited,
