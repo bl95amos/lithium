@@ -1,3 +1,4 @@
+use lithium_protocol::canonical;
 use lithium_protocol::machines::Channel;
 pub use semver::Version;
 use serde::Deserialize;
@@ -104,7 +105,7 @@ impl Installer {
         }
         // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
-            let folder = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+            let folder = |path: &Path| canonical(path).unwrap_or_else(|_| path.to_owned());
             program.starts_with(folder(&version.install_path))
                 || version.install_path.parent().is_some_and(|versions| program.starts_with(folder(versions)))
         };
@@ -190,7 +191,7 @@ impl Installer {
         for folder in folders.flatten() {
             let path = versions.join(folder.file_name());
             if folder.file_type().is_ok_and(|kind| kind.is_dir())
-                && path.canonicalize().is_ok_and(|path| path != in_use)
+                && canonical(&path).is_ok_and(|path| path != in_use)
                 && let Err(error) = std::fs::remove_dir_all(&path)
             {
                 println!("Cannot remove the older version in {}: {error}.", path.display());
@@ -201,8 +202,8 @@ impl Installer {
 
 /// The folder [`CURRENT`] leads to, where that is a version's, directly inside `versions`.
 fn in_use(versions: &Path) -> Option<PathBuf> {
-    let in_use = versions.join(CURRENT).canonicalize().ok()?;
-    (in_use.parent()? == versions.canonicalize().ok()?).then_some(in_use)
+    let in_use = canonical(versions.join(CURRENT)).ok()?;
+    (in_use.parent()? == canonical(versions).ok()?).then_some(in_use)
 }
 
 /// mise lists a tool's versions oldest first.

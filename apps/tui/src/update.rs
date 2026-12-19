@@ -8,7 +8,7 @@ use crate::list::runs;
 use lithium_client::data::{Channel, ThreadSummary};
 use lithium_client::files::write_whole;
 use lithium_client::link::Link;
-use lithium_client::local::{Home, RESTART_PENDING, started_as};
+use lithium_client::local::{Home, RESTART_PENDING, canonical, started_as};
 use lithium_update::{Installer, next_release};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ pub fn command(args: &[&str]) -> Result<bool, String> {
 impl Update {
     pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
-        let program = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(unnamed)?;
+        let program = std::env::current_exe().and_then(canonical).map_err(unnamed)?;
         let daemon = started_as().map_err(unnamed)?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
         let home = Home::of_this_user().map_err(|error| format!("cannot find Lithium's home: {error}"))?;
         let consent = match yes {
@@ -246,7 +246,7 @@ mod tests {
         std::fs::write(&installed, installs(1)).unwrap();
         std::fs::write(&next, installs(2)).unwrap();
         // Canonical, as this program names itself.
-        let installer = Installer::of(&mise, &bin.join("lithium").canonicalize().unwrap()).unwrap();
+        let installer = Installer::of(&mise, &canonical(bin.join("lithium")).unwrap()).unwrap();
         let mut update = Update { installer, daemon, state, consent: Consent::Withheld };
         runtime.block_on(update.run(&socket)).unwrap();
         update.consent = Consent::Asked(Box::new(|_| false));
@@ -261,8 +261,7 @@ mod tests {
     #[test]
     fn an_update_by_the_install_script_removes_an_older_version_only_once_no_daemon_runs_it() {
         let places = TestDirectory::new("update-script");
-        let (home, socket) =
-            (lithium_protocol::canonical(&places.0).unwrap().join("home"), places.socket("lithiumd.sock"));
+        let (home, socket) = (canonical(&places.0).unwrap().join("home"), places.socket("lithiumd.sock"));
         let versions = home.join("versions");
         for folder in [versions.join("1/bin"), versions.join("2/bin"), home.join("userdata")] {
             std::fs::create_dir_all(folder).unwrap();
@@ -286,7 +285,9 @@ mod tests {
             let moved = format!("[IO.Directory]::Delete('{}')\n{}\n", link.display(), junction("2"));
             std::fs::write(versions.join("1").join(lithium_update::SCRIPT), moved).unwrap();
         }
-        let installer = Installer::of(Path::new("mise"), &versions.join("1/bin/lithium")).unwrap();
+        let program = link.join("bin/lithium");
+        std::fs::write(&program, "").unwrap();
+        let installer = Installer::of(Path::new("mise"), &canonical(&program).unwrap()).unwrap();
         let daemon = link.join("bin/lithiumd");
         let update = Update { installer, daemon, state: home.join("userdata"), consent: Consent::Withheld };
         let _answering = answering(&socket);

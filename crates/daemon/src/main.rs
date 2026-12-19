@@ -1,5 +1,5 @@
 use lithium_local::local_socket_path;
-use lithium_protocol::{Home, RESTART_PENDING, log_panics_by_place_only, refuse_unread_settings};
+use lithium_protocol::{Home, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
@@ -173,9 +173,9 @@ fn clear_restart_pending(marker: &Path) {
     // Only a service actually running the requested script install can retire its predecessor.
     if awaited.trim() == current
         && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")).canonicalize()
-        && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
-        && let Ok(selected) = versions.join(format!("current/bin/lithium{EXE_SUFFIX}")).canonicalize()
+        && let Ok(binary) = canonical(versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")))
+        && std::env::current_exe().and_then(canonical).is_ok_and(|p| p == binary)
+        && let Ok(selected) = canonical(versions.join(format!("current/bin/lithium{EXE_SUFFIX}")))
         && let Ok(script @ lithium_update::Installer::Script { .. }) =
             lithium_update::Installer::of(Path::new("mise"), &selected)
         && script.version().as_deref() == Ok(current)

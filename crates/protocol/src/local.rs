@@ -112,7 +112,7 @@ pub fn refuse_unread_settings() -> Result<(), String> {
 /// The path as the shell found it, links and all, while it still leads to this program. Once an upgrade moves a link in
 /// it, as mise does for a version, this program's own path is returned instead.
 pub fn started_as() -> io::Result<PathBuf> {
-    let this = std::env::current_exe()?.canonicalize()?;
+    let this = crate::canonical(std::env::current_exe()?)?;
     let given = std::env::args_os().next().map(PathBuf::from).and_then(|given| {
         if given.as_os_str().as_encoded_bytes().iter().any(|&byte| std::path::is_separator(byte.into())) {
             std::path::absolute(given).ok()
@@ -120,7 +120,7 @@ pub fn started_as() -> io::Result<PathBuf> {
             std::env::split_paths(&std::env::var_os("PATH")?).find_map(|folder| crate::program_in(&folder, &given))
         }
     });
-    Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
+    Ok(given.filter(|given| crate::canonical(given).is_ok_and(|given| given == this)).unwrap_or(this))
 }
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
