@@ -104,7 +104,7 @@ Known gaps:
 
 - Stopping, restarting and updating the service kill the daemon and its processes rather than stop them in order. A group of processes is killed with no time to end, and a child can escape its job in the moment before it is put in it.
 - An update can report a failed restart or remove the previous version before the new daemon is running. Check the running version after updating.
-- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup. Turning startup off disables the whole task, including restarts.
+- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup.
 - A terminal's ConPTY blocks on writes, and its output is polled.
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
