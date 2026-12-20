@@ -114,7 +114,6 @@ Known gaps:
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
 - After an update, the old interface waits on the new one.
 - `install.ps1` replaces `current` in two steps, so for a moment there is none.
-- A program whose name already ends in `.exe` is not found on `PATH`, and Claude's adapter looks for `node` without `PATHEXT`, so a `node.cmd` is missed.
 
 ### mise
 
